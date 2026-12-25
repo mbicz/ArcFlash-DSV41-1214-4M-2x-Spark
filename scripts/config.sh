@@ -96,9 +96,10 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 # Preset profiles (override any individual knob in scripts/local.sh or the environment):
 #   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
 #   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=4  (4.0M KV_SPLIT=1, unpruned 6/6 experts)
+#   PROFILE=rb-quality        : ReceiptBench v0.8 r3 server settings. Select BeastLlama 3.00bpw separately and run the client with --top-p 0.95.
 #   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 4.0M KV_SPLIT=1)
 #   PROFILE=strict            : EXPERT_TOPP="",   PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4  (unpruned 6/6 experts + pure BF16/FP16 prefill)
-#   PROFILE=sprint            : benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, PREFILL_SHARE=0.80, PREFILL_DECODE_ROWS=1024, BATCH_SHORT=2048, GM_GU2=1, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
+#   PROFILE=sprint            : benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, BATCH_SHORT=2048, GM_GU2=1, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
 PROFILE="${PROFILE:-turbo}"
 case "$PROFILE" in
   turbo)
@@ -114,6 +115,40 @@ case "$PROFILE" in
     GM_FP8="${GM_FP8:-1}"
     GM_FP8_V2="${GM_FP8_V2:-1}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-4}"
+    ;;
+  rb-quality)
+    EXPERT_TOPP="${EXPERT_TOPP-}"
+    PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
+    GM_FP8="${GM_FP8:-1}"
+    GM_FP8_V2="${GM_FP8_V2:-1}"
+    ADAPT_BYPASS="${ADAPT_BYPASS:-4}"
+    X3LD_EPI="${X3LD_EPI:-0}"
+    COEF_LATE="${COEF_LATE:-0}"
+    ATTN_WRITE="${ATTN_WRITE:-0}"
+    ATTN_WRITE_FEW="${ATTN_WRITE_FEW:-0}"
+    ROUTER_WIDE="${ROUTER_WIDE:-0}"
+    ROUTER_ROUND="${ROUTER_ROUND:-0}"
+    ROUTER_OWN="${ROUTER_OWN:-0}"
+    IX_WP_KERNEL="${IX_WP_KERNEL:-0}"
+    SEARCH_FIRST="${SEARCH_FIRST:-0}"
+    ENDING_FIRST="${ENDING_FIRST:-1}"
+    DS_HEAD2="${DS_HEAD2:-1}"
+    PLAN_DRAW="${PLAN_DRAW:-1}"
+    ENGRAM_CPU="${ENGRAM_CPU:-auto}"
+    SHORT_JOIN="${SHORT_JOIN:-1}"
+    KV_SPLIT="${KV_SPLIT:-1}"
+    KV_MIRROR="${KV_MIRROR:-16384}"
+    POOL_TOKENS="${POOL_TOKENS:-4194304}"
+    SESSION_DISK="${SESSION_DISK:-0}"
+    SESSION_REWIND="${SESSION_REWIND:-0}"
+    PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-256}"
+    PREFILL_SHARE="${PREFILL_SHARE:-0.50}"
+    BATCH_SHORT="${BATCH_SHORT:-2048}"
+    ENGRAM_SPIN_US="${ENGRAM_SPIN_US:-5000}"
+    SERVE_DIP_GIB="${SERVE_DIP_GIB:-1.2}"
+    ROCE_CPU="${ROCE_CPU:-18}"
+    NCCL_MAX_NCHANNELS="${NCCL_MAX_NCHANNELS:-8}"
+    export NCCL_MAX_NCHANNELS
     ;;
   balanced)
     EXPERT_TOPP="${EXPERT_TOPP-0.90}"
@@ -152,7 +187,7 @@ case "$PROFILE" in
     export NCCL_MAX_NCHANNELS
     ;;
   *)
-    printf '[config.sh] ERROR: PROFILE must be turbo, quality, balanced, strict, or sprint (got: %s)\n' "$PROFILE" >&2
+    printf '[config.sh] ERROR: PROFILE must be turbo, quality, rb-quality, balanced, strict, or sprint (got: %s)\n' "$PROFILE" >&2
     exit 1
     ;;
 esac
@@ -255,6 +290,10 @@ SESSION_RESIDENT_GIB="${SESSION_RESIDENT_GIB:-${TF_DSV41_SESSION_RESIDENT_GIB:-}
 SESSION_RAM_MIB="${SESSION_RAM_MIB:-64}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-1}"
+# 0222 (v1.3.0): minimum snapshot position (multiple of 16, default unset -> 64; set 512 for single-round short C8/RB prompts)
+SESSION_MIN="${SESSION_MIN:-${TF_DSV41_SESSION_MIN:-}}"
+# 0223 (v1.3.0): minimum prefill rows (16..1024) using router_tc.cuh instead of FP64 Triton _plain (default unset -> 1024; test 64)
+RG_TC_MIN_ROWS="${RG_TC_MIN_ROWS:-${TF_DSV41_RG_TC_MIN_ROWS:-}}"
 # 0221 (Mia PR #316 / 0138): resume edited, shortened or forked chats at the shared page boundary after 2,672 encoder rows (0 = off, 1 = on)
 SESSION_REWIND="${SESSION_REWIND:-${TF_DSV41_SESSION_REWIND:-1}}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
@@ -334,7 +373,10 @@ ENDING_FIRST="${ENDING_FIRST:-${TF_DSV41_ENDING_FIRST:-0}}"
 if [[ -n "${PREFILL_OLDEST_PCT:-}" && "${PREFILL_OLDEST_PCT}" != "0" ]]; then
   ENDING_FIRST=0
 fi
-SSE_PACE="${SSE_PACE:-1}"
+SSE_PACE="${SSE_PACE:-${TF_SSE_PACE:-1}}"
+GRAPH_BUCKET="${GRAPH_BUCKET:-${TF_DSV41_GRAPH_BUCKET:-}}"
+L2PF_ROWS="${L2PF_ROWS:-${TF_DSV41_L2PF_ROWS:-}}"
+PLAN_SPIN_US="${PLAN_SPIN_US:-${TF_TP_PLAN_SPIN_US:-}}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
 ENGRAM_REAP_BATCH="${ENGRAM_REAP_BATCH:-1}"
@@ -771,6 +813,13 @@ dsv41_engine_env() {
   [[ -z "${PREFILL_ROWS:-}" ]] || _out+=("TF_DSV41_PREFILL_ROWS=$PREFILL_ROWS")
   [[ -z "${PREFILL_DECODE_ROWS:-}" ]] || _out+=("TF_DSV41_PREFILL_DECODE_ROWS=$PREFILL_DECODE_ROWS")
   [[ -z "${RG_TC:-}" ]] || _out+=("TF_DSV41_RG_TC=$RG_TC")
+  [[ -z "${FP8_ACC16:-}" ]] || _out+=("TF_DSV41_FP8_ACC16=$FP8_ACC16")
+  [[ -z "${RG_TC_MIN_ROWS:-}" ]] || _out+=("TF_DSV41_RG_TC_MIN_ROWS=$RG_TC_MIN_ROWS")
+  [[ -z "${SESSION_MIN:-}" ]] || _out+=("TF_DSV41_SESSION_MIN=$SESSION_MIN")
+  [[ -z "${SSE_PACE:-}" ]] || _out+=("TF_SSE_PACE=$SSE_PACE")
+  [[ -z "${GRAPH_BUCKET:-}" ]] || _out+=("TF_DSV41_GRAPH_BUCKET=$GRAPH_BUCKET")
+  [[ -z "${L2PF_ROWS:-}" ]] || _out+=("TF_DSV41_L2PF_ROWS=$L2PF_ROWS")
+  [[ -z "${PLAN_SPIN_US:-}" ]] || _out+=("TF_TP_PLAN_SPIN_US=$PLAN_SPIN_US")
   [[ -z "${GM_FP8:-}" ]] || _out+=("TF_DSV41_GM_FP8=$GM_FP8")
   [[ -z "${GM_FP8_V2:-}" ]] || _out+=("TF_DSV41_GM_FP8_V2=$GM_FP8_V2")
   [[ -z "${ATTN_PF_CUDA:-}" ]] || _out+=("TF_DSV41_ATTN_PF_CUDA=$ATTN_PF_CUDA")

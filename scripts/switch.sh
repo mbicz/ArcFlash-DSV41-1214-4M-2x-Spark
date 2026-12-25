@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
-# Switch between built-in serving presets (turbo / quality / balanced / strict / sprint) and optionally toggle DERISKED=0|1.
-# Updates scripts/local.sh in place, removes stale hardcoded EXPERT_TOPP= / PF_DENSE_FP8= / ADAPT_BYPASS= overrides
+# Switch between built-in serving presets (turbo / quality / rb-quality / balanced / strict / sprint) and optionally toggle DERISKED=0|1.
+# Updates scripts/local.sh in place, removes active overrides managed by any preset
 # so PROFILE takes effect cleanly, and restarts the cluster unless --no-restart is passed.
 #
 # Usage:
-#   ./scripts/switch.sh <turbo|quality|balanced|strict|sprint> [--derisked 0|1] [--no-restart]
+#   ./scripts/switch.sh <turbo|quality|rb-quality|balanced|strict|sprint> [--derisked 0|1] [--no-restart]
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/switch.sh <turbo|quality|balanced|strict|sprint> [--derisked 0|1] [--no-restart]
+Usage: ./scripts/switch.sh <turbo|quality|rb-quality|balanced|strict|sprint> [--derisked 0|1] [--no-restart]
 
 Options:
   turbo              Speed-max preset (EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0; 4.0M KV_SPLIT=1)
   quality            Unpruned 6/6 experts (EXPERT_TOPP="", PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=4; 4.0M KV_SPLIT=1)
+  rb-quality         ReceiptBench v0.8 r3 settings (requires BeastLlama 3.00bpw and client --top-p 0.95)
   balanced           Middle ground (EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0; 4.0M KV_SPLIT=1)
   strict             Unpruned 6/6 experts + pure BF16/FP16 prefill (EXPERT_TOPP="", PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4)
   sprint             Benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, CALIB=measure)
@@ -30,7 +31,7 @@ NO_RESTART=0
 
 while (( $# > 0 )); do
   case "$1" in
-    turbo|quality|balanced|strict|sprint)
+    turbo|quality|rb-quality|balanced|strict|sprint)
       [[ -z "$PROFILE_TARGET" ]] || { printf '[switch.sh] ERROR: profile already set (%s); unexpected arg: %s\n' "$PROFILE_TARGET" "$1" >&2; exit 1; }
       PROFILE_TARGET="$1"
       shift
@@ -61,9 +62,9 @@ while (( $# > 0 )); do
 done
 
 case "$PROFILE_TARGET" in
-  turbo|quality|balanced|strict|sprint) ;;
+  turbo|quality|rb-quality|balanced|strict|sprint) ;;
   *)
-    printf '[switch.sh] ERROR: first argument must be turbo, quality, balanced, strict, or sprint\n' >&2
+    printf '[switch.sh] ERROR: first argument must be turbo, quality, rb-quality, balanced, strict, or sprint\n' >&2
     usage >&2
     exit 1
     ;;
@@ -89,7 +90,15 @@ with open(path, "r", encoding="utf-8") as f:
 
 re_profile = re.compile(r'^([ \t]*(?:export[ \t]+)?)PROFILE=.*$')
 re_derisked = re.compile(r'^([ \t]*(?:export[ \t]+)?)DERISKED=.*$')
-re_stale = re.compile(r'^[ \t]*(?:export[ \t]+)?(EXPERT_TOPP|PF_DENSE_FP8|GM_FP8|GM_FP8_V2|ADAPT_BYPASS)=.*$')
+managed = set("""
+EXPERT_TOPP PF_DENSE_FP8 GM_FP8 GM_FP8_V2 ADAPT_BYPASS X3LD_EPI COEF_LATE
+ATTN_WRITE ATTN_WRITE_FEW ROUTER_WIDE ROUTER_ROUND ROUTER_OWN IX_WP_KERNEL
+SEARCH_FIRST ENDING_FIRST DS_HEAD2 PLAN_DRAW ENGRAM_CPU ENGRAM_SPIN_US SHORT_JOIN
+KV_SPLIT KV_MIRROR POOL_TOKENS SESSION_DISK SESSION_REWIND PREFILL_SHARE
+PREFILL_DECODE_ROWS BATCH_SHORT GM_GU2 MHC_PROJ_MIN_ROWS CALIB ROCE_CPU
+NCCL_MAX_NCHANNELS SERVE_DIP_GIB
+""".split())
+assignment = re.compile(r'^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z_0-9]*)=')
 
 out = []
 saw_profile = False
@@ -98,8 +107,9 @@ removed_overrides = []
 
 for line in lines:
     stripped = line.rstrip("\r\n")
-    if re_stale.match(stripped):
-        removed_overrides.append(stripped.strip())
+    match = assignment.match(stripped)
+    if match and match[1] in managed:
+        removed_overrides.append(match[1])
         continue
     m_p = re_profile.match(stripped)
     if m_p:
