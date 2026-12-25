@@ -72,6 +72,14 @@ class Profiles(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(subprocess.CalledProcessError):
                     self.engine(**{key: value})
 
+    def test_encoder_phase_profile_is_opt_in(self):
+        name = "TF_DSV41_PF_PHASE_PROFILE"
+        self.assertFalse(any(arg.startswith(name + "=") for arg in self.engine()))
+        for key in ("PF_PHASE_PROFILE", name):
+            self.assertEqual(self.engine(**{key: "1"}).count(name + "=1"), 1)
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.engine(**{key: "2"})
+
     def test_workspace_requires_consent_and_exclusive_rows(self):
         opts = dict(PF_16K="1", PF_16K_MEMORY_OK="1")
         args = self.engine(**opts)
@@ -86,7 +94,7 @@ class Profiles(unittest.TestCase):
     def test_switch_resets_workspace_and_screen_overrides(self):
         local = self.root / "scripts/local.sh"
         local.write_text("PROFILE=sprint\nPF_16K=1\nPF_16K_MEMORY_OK=1\nPREFILL_CHUNK=16256\n"
-                         "PREFILL_ROWS=16256\nPREFILL_EVEN_ROWS=2048\nADMIT_COALESCE_MS=5\nCUDA_135=1\n")
+                         "PREFILL_ROWS=16256\nPREFILL_EVEN_ROWS=2048\nADMIT_COALESCE_MS=5\nPF_PHASE_PROFILE=1\nCUDA_135=1\n")
         self.bash("scripts/switch.sh", "turbo", "--no-restart")
         self.assertEqual(local.read_text(), "PROFILE=turbo\nCUDA_135=1\n")
 

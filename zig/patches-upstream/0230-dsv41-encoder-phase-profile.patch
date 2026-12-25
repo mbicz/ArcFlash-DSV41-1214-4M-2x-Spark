@@ -1,0 +1,443 @@
+From daa397d638be76a4924a010258f042607ad95516 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Fri, 25 Dec 2026 18:04:03 -0500
+Subject: [PATCH] dsv41: profile encoder prefill phases with opt-in CUDA events
+
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   4 +
+ .../deepseek_v41/env_validate_test.zig        |   5 +-
+ .../families/deepseek_v41/forward_prefill.zig |  27 +-
+ .../deepseek_v41/forward_prefill_finish.zig   |   2 +-
+ .../deepseek_v41/prefill_phase_profile.zig    | 251 ++++++++++++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 7 files changed, 283 insertions(+), 8 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/prefill_phase_profile.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index dd0a307a8..c9dc7d4f6 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -554,6 +554,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_PF_KEEP_WS` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP_SITE` | tool, test | other |
++| `TF_DSV41_PF_PHASE_PROFILE` | tool, test | other |
+ | `TF_DSV41_PF_TBO` | tool, test | other |
+ | `TF_DSV41_PF_TBO_GM_SMS` | tool, test | other |
+ | `TF_DSV41_PF_WS_FLOOR_GIB` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index a0309ae41..1f0b01178 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -687,6 +687,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_8K_MEMORY_OK` | 0 or 1 |
+ | `TF_DSV41_PF_16K` | 0 or 1 |
+ | `TF_DSV41_PF_16K_MEMORY_OK` | 0 or 1 |
++| `TF_DSV41_PF_PHASE_PROFILE` | 0 or 1 (default 0). Time encoder layers 0 through 19 with CUDA events on prefill windows of at least 1024 rows. |
+ | `TF_DSV41_PF_KEEP_WS` | 0 or 1 (1 retains the prefill workspace across prompts until a tier change or shutdown; default 0) |
+ | `TF_DSV41_ENDING_FIRST` | 0 or 1 (default 0). 1: while a waiting prompt can end its reading within a round, no longer one gets rows beside it, so a short request's first word does not wait for up to two pieces of a long prompt. The same rows are read, in another order. The oldest waiting prompt goes at most 4 reading turns in a row without a row, whatever comes beside it: the next one gives it half. Refused with `TF_DSV41_PREFILL_OLDEST_PCT` |
+ | `TF_DSV41_DEBT_BOUND` | 0 or 1 (default 0). 1: while nobody decodes, fair-share debt resets before each solo prefill piece so a newly-finished decoder is owed only the last piece rather than every preceding solo piece |
+@@ -800,6 +801,9 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ `TF_DSV41_PF_4K=1` still requires `TF_DSV41_PF_4K_MEMORY_OK=1`; configured prompt rows must then equal 4096.
+ `TF_DSV41_PF_8K=1` requires `TF_DSV41_PF_8K_MEMORY_OK=1` (and is mutually exclusive with `TF_DSV41_PF_4K=1`); configured prompt rows must then equal 8064 (reusing the `RING=8192` SWA staging ring with zero extra Triton AOT cubins).
+ `TF_DSV41_PF_16K=1` requires `TF_DSV41_PF_16K_MEMORY_OK=1`, both smaller workspace flags off and any explicit rows or chunk set to 16256. Prepare AOT assets for both RING=16384 and RING=8192. If any rank lacks room above the workspace floor, all ranks try 8064 rows, then the ordinary 2048-row forward. Only one workspace is resident, including with PF_KEEP_WS.
++
++`TF_DSV41_PF_PHASE_PROFILE=1` records main-stream CUDA events at phase changes and reports one line on rank zero per eligible encoder or full prefill window. It measures layers 0 through 19 and excludes rewind, decoder replay and windows under 1024 rows. Profiling runs segments separately when TBO is configured. Side-stream work contributes through waits on the main stream. Use the default overlap settings for attribution.
++The phase columns are milliseconds over all measured layers. The TP2 estimate per layer is half the replicated QKV front end (through RMS2) plus the attention exchange, divided by the measured layer count. It excludes the cost of any replacement traffic and is not a benchmark result.
+ Without a workspace, prompt chunks and rows use multiples of 16 in 32..2048. The lower configured size wins.
+ L2 prefetch numeric overrides must match the active emitter; its site lists keep their original fixed entry counts.
+ Accept logging and prompt profiling retain presence semantics: a present `0` still enables the marker.
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 3456d890e..1b6f510f2 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 141, 71, 35, 60 }, counts);
++    try t.expectEqual([4]usize{ 142, 71, 35, 60 }, counts);
++    try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_PF_PHASE_PROFILE").kind);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+
+@@ -123,7 +124,7 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     for (e.rules) |r| if (r.scope == .dsv41) switch (group(r)) {
+         .integers => {
+             var buf: [32]u8 = undefined;
+-            try check(r.name, try std.fmt.bufPrint(&buf, "{d}", .{@max(r.min, 1)}), true);
++            try check(r.name, try std.fmt.bufPrint(&buf, "{d}", .{@max(r.min, r.step)}), true);
+             for ([_][]const u8{ "nan", "inf", "-1", "1.5", "1x", "18446744073709551616", " bad " }) |raw| try check(r.name, raw, false);
+         },
+         .reals => {
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index ef916ea9e..bf8294501 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -16,6 +16,7 @@ const ced = @import("ced.zig");
+ const ft = @import("forward_types.zig");
+ const graphs = @import("graphs.zig");
+ const serve_knobs = @import("serve_knobs.zig");
++const phases = @import("prefill_phase_profile.zig");
+ const pf_k4 = @import("forward_prefill_k4.zig");
+ const pf_finish = @import("forward_prefill_finish.zig");
+ const pf_glue = @import("forward_prefill_glue.zig");
+@@ -51,6 +52,7 @@ pub const State = struct {
+     tbo: ?*Pair = null,
+     /// TF_DSV41_PF_4K: 4,096-row segments in the prefill's own workspace (`K4`); the forward's plan stays 2,048 rows
+     k4: bool = false,
++    phase_profile: bool = false,
+     k4ws: K4 = .{},
+     /// the prompt call may use the workspace (every rank's MemAvailable above the floor); false: 2,048-row segments
+     ws_ok: bool = true,
+@@ -92,8 +94,9 @@ pub fn state(f: *const Forward) *State {
+
+ /// Engine open: the forward's prefill state, released by Forward.deinit (forward_hooks.Prefill.deinit).
+ pub fn attach(f: *Forward) !void {
++    const profile = try phases.enabled();
+     const s = try f.gpa.create(State);
+-    s.* = .{};
++    s.* = .{ .phase_profile = profile };
+     f.prefill_state = s;
+ }
+
+@@ -371,7 +374,8 @@ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+
+ /// TF_DSV41_PF_TBO's split of the `left` rows ahead into two segments; null when off, full mode, or under tbo_min.
+ fn pairOf(f: *const Forward, left: usize) ?[2]usize {
+-    if (!f.opts.pf_tbo or state(f).mode != .replay or !state(f).ws_ok) return null;
++    // Measure one segment per window so the two TBO streams cannot mix phase times.
++    if (!f.opts.pf_tbo or state(f).phase_profile or state(f).mode != .replay or !state(f).ws_ok) return null;
+     return pairSplit(segmentRows(f), left);
+ }
+
+@@ -526,7 +530,7 @@ fn segmentPart(f: *Forward, ids: []const u32, head: bool, part: block_prefill.Pa
+         std.mem.swap(?cuda.DeviceBuffer, &f.send, &st.k4ws.send);
+         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
+     };
+-    try runWindow(f, st, start, cs, true);
++    try encoderWindow(a, f, st, start, cs, n, if (replay) part else .whole);
+     if (f.runner.prof) |pr| pr.prefillRows(@intCast(n), false);
+     if (big) try commitRoles(f, n, 0, K4.tag, n) else try commit(f, n);
+     // replay.encode: the stash's ids follow its rows (a segment that does not continue it starts it over)
+@@ -591,7 +595,7 @@ fn segmentNorm(f: *Forward, ids: []const u32, next: []const u32, score_n: u32, w
+     st.layers = layers;
+     st.moe = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+-    try runWindow(f, st, start, cs, true);
++    try encoderWindow(a, f, st, start, cs, n, .whole);
+     if (f.runner.prof) |pr| pr.prefillRows(@intCast(n), false);
+     try commit(f, n);
+     try prompt_lp.scoreOut(f, want, score_n, next);
+@@ -605,6 +609,19 @@ fn segmentNorm(f: *Forward, ids: []const u32, next: []const u32, score_n: u32, w
+     st.taps_rows = n;
+ }
+
++pub fn encoderWindow(a: std.mem.Allocator, f: *Forward, st: *State, start: u64, cs: []const calls.Call, n: usize, part: block_prefill.Part) !void {
++    if (phases.eligible(st.phase_profile, n, part)) {
++        if (try phases.Profile.init(a, f.runner, cs, st.layers, n, f.comm.rank() == 0)) |profile| {
++            var p = profile;
++            defer p.deinit();
++            f.runner.prof = p.timer();
++            defer f.runner.prof = p.base;
++            return runWindow(f, st, start, cs, true);
++        }
++    }
++    return runWindow(f, st, start, cs, true);
++}
++
+ /// Runs one prefill program with mailbox copy-engine scope enabled only when eager (`ce` and outside graph capture).
+ pub fn runWindow(f: *Forward, st: *State, start: u64, cs: []const calls.Call, ce: bool) !void {
+     const ce_on = ce and f.activeGraph() == null;
+@@ -711,7 +728,7 @@ test "forward_prefill.runWindow: toggles CE scope only when eager and restores f
+     defer f.arena.deinit();
+     var st: State = .{};
+     const cs = [_]calls.Call{.{ .triton = false, .glue = true, .name = "glue.probe", .args = &.{} }};
+-    try runWindow(&f, &st, 0, &cs, true);
++    try encoderWindow(t.allocator, &f, &st, 0, &cs, 16256, .encoder);
+     try t.expect(probe.saw and !probe.on and probe.calls == 2);
+     probe = .{ .fail = true };
+     try t.expectError(error.Boom, runWindow(&f, &st, 0, &cs, true));
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index 9a88c9610..5487859ab 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+@@ -67,7 +67,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+     st.moe = 0;
+     st.taps_rows = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+-    try pf.runWindow(f, st, segs[0].start, cs, true);
++    try pf.encoderWindow(a, f, st, segs[0].start, cs, all.items.len, if (replay) .encoder else .whole);
+     if (f.runner.prof) |pr| pr.prefillRows(@intCast(all.items.len), false);
+     // each slot keeps its segment (carries, Engram tail, position, stash ids)
+     for (segs, row0) |sg, r0| {
+diff --git a/zig/src/families/deepseek_v41/prefill_phase_profile.zig b/zig/src/families/deepseek_v41/prefill_phase_profile.zig
+new file mode 100644
+index 000000000..0fb6c0cdd
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/prefill_phase_profile.zig
+@@ -0,0 +1,251 @@
++//! Opt-in encoder timing. Build the phase boundaries before launching any work.
++//! The normal path keeps the runner's timer and launch loop unchanged.
++const std = @import("std");
++const cuda = @import("cuda");
++const calls = @import("block_calls.zig");
++const run = @import("run.zig");
++const Part = @import("block_prefill.zig").Part;
++const eq = std.mem.eql;
++
++pub fn enabled() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_PF_PHASE_PROFILE", false);
++}
++
++pub fn eligible(on: bool, n: usize, part: Part) bool {
++    return on and n >= 1024 and (part == .encoder or part == .whole);
++}
++
++// Keep replicated projections separate from head-sharded wq_b and rope for the estimate.
++const Phase = enum { skip, replicated, qkv, core, out, attn_swap, attn_comm, moe_gm, moe_sh, moe_comm };
++const Mark = struct { at: usize, phase: Phase };
++
++fn names(c: *const calls.Call, needle: []const u8) bool {
++    for (c.args) |x| switch (x.arg) {
++        .t => |t| {
++            const role = switch (t.role) {
++                .buf => |r| r,
++                .weight => |w| w,
++                .empty => continue,
++            };
++            if (std.mem.indexOf(u8, role, needle) != null) return true;
++        },
++        else => {},
++    };
++    return false;
++}
++
++// Generic GEMMs and fused kernels share names. Tensor roles identify the projection,
++// and unlabelled launches stay in its phase until the next semantic boundary.
++fn classify(prev: Phase, c: *const calls.Call) Phase {
++    const name = c.name;
++    if (eq(u8, name, "glue.engram_rows")) return .skip;
++    if (eq(u8, name, "glue.stage_in") or eq(u8, name, "_kv_store")) return .core;
++    if (eq(u8, name, "glue.mhc_swap") or calls.isExchange(c.*))
++        return if (names(c, "moe16") or names(c, "recv.moe")) .moe_comm else .attn_swap;
++    if (eq(u8, name, "glue.mhc_gather_out")) return if (prev == .moe_comm) .moe_comm else .attn_comm;
++    if (std.mem.indexOf(u8, name, "combine") != null or eq(u8, name, "glue.moe_sum") or names(c, ".moe.shared.")) return .moe_sh;
++    if (std.mem.endsWith(u8, name, ".route") or std.mem.startsWith(u8, name, "glue.gm_") or
++        std.mem.indexOf(u8, name, "x3gm") != null) return .moe_gm;
++    if (names(c, ".attn.wq_a")) return .replicated;
++    if (names(c, ".attn.wq_b")) return .qkv;
++    if (names(c, ".attn.wo_")) return .out;
++    return if (prev == .attn_swap) .attn_comm else prev;
++}
++
++const Plan = struct {
++    marks: std.ArrayList(Mark) = .empty,
++    layers: usize = 0,
++
++    fn build(a: std.mem.Allocator, cs: []const calls.Call, layers: []const u32) !Plan {
++        var p: Plan = .{};
++        var layer: usize = 0;
++        var phase: Phase = .skip;
++        var counted = false;
++        for (cs, 0..) |*c, i| {
++            if (c.begin == .layer and i != 0) {
++                layer += 1;
++                counted = false;
++            }
++            if (layer >= layers.len or layers[layer] >= 20) {
++                if (phase != .skip) try p.marks.append(a, .{ .at = i, .phase = .skip });
++                break;
++            }
++            // A layer starts by posting the previous MoE and preparing the next attention.
++            const next: Phase = if (c.begin == .layer)
++                .moe_comm
++            else if (phase == .skip and names(c, ".hc_attn"))
++                (if (layer == 0) .attn_comm else .moe_comm)
++            else
++                classify(phase, c);
++            if (!counted and next == .replicated) {
++                counted = true;
++                p.layers += 1;
++            }
++            if (next == phase) continue;
++            try p.marks.append(a, .{ .at = i, .phase = next });
++            phase = next;
++        }
++        return p;
++    }
++};
++
++pub const Profile = struct {
++    base: ?run.Timer,
++    marks: []const Mark,
++    events: []cuda.Event,
++    layers: usize,
++    n: usize,
++    report: bool,
++    index: usize = 0,
++    used: usize = 0,
++
++    // All host arrays belong to the segment arena. No CUDA allocations inside the timed loop.
++    pub fn init(a: std.mem.Allocator, runner: *run.Runner, cs: []const calls.Call, layers: []const u32, n: usize, report: bool) !?Profile {
++        const plan = try Plan.build(a, cs, layers);
++        if (plan.layers == 0) return null;
++        const marks = plan.marks.items;
++        const events = try a.alloc(cuda.Event, marks.len + @as(usize, @intFromBool(marks[marks.len - 1].phase != .skip)));
++        var made: usize = 0;
++        errdefer for (events[0..made]) |*ev| ev.deinit();
++        for (events) |*ev| {
++            ev.* = try cuda.Event.init(runner.d, true);
++            made += 1;
++        }
++        return .{ .base = runner.prof, .marks = marks, .events = events, .layers = plan.layers, .n = n, .report = report };
++    }
++
++    pub fn deinit(p: *Profile) void {
++        for (p.events) |*ev| ev.deinit();
++    }
++
++    pub fn timer(p: *Profile) run.Timer {
++        return .{ .ptr = p, .vtable = &vtable };
++    }
++
++    fn self(ptr: *anyopaque) *Profile {
++        return @ptrCast(@alignCast(ptr));
++    }
++
++    fn begin(ptr: *anyopaque) void {
++        if (self(ptr).base) |b| b.beginPrefill();
++    }
++
++    fn before(ptr: *anyopaque, s: cuda.Stream, c: *const calls.Call) !void {
++        const p = self(ptr);
++        if (p.used < p.marks.len and p.marks[p.used].at == p.index) {
++            try p.events[p.used].record(s);
++            p.used += 1;
++        }
++        p.index += 1;
++        if (p.base) |b| try b.before(s, c);
++    }
++
++    fn after(ptr: *anyopaque, s: cuda.Stream) !void {
++        if (self(ptr).base) |b| try b.after(s);
++    }
++
++    fn end(ptr: *anyopaque, s: cuda.Stream) !void {
++        const p = self(ptr);
++        if (p.used < p.events.len) try p.events[p.used].record(s);
++        // The existing per-call profiler already waits once at window end.
++        if (p.base) |b| try b.end(s) else try s.synchronize();
++        if (!p.report) return;
++        var ms = std.EnumArray(Phase, f64).initFill(0);
++        var total: f64 = 0;
++        for (p.marks, 0..) |mark, i| {
++            if (mark.phase == .skip) continue;
++            const dt = try p.events[i].elapsedMs(p.events[i + 1]);
++            ms.getPtr(mark.phase).* += dt;
++            total += dt;
++        }
++        // TP2 idealized savings: half the replicated front end plus the attention exchange.
++        const estimate = (ms.get(.replicated) * 0.5 + ms.get(.attn_swap)) / @as(f64, @floatFromInt(p.layers));
++        std.log.scoped(.dsv41).info("prefill-phase-profile: n={d} layers={d} total={d:.2}ms | qkv={d:.2} core={d:.2} out={d:.2} attn_comm={d:.2} moe_gm={d:.2} moe_sh={d:.2} moe_comm={d:.2} (removable_cqsp64_est={d:.3}ms/L)", .{
++            p.n,                                     p.layers,        total,           ms.get(.replicated) + ms.get(.qkv), ms.get(.core), ms.get(.out),
++            ms.get(.attn_swap) + ms.get(.attn_comm), ms.get(.moe_gm), ms.get(.moe_sh), ms.get(.moe_comm),                  estimate,
++        });
++    }
++
++    fn rows(_: *anyopaque, _: u64, _: bool) void {}
++    fn close(_: *anyopaque, _: std.Io) void {}
++    const vtable: run.Timer.VTable = .{ .begin = begin, .beginPrefill = begin, .before = before, .after = after, .end = end, .prefillRows = rows, .close = close };
++};
++
++test "prefill phase: off by default, no timing for short segments, rewind or decoder" {
++    const off = try @import("sys").environment.value(bool, "TF_DSV41_PF_PHASE_PROFILE", null, false);
++    try std.testing.expect(!eligible(off, 16256, .encoder));
++    try std.testing.expect(!eligible(true, 1023, .whole));
++    try std.testing.expect(!eligible(true, 2048, .rewind));
++    try std.testing.expect(!eligible(true, 2048, .decoder));
++    try std.testing.expect(eligible(true, 1024, .encoder) and eligible(true, 8064, .whole));
++}
++
++test "prefill phase: actual encoder roles, owner routing, workspace names and L20 cut" {
++    const check = @import("calls_check.zig");
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w: @import("block.zig").Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    const cfg: @import("config.zig").Config = .{};
++    var layers: [21]u32 = undefined;
++    for (&layers, 0..) |*l, i| l.* = @intCast(i);
++    const bp = @import("block_prefill.zig");
++    const pfd: @import("knob_types.zig").PfDense = .{};
++    const o = @import("forward_prefill_k4.zig").k4OptionsRows(.{ .gm_v2 = .one, .rg_tc = true, .pfd = &pfd, .pf_dense_fp8 = true, .gm_fp8 = true, .gm_fp8_v2 = true, .limit = 65536, .rope_rows = 67584, .mhc_pf_split = true, .mhc_pf_fused = true, .pf_router_own = true, .attn_pf_cuda = true }, 8064);
++    const cs = try bp.ownCalls(a, try bp.emitReplay(a, &cfg, &w, o, &layers, 8064, 0, .encoder), "k4~");
++    const plan = try Plan.build(a, cs, &layers);
++    try std.testing.expectEqual(@as(usize, 20), plan.layers);
++    var counts: std.EnumArray(Phase, usize) = .initFill(0);
++    for (plan.marks.items) |mark| counts.getPtr(mark.phase).* += 1;
++    for ([_]Phase{ .replicated, .qkv, .core, .out, .attn_swap, .moe_sh }) |phase|
++        try std.testing.expectEqual(@as(usize, 20), counts.get(phase));
++    const first = [_]Phase{ .attn_comm, .replicated, .qkv, .core, .out, .attn_swap, .attn_comm, .moe_gm, .attn_comm, .moe_gm, .moe_sh, .moe_comm };
++    for (first, 0..) |phase, i| try std.testing.expectEqual(phase, plan.marks.items[i].phase);
++    const whole = try bp.emitPrefill(a, &cfg, &w, .{ .gm_v2 = .one, .limit = 65536, .rope_rows = 67584 }, &layers, 1024, 0, false);
++    const full = try Plan.build(a, whole, &layers);
++    try std.testing.expectEqual(@as(usize, 20), full.layers);
++    const last = plan.marks.items[plan.marks.items.len - 1];
++    try std.testing.expect(last.phase == .skip and cs[last.at].begin == .layer);
++}
++
++test "prefill phase: one event per transition, one final wait, no events when disabled" {
++    const abi = cuda.abi;
++    const Probe = struct {
++        var records: usize = 0;
++        var waits: usize = 0;
++        fn record(_: abi.Event, _: abi.Stream) callconv(.c) abi.Result {
++            records += 1;
++            return 0;
++        }
++        fn sync(_: abi.Stream) callconv(.c) abi.Result {
++            waits += 1;
++            return 0;
++        }
++    };
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    var d = @import("load_mock.zig").init();
++    d.api.cuEventRecord = Probe.record;
++    d.api.cuStreamSynchronize = Probe.sync;
++    var r: run.Runner = .{ .gpa = t.allocator, .d = &d, .stream = .{ .d = &d, .handle = null }, .kernels = undefined, .triton = undefined, .weights = undefined };
++    const q: calls.Call = .{ .triton = false, .name = "rot", .args = &.{.{ .arg = .{ .t = .{ .role = .{ .weight = "L0.attn.wq_a.suh" }, .dt = .f16, .shape = &.{1}, .stride = &.{1} } } }} };
++    const cs = [_]calls.Call{ q, q, .{ .triton = false, .name = "glue.stage_in", .args = &.{} } };
++    for ([_]bool{ false, true }) |on| {
++        if (eligible(on, 1024, .encoder)) {
++            var p = (try Profile.init(arena.allocator(), &r, &cs, &.{0}, 1024, false)).?;
++            defer p.deinit();
++            const timer = p.timer();
++            timer.beginPrefill();
++            for (&cs) |*c| {
++                try timer.before(r.stream, c);
++                try timer.after(r.stream);
++            }
++            try timer.end(r.stream);
++        }
++        try t.expectEqual(@as(usize, if (on) 3 else 0), Probe.records);
++        try t.expectEqual(@as(usize, @intFromBool(on)), Probe.waits);
++    }
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 5a695ed9b..62e0baff7 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -103,6 +103,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_JOIN_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_TAIL_JOIN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_WS_SHARE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_PF_PHASE_PROFILE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_KEEP_WS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DENSE_NON_POW2_SK", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (1 allows non-power-of-two dense split-K when sms > 48; default 0)" },
+     .{ .name = "TF_DSV41_DENSE3_MINB4", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (1 uses 4-CTA/SM M<=8 dense3 WK=4 kernels; default 0)" },

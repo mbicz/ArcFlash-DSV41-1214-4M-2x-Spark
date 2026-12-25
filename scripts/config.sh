@@ -256,6 +256,7 @@ KV_SPLIT_UNION_MIB="${KV_SPLIT_UNION_MIB:-256}"
 # and PREFILL_CHUNK/PREFILL_ROWS <= 2048 is requested, PF_8K auto-defaults to 0 so serve_knobs
 # and kv/sched stay in sync.
 PF_4K="${PF_4K:-0}"
+PF_PHASE_PROFILE="${PF_PHASE_PROFILE:-${TF_DSV41_PF_PHASE_PROFILE:-0}}"
 PF_16K="${PF_16K:-${TF_DSV41_PF_16K:-0}}"
 PF_16K_MEMORY_OK="${PF_16K_MEMORY_OK:-${TF_DSV41_PF_16K_MEMORY_OK:-0}}"
 if [[ "$PF_16K" == 1 ]]; then PF_8K="${PF_8K:-0}"; fi
@@ -671,6 +672,7 @@ check_prefill_rows() {
     die "PREFILL_EVEN_ROWS must be 0..16256 in multiples of 16"
   [[ "$ADMIT_COALESCE_MS" =~ ^[0-9]{1,2}$ ]] && (( 10#$ADMIT_COALESCE_MS <= 50 )) ||
     die "ADMIT_COALESCE_MS must be 0..50"
+  [[ "$PF_PHASE_PROFILE" =~ ^[01]$ ]] || die "PF_PHASE_PROFILE must be 0 or 1"
   [[ "$PF_16K" =~ ^[01]$ && "$PF_16K_MEMORY_OK" =~ ^[01]$ ]] || die "PF_16K and PF_16K_MEMORY_OK must be 0 or 1"
   if [[ "$PF_16K" == 1 ]]; then
     [[ "$PF_16K_MEMORY_OK" == 1 ]] || die "PF_16K=1 requires PF_16K_MEMORY_OK=1"
@@ -842,6 +844,7 @@ dsv41_engine_env() {
   [[ -z "$MHC_PROJ_MIN_ROWS" ]] || _out+=("TF_DSV41_MHC_PROJ_MIN_ROWS=$MHC_PROJ_MIN_ROWS")
   [[ -z "${COEF_LATE:-}" ]] || _out+=("TF_DSV41_COEF_LATE=$COEF_LATE")
   [[ "${GM_GU2:-0}" != "1" ]] || _out+=("TF_DSV41_GM_GU2=1")
+  [[ "$PF_PHASE_PROFILE" != 1 ]] || _out+=("TF_DSV41_PF_PHASE_PROFILE=1")
   [[ "$PF_16K" != 1 ]] || _out+=("TF_DSV41_PF_16K=1" "TF_DSV41_PF_16K_MEMORY_OK=$PF_16K_MEMORY_OK")
   [[ "$PREFILL_EVEN_ROWS" == 0 ]] || _out+=("TF_DSV41_PREFILL_EVEN_ROWS=$PREFILL_EVEN_ROWS")
   [[ "$ADMIT_COALESCE_MS" == 0 ]] || _out+=("TF_DSV41_ADMIT_COALESCE_MS=$ADMIT_COALESCE_MS")
