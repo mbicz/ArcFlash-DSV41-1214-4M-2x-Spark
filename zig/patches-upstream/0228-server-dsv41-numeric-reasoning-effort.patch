@@ -1,0 +1,373 @@
+From 7cead3cff0082a6c67b20f5e574ec8fe403742bd Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Fri, 25 Dec 2026 16:47:10 -0500
+Subject: [PATCH] server: accept numeric reasoning effort for the native
+ DeepSeek encoder
+
+---
+ zig/src/server/anthropic.zig             |  4 +-
+ zig/src/server/anthropic_translate.zig   | 11 ++--
+ zig/src/server/chat.zig                  |  2 +-
+ zig/src/server/deepseek_fixture_test.zig | 30 +++++++---
+ zig/src/server/fields.zig                | 63 ++++++++++++++++++---
+ zig/src/server/hf_text.zig               |  4 +-
+ zig/src/server/openai.zig                |  2 +-
+ zig/src/server/thinking_request_test.zig | 71 ++++++++++++++++++++++++
+ zig/src/server/tokens.zig                |  2 +-
+ 9 files changed, 162 insertions(+), 27 deletions(-)
+
+diff --git a/zig/src/server/anthropic.zig b/zig/src/server/anthropic.zig
+index dffae7182..80f294f64 100644
+--- a/zig/src/server/anthropic.zig
++++ b/zig/src/server/anthropic.zig
+@@ -48,7 +48,7 @@ fn sendError(conn: *Conn, a: Allocator, message: []const u8, status: u16) void {
+ 
+ /// Rendered like the chat route renders, without generating: the prompt's token count.
+ fn countTokens(srv: *Server, cx: *Cx, chat: Value, client_thinking: bool) errors.Refused!usize {
+-    const thinking = try fields.thinkingFields(cx, chat, srv.effort_levels);
++    const thinking = try fields.thinkingFields(cx, chat, srv.effort_levels, srv.text.native_deepseek);
+     const prefill = chat.get("continue_final_message") != null; // a prefill counts the prompt that continues it
+     const on = thinking.enable orelse (srv.config.enable_thinking and !prefill); // as chat.prepare decides it
+     cx.clear_thinking = thinking.clear;
+@@ -81,7 +81,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+             .ok => |v| v,
+             .err => |m| return sendError(conn, a, m, 400),
+         };
+-        const chat = translate_mod.translate(&cx, body, count) catch return sendError(conn, a, cx.message, cx.status());
++        const chat = translate_mod.translateFor(&cx, body, count, srv.text.native_deepseek) catch return sendError(conn, a, cx.message, cx.status());
+         if (count) {
+             const n = countTokens(srv, &cx, chat, translate_mod.thinkingSent(body)) catch return sendError(conn, a, cx.message, cx.status());
+             const o = json.newObject(a) catch return;
+diff --git a/zig/src/server/anthropic_translate.zig b/zig/src/server/anthropic_translate.zig
+index dae35ea6c..a6fa6b5c6 100644
+--- a/zig/src/server/anthropic_translate.zig
++++ b/zig/src/server/anthropic_translate.zig
+@@ -258,6 +258,10 @@ fn positiveInt(v: ?Value) ?i64 {
+ 
+ /// The chat request a Messages request runs as; ``count`` for count_tokens (max_tokens is not required).
+ pub fn translate(cx: *Cx, body: Value, count: bool) errors.Refused!Value {
++    return translateFor(cx, body, count, false);
++}
++
++pub fn translateFor(cx: *Cx, body: Value, count: bool, native_deepseek: bool) errors.Refused!Value {
+     const a = cx.a;
+     if (body != .object) return cx.refuse("request body must be an object");
+     if (json.truthyField(body, "execution_witness")) return cx.refuse("execution_witness is supported on /v1/chat/completions and /v1/completions only");
+@@ -345,11 +349,8 @@ pub fn translate(cx: *Cx, body: Value, count: bool) errors.Refused!Value {
+     const config = body.field("output_config") orelse Value{ .object = try json.newObject(a) };
+     if (config != .object) return cx.refuse("output_config must be an object");
+     if (config.get("effort")) |e| {
+-        const known = e == .string and for (fields.efforts) |name| {
+-            if (std.mem.eql(u8, name, e.string)) break true;
+-        } else false;
+-        if (!known) return cx.refuse("unsupported output_config.effort");
+-        try chat.put(a, "reasoning_effort", e);
++        const effort = fields.requestEffort(e, native_deepseek) orelse return cx.refuse("unsupported output_config.effort");
++        try chat.put(a, "reasoning_effort", .{ .string = effort });
+     }
+     if (config.field("format")) |fmt| {
+         const schema = fmt.get("schema");
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 49fc82b35..a1733e184 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -382,7 +382,7 @@ test "effortBudget and resolveThinkingBudget: zero inherits effort/global defaul
+     defer arena.deinit();
+     var cx: Cx = .{ .a = arena.allocator() };
+     const body = (try json.parse(arena.allocator(), "{\"reasoning_effort\":\"low\"}")).ok;
+-    const tf = try fields_mod.thinkingFields(&cx, body, &.{"high"});
++    const tf = try fields_mod.thinkingFields(&cx, body, &.{"high"}, false);
+     try std.testing.expectEqualStrings("high", tf.effort.?);
+     try std.testing.expectEqualStrings("low", tf.raw_effort.?);
+     try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, tf.raw_effort));
+diff --git a/zig/src/server/deepseek_fixture_test.zig b/zig/src/server/deepseek_fixture_test.zig
+index 609653799..0fdf929d1 100644
+--- a/zig/src/server/deepseek_fixture_test.zig
++++ b/zig/src/server/deepseek_fixture_test.zig
+@@ -153,6 +153,18 @@ test "DeepSeek chat: licensed encoder fixture through the server render path" {
+             } else rejected += 1;
+             continue;
+         };
++        // Two formerly rejected numeric requests also have valid messages. Case 318 recorded the fallback 75.
++        const id = c.get("id").?.int64().?;
++        if (id == 318 or id == 325) {
++            const recorded = c.get("prompt").?.string;
++            const expected = if (id == 318)
++                try std.mem.replaceOwned(u8, a, recorded, "Reasoning Effort: 75 (range", "Reasoning Effort: 1 (range")
++            else
++                recorded;
++            try std.testing.expectEqualStrings(expected, probe.rendered.text);
++            compatibility += 1;
++            continue;
++        }
+         if (!ok and compatibilityCase(c)) {
+             try std.testing.expectEqualStrings(c.get("prompt").?.string, probe.rendered.text);
+             try checkEncoder(a, c);
+@@ -173,9 +185,9 @@ test "DeepSeek chat: licensed encoder fixture through the server render path" {
+     try std.testing.expectEqual(@as(usize, 50), equal);
+     try std.testing.expectEqual(@as(usize, 3), qualified);
+     try std.testing.expectEqual(@as(usize, 25), refused);
+-    try std.testing.expectEqual(@as(usize, 242), rejected);
++    try std.testing.expectEqual(@as(usize, 240), rejected);
+     try std.testing.expectEqual(@as(usize, 0), unexpected);
+-    try std.testing.expectEqual(@as(usize, 8), compatibility);
++    try std.testing.expectEqual(@as(usize, 10), compatibility);
+ }
+ 
+ // These rejected API cases record budgets 50 and 100; replay their prompts through the equivalent named client efforts.
+@@ -324,18 +336,22 @@ fn checkEffort(srv: *Server, p: *Probe, a: std.mem.Allocator, c: json.Value) !vo
+     defer srv.config.enable_thinking = saved_default;
+     srv.config.enable_thinking = c.get("default_thinking").?.bool;
+     const b = (try json.parse(a, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")).ok;
+-    try b.object.put(a, "reasoning_effort", c.get("effort_field").?);
++    const field = c.get("effort_field").?;
++    try b.object.put(a, "reasoning_effort", field);
++    // The old HTTP contract rejected the fixture's integers and decimal string even on a valid one-turn chat.
++    const numeric = field == .int or (field == .string and std.mem.eql(u8, field.string, "75"));
++    const accepted = numeric or c.get("effort_ok").?.bool;
+     var cx: Cx = .{ .a = a };
+     const input = @import("openai.zig").chatInput(srv, &cx, b) catch |err| {
+-        try std.testing.expect(!c.get("effort_ok").?.bool);
++        try std.testing.expect(!accepted);
+         try std.testing.expectEqual(error.Refused, err);
+         return;
+     };
+-    try std.testing.expect(c.get("effort_ok").?.bool);
++    try std.testing.expect(accepted);
+     const thinking = input.fields.get("enable_thinking").?.bool;
+-    try std.testing.expectEqual(c.get("effort_thinking").?.bool, thinking);
++    try std.testing.expectEqual(numeric or c.get("effort_thinking").?.bool, thinking);
+     _ = try @import("prompt.zig").renderIds(srv, &cx, input.messages, input.tools, thinking, input.fields.get("reasoning_effort").?.string, true);
+-    if (c.field("effort_budget")) |budget| {
++    if (c.field(if (numeric) "budget" else "effort_budget")) |budget| {
+         const prefix = try std.fmt.allocPrint(a, "Reasoning Effort: {d} (range", .{budget.int64().?});
+         try std.testing.expect(std.mem.indexOf(u8, p.rendered.text, prefix) != null);
+         try std.testing.expect(std.mem.endsWith(u8, p.rendered.text, "<｜Assistant｜><think>"));
+diff --git a/zig/src/server/fields.zig b/zig/src/server/fields.zig
+index b280a2946..64be5d261 100644
+--- a/zig/src/server/fields.zig
++++ b/zig/src/server/fields.zig
+@@ -232,7 +232,7 @@ fn thinkingSwitch(v: ?Value) ?bool {
+ pub const Thinking = struct { effort: ?[]const u8 = null, raw_effort: ?[]const u8 = null, enable: ?bool = null, clear: ?bool = null };
+ 
+ /// ``thinking_fields``: a request's effort and thinking switch where it sets them.
+-pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.Refused!Thinking {
++pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8, native_deepseek: bool) errors.Refused!Thinking {
+     var out: Thinking = .{};
+     const raw = body.get("chat_template_kwargs");
+     const kwargs: ?Value = if (raw != null and raw.?.truthy()) raw.? else null;
+@@ -249,10 +249,13 @@ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.R
+         effort = k.field("reasoning_effort");
+     };
+     if (effort) |e| {
+-        if (e != .string or !isEffort(e.string)) return cx.refuse("reasoning_effort must be none, minimal, low, medium, high, xhigh or max");
+-        out.raw_effort = e.string;
+-        out.effort = coerceEffort(e.string, levels);
+-        out.enable = !std.mem.eql(u8, e.string, "none");
++        const name = requestEffort(e, native_deepseek) orelse return cx.refuse(if (native_deepseek)
++            "reasoning_effort must be none, minimal, low, medium, high, xhigh, max or an integer from 1 to 100"
++        else
++            "reasoning_effort must be none, minimal, low, medium, high, xhigh or max");
++        out.raw_effort = name;
++        out.effort = coerceEffort(name, levels);
++        out.enable = !std.mem.eql(u8, name, "none");
+     }
+     if (kw_object) if (enable) |on| {
+         out.enable = on.truthy();
+@@ -271,9 +274,20 @@ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.R
+     return out;
+ }
+ 
+-fn isEffort(s: []const u8) bool {
+-    for (efforts) |e| if (std.mem.eql(u8, e, s)) return true;
+-    return false;
++/// JSON integers retain their spelling. Only the native DeepSeek encoder accepts canonical decimals 1..100.
++pub fn requestEffort(value: Value, native_deepseek: bool) ?[]const u8 {
++    if (value == .string) {
++        for (efforts) |e| if (std.mem.eql(u8, e, value.string)) return e;
++    }
++    if (!native_deepseek) return null;
++    const s = switch (value) {
++        .int, .string => |text| text,
++        else => return null,
++    };
++    if (s.len == 0 or s.len > 3 or s[0] == '0') return null;
++    for (s) |c| if (!std.ascii.isDigit(c)) return null;
++    if (s.len == 3 and !std.mem.eql(u8, s, "100")) return null;
++    return s;
+ }
+ 
+ fn order(name: []const u8) ?usize {
+@@ -432,3 +446,36 @@ test "repetition capability checks the effective float32 factor" {
+     try std.testing.expectEqual(@as(f32, 1), try repetitionFactor(&cx, 0.99999999, false, "test"));
+     try std.testing.expectError(error.Refused, repetitionFactor(&cx, 1.0000002, false, "test"));
+ }
++
++test "only native DeepSeek admits canonical numeric efforts, independent of named template levels" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var cx: Cx = .{ .a = a };
++    for (1..101) |n| {
++        const s = try std.fmt.allocPrint(a, "{d}", .{n});
++        for ([_]Value{ .{ .int = s }, .{ .string = s } }) |v| {
++            const obj = try json.newObject(a);
++            try obj.put(a, "reasoning_effort", v);
++            const body = Value{ .object = obj };
++            const got = try thinkingFields(&cx, body, &efforts, true);
++            try t.expect(got.enable.?);
++            try t.expectEqualStrings(s, got.raw_effort.?);
++            try t.expectEqualStrings(s, got.effort.?);
++            try t.expectError(error.Refused, thinkingFields(&cx, body, &efforts, false));
++            try t.expectEqual(@as(u16, 400), cx.status());
++        }
++    }
++    for (efforts) |name| {
++        for ([_]bool{ false, true }) |native| {
++            try t.expectEqualStrings(name, requestEffort(.{ .string = name }, native).?);
++        }
++    }
++    const override = (try json.parse(a,
++        \\{"reasoning_effort":37,"chat_template_kwargs":{"reasoning_effort":"low","enable_thinking":false}}
++    )).ok;
++    const overridden = try thinkingFields(&cx, override, &efforts, true);
++    try t.expect(!overridden.enable.?);
++    try t.expectEqualStrings("37", overridden.effort.?);
++}
+diff --git a/zig/src/server/hf_text.zig b/zig/src/server/hf_text.zig
+index ab48d45f3..9506f4c5a 100644
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -571,10 +571,10 @@ test "chat_template_kwargs.clear_thinking: a bool, null as unset, anything else
+         .{ .body = "{\"chat_template_kwargs\":{\"clear_thinking\":true}}", .want = true },
+         .{ .body = "{\"chat_template_kwargs\":{\"clear_thinking\":false,\"enable_thinking\":true}}", .want = false },
+     };
+-    for (cases) |c| try std.testing.expectEqual(c.want, (try fields.thinkingFields(&cx, (try json.parse(a, c.body)).ok, &.{})).clear);
++    for (cases) |c| try std.testing.expectEqual(c.want, (try fields.thinkingFields(&cx, (try json.parse(a, c.body)).ok, &.{}, false)).clear);
+     for ([_][]const u8{ "1", "\"true\"", "{}" }) |bad| {
+         const body = try std.fmt.allocPrint(a, "{{\"chat_template_kwargs\":{{\"clear_thinking\":{s}}}}}", .{bad});
+-        try std.testing.expectError(error.Refused, fields.thinkingFields(&cx, (try json.parse(a, body)).ok, &.{}));
++        try std.testing.expectError(error.Refused, fields.thinkingFields(&cx, (try json.parse(a, body)).ok, &.{}, false));
+         try std.testing.expectEqualStrings("chat_template_kwargs.clear_thinking must be true or false", cx.message);
+     }
+ }
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index 949e45639..25f7517ba 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -171,7 +171,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+     // a choice's rows or required call would be its own: these alone do not split over n choices
+     if (n > 1 and (logprobs != null or sampling.contains("tool_call_required"))) return cx.refuse("n above 1 cannot be served with logprobs or a required tool call");
+     if (n > 1 and cortheon.engages(srv, cx.a, raw, is_chat, &input)) return cx.refuse("n above 1 is not served by --cortheon's turn loop: send \"cortheon\": false");
+-    const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);
++    const thinking = try fields.thinkingFields(cx, body, srv.effort_levels, srv.text.native_deepseek);
+     if (thinking.effort) |e| try sampling.put(cx.a, "reasoning_effort", .{ .string = e });
+     if (thinking.enable) |on| try sampling.put(cx.a, "enable_thinking", .{ .bool = on });
+     if (thinking.clear) |c| try sampling.put(cx.a, "clear_thinking", .{ .bool = c });
+diff --git a/zig/src/server/thinking_request_test.zig b/zig/src/server/thinking_request_test.zig
+index 7d2f63985..5f3886efb 100644
+--- a/zig/src/server/thinking_request_test.zig
++++ b/zig/src/server/thinking_request_test.zig
+@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
+ 
+ const Script = struct {
+     seen: bool = false,
++    budget: u32 = 0,
+     prompt: [4096]u32 = undefined,
+     count: usize = 0,
+     emit: []const u32 = &.{2},
+@@ -26,6 +27,7 @@ const Script = struct {
+     fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
+         const s: *Script = @ptrCast(@alignCast(ctx));
+         s.seen = true;
++        s.budget = request.think_budget;
+         s.count = request.prompt.len;
+         @memcpy(s.prompt[0..s.count], request.prompt);
+         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+@@ -484,3 +486,72 @@ test "Inkling 2 thinking budget: a channel grammar waits for its own close witho
+     if (answer) |bits| t.allocator.free(bits);
+     try t.expect(answer != null);
+ }
++
++test "thinking request: numeric DeepSeek effort reaches chat, Responses and Messages unchanged" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f = try fixture.Fixture.init(a, t.io, null);
++    defer f.deinit();
++    const mini = try std.Io.Dir.cwd().readFileAlloc(t.io, "zig/src/families/deepseek_v41/fixtures/serve/mini_tokenizer.json", a, .limited(1 << 20));
++    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "tokenizer.json", .data = mini });
++    try f.tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
++    var problem: []const u8 = "";
++    const hf = try HfText.load(a, t.io, f.path, null, a, &problem);
++    defer hf.deinit();
++    const text = hf.text();
++    var script: Script = .{};
++    const srv = try Server.init(a, t.io, script.engine(), text, .{
++        .served_name = "m",
++        .model_ids = &.{"m"},
++        .enable_thinking = false,
++        .use_drafts = false,
++        .thinking_budget_low = 1024,
++        .thinking_budget_medium = 4096,
++    }, null);
++    defer srv.deinit();
++    const messages = try @import("control_tokens_fixture.zig").messages(a, "H");
++    const rendered = try text.render(a, messages, .{ .enable_thinking = true, .reasoning_effort = "37" }, &problem);
++    const header = "Reasoning Effort: 37 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
++    try t.expect(std.mem.indexOf(u8, rendered.text, header) != null);
++    const ids = try rendered.encode(text, a, &problem);
++    for ([_][]const u8{ "37", "\"37\"" }) |value| {
++        const direct = try std.fmt.allocPrint(a, ",\"reasoning_effort\":{s}", .{value});
++        const nested = try std.fmt.allocPrint(a, ",\"chat_template_kwargs\":{{\"reasoning_effort\":{s}}}", .{value});
++        for ([_][]const u8{ direct, nested }) |extra| {
++            const whole = try post(srv, a, &script, extra);
++            try t.expectEqual(@as(u32, 0), script.budget);
++            try t.expectEqualStrings("37", whole.get("tensorfold").?.strField("reasoning_effort").?);
++            try t.expectEqualSlices(u32, ids, script.prompt[0..script.count]);
++        }
++        const reasoning = try std.fmt.allocPrint(a, ",\"reasoning\":{{\"effort\":{s}}}", .{value});
++        script.seen = false;
++        try checkRoute(srv, a, &script, .responses, reasoning, 200, ids);
++        const config = try std.fmt.allocPrint(a, ",\"thinking\":{{\"type\":\"adaptive\"}},\"output_config\":{{\"effort\":{s}}}", .{value});
++        script.seen = false;
++        try checkRoute(srv, a, &script, .messages, config, 200, ids);
++    }
++    srv.config.thinking_budget = 256;
++    _ = try post(srv, a, &script, ",\"reasoning_effort\":37");
++    try t.expectEqual(@as(u32, 256), script.budget);
++    _ = try post(srv, a, &script, ",\"reasoning_effort\":37,\"thinking_budget\":96");
++    try t.expectEqual(@as(u32, 96), script.budget);
++    try t.expectEqualSlices(u32, ids, script.prompt[0..script.count]);
++    const chat = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"H\"}],\"max_tokens\":2,";
++    for ([_][]const u8{ "0", "-1", "101", "37.5", "37.0", "true", "false", "\"0\"", "\"101\"", "\"037\"", "\"+37\"", "\" 37\"", "\"3_7\"", "\"ultra\"" }) |bad| {
++        const routes = [_]struct { []const u8, []const u8, []const u8 }{
++            .{ "/v1/chat/completions", chat ++ "\"reasoning_effort\":", "}" },
++            .{ "/v1/chat/completions", chat ++ "\"chat_template_kwargs\":{\"reasoning_effort\":", "}}" },
++            .{ "/v1/responses", "{\"model\":\"m\",\"input\":\"H\",\"store\":false,\"reasoning\":{\"effort\":", "}}" },
++            .{ "/v1/messages", chat ++ "\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":", "}}" },
++        };
++        for (routes) |route| {
++            script.seen = false;
++            const sent = try exchange(srv, route[0], try std.mem.concat(a, u8, &.{ route[1], bad, route[2] }));
++            defer t.allocator.free(sent.body);
++            try t.expectEqual(@as(u16, 400), sent.status);
++            try t.expect(!script.seen);
++        }
++    }
++}
+diff --git a/zig/src/server/tokens.zig b/zig/src/server/tokens.zig
+index 94a332fb7..a75f42a48 100644
+--- a/zig/src/server/tokens.zig
++++ b/zig/src/server/tokens.zig
+@@ -32,7 +32,7 @@ pub fn messageIds(srv: *Server, cx: *Cx, body: Value) errors.Refused![]const u32
+         error.Refused => return cx.refuse(cx.message), // a ValueError here is a RequestError
+         else => |x| return x,
+     };
+-    const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);
++    const thinking = try fields.thinkingFields(cx, body, srv.effort_levels, srv.text.native_deepseek);
+     const on = thinking.enable orelse srv.config.enable_thinking;
+     cx.clear_thinking = thinking.clear;
+     cx.named_effort = fields.namedEffort(thinking.effort, srv.effort_levels);

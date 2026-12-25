@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Generate a SparkModelBench capability_supplement.json for DeepSeek-V4.1-Flash reasoning modes.
 
-Probes the three model-specific reasoning controls beyond the standard low/high
+By default, probes the three model-specific reasoning controls beyond the standard low/high
 probes already recorded in capabilities.json:
   1. thinking_off:    chat_template_kwargs.enable_thinking = false
   2. max_effort:      reasoning_effort = "max"
   3. thinking_budget: non-preset integer thinking_budget (default: 96), run on
                       the same multi-step puzzle as max_effort to verify that the
                       numeric budget visibly caps reasoning tokens below max_effort.
+
+Use --numeric-effort 37 to also check that TensorFold reports the requested effort.
 
 The output matches SparkModelBench's leaderboard/capabilities.py:read_receipt()
 schema (top-level feature dict with request, response, and check; zero HTTP
@@ -56,10 +58,12 @@ def _reasoning_tokens(response: dict[str, Any]) -> int | None:
     return None
 
 
-def build_requests(model: str, a: int = DEFAULT_A, budget: int = DEFAULT_BUDGET) -> list[dict[str, Any]]:
+def build_requests(
+    model: str, a: int = DEFAULT_A, budget: int = DEFAULT_BUDGET, *, numeric_effort: int | None = None,
+) -> list[dict[str, Any]]:
     off_messages = [{"role": "user", "content": f"Calculate {a} times 13. Return only the number."}]
     puzzle_messages = [{"role": "user", "content": PUZZLE_PROMPT}]
-    return [
+    requests = [
         {
             "mode": "thinking_off",
             "path": "/v1/chat/completions",
@@ -94,6 +98,21 @@ def build_requests(model: str, a: int = DEFAULT_A, budget: int = DEFAULT_BUDGET)
             },
         },
     ]
+    if numeric_effort is not None:
+        if type(numeric_effort) is not int or not 1 <= numeric_effort <= 100:
+            raise ValueError("numeric effort must be an integer from 1 to 100")
+        requests.append({
+            "mode": "numeric_effort",
+            "path": "/v1/chat/completions",
+            "body": {
+                "model": model,
+                "messages": puzzle_messages,
+                "temperature": 0,
+                "max_tokens": 2048,
+                "reasoning_effort": numeric_effort,
+            },
+        })
+    return requests
 
 
 def evaluate_response(mode: str, response: dict[str, Any], expected_num: str) -> tuple[bool, str]:
@@ -125,13 +144,15 @@ def capture_supplement(
     a: int = DEFAULT_A,
     budget: int = DEFAULT_BUDGET,
     build_note: str = "",
+    numeric_effort: int | None = None,
 ) -> tuple[dict[str, Any], bool]:
     expected_by_mode = {
         "thinking_off": str(a * 13),
         "max_effort": PUZZLE_ANSWER,
         "thinking_budget": PUZZLE_ANSWER,
+        "numeric_effort": PUZZLE_ANSWER,
     }
-    requests = build_requests(model, a=a, budget=budget)
+    requests = build_requests(model, a=a, budget=budget, numeric_effort=numeric_effort)
     responses: list[dict[str, Any]] = []
     by_mode: dict[str, dict[str, Any]] = {}
     results: dict[str, bool] = {}
@@ -143,6 +164,11 @@ def capture_supplement(
         responses.append({"mode": mode, "response": resp})
         by_mode[mode] = resp
         ok, detail = evaluate_response(mode, resp, expected_by_mode[mode])
+        if ok and mode == "numeric_effort":
+            runtime = resp.get("tensorfold")
+            reported = runtime.get("reasoning_effort") if isinstance(runtime, dict) else None
+            if reported != str(numeric_effort):
+                ok, detail = False, f"tensorfold.reasoning_effort={reported!r} (expected {str(numeric_effort)!r})"
         results[mode] = ok
         details[mode] = detail
 
@@ -190,6 +216,13 @@ def capture_supplement(
             },
         }
     }
+    if numeric_effort is not None:
+        check = supplement["reasoning"]["check"]
+        check["description"] += f" Also verify integer reasoning_effort={numeric_effort} independently of thinking_budget."
+        check["expected"]["numeric_effort"] = (
+            f"finish_reason == stop, content == {PUZZLE_ANSWER}, non-empty reasoning/reasoning_content, "
+            f"and tensorfold.reasoning_effort == '{numeric_effort}'"
+        )
     return supplement, passed
 
 
@@ -225,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--a", type=int, default=DEFAULT_A, help=f"Multiplicand for a*13 check (default: {DEFAULT_A})")
     ap.add_argument("--budget", type=int, default=DEFAULT_BUDGET,
                     help=f"Non-preset integer thinking_budget to test (default: {DEFAULT_BUDGET})")
+    ap.add_argument("--numeric-effort", type=int, help="Also check integer reasoning_effort (1..100) and its TensorFold echo")
     ap.add_argument("--build-note", default="", help="Optional build/commit note recorded in check.description")
     ap.add_argument("--timeout", type=float, default=180.0, help="Per-request HTTP timeout in seconds")
     ap.add_argument("--out", required=True, help="Output path for capability_supplement.json")
@@ -234,12 +268,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.budget <= 0:
         ap.error("--budget must be a positive integer")
 
+    if args.numeric_effort is not None and not 1 <= args.numeric_effort <= 100:
+        ap.error("--numeric-effort must be an integer from 1 to 100")
+
     model = args.model or discover_model(args.base_url, args.api_key, args.timeout)
 
     def send(path: str, payload: dict[str, Any]) -> dict[str, Any]:
         return _http_json(args.base_url, path, payload, args.api_key, args.timeout)
 
-    supplement, passed = capture_supplement(send, model, a=args.a, budget=args.budget, build_note=args.build_note)
+    supplement, passed = capture_supplement(
+        send, model, a=args.a, budget=args.budget, build_note=args.build_note, numeric_effort=args.numeric_effort,
+    )
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

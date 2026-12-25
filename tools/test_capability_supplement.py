@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -100,6 +101,41 @@ class CapabilitySupplementTest(unittest.TestCase):
                     self.assertEqual(direct["supplement"], supplement)
                 finally:
                     sys.path.remove(str(smb_cap.parent))
+
+    @patch("sys.stdout")
+    def test_numeric_effort_cli_records_integer_and_checks_metadata(self, _stdout):
+        def reply(base_url, path, body, api_key, timeout):
+            if "chat_template_kwargs" in body:
+                return _mock_reply("3718")
+            result = _mock_reply("7", reasoning="check")
+            if body.get("reasoning_effort") == 37:
+                self.assertIs(type(body["reasoning_effort"]), int)
+                self.assertNotIn("thinking_budget", body)
+                result["tensorfold"] = {"reasoning_effort": echo}
+            return result
+
+        with tempfile.TemporaryDirectory() as td, patch.object(cs, "_http_json", reply):
+            out = Path(td) / "capability_supplement.json"
+            for echo, code in (("37", 0), ("medium", 1), (None, 1)):
+                with self.subTest(echo=echo):
+                    self.assertEqual(cs.main(["--model", "m", "--numeric-effort", "37", "--out", str(out)]), code)
+                    evidence = json.loads(out.read_text())["reasoning"]
+                    self.assertEqual(evidence["request"][-1]["body"]["reasoning_effort"], 37)
+                    self.assertEqual(evidence["check"]["results"]["numeric_effort"], code == 0)
+                    self.assertIn("37", evidence["check"]["expected"]["numeric_effort"])
+
+    def test_numeric_effort_range(self):
+        for n in (1, 100):
+            self.assertEqual(cs.build_requests("m", numeric_effort=n)[-1]["body"]["reasoning_effort"], n)
+        for n in (0, -1, 101, True, 37.5, "37"):
+            with self.assertRaises(ValueError):
+                cs.build_requests("m", numeric_effort=n)
+        with patch.object(cs, "_http_json") as http, patch("sys.stderr"):
+            for value in ("0", "101", "37.5"):
+                with self.assertRaises(SystemExit) as err:
+                    cs.main(["--numeric-effort", value, "--out", "unused"])
+                self.assertEqual(err.exception.code, 2)
+            http.assert_not_called()
 
     def test_detects_failures_for_each_mode(self):
         # thinking_off leaking reasoning must fail.
