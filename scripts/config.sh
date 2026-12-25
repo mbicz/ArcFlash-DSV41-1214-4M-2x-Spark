@@ -74,6 +74,21 @@ ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd50
 ZIG_MIRRORS="${ZIG_MIRRORS-https://zig.linus.dev/zig}"
 BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
 
+# Only the explicit opt-in selects the pinned toolkit stage.
+CUDA_135="${CUDA_135:-0}"
+case "$CUDA_135" in
+  0) CUDA_TOOLKIT_TAG=13.0 ;;
+  1) CUDA_TOOLKIT_TAG="${CUDA_TOOLKIT_TAG:-13.5.79}"
+     [[ "$CUDA_TOOLKIT_TAG" == 13.5.79 ]] || { echo "CUDA_135 requires CUDA_TOOLKIT_TAG=13.5.79" >&2; return 1; } ;;
+  *) echo "CUDA_135 must be 0 or 1" >&2; return 1 ;;
+esac
+
+cuda_driver_ok() {
+  local version=$1
+  [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] &&
+    [[ "$(printf '%s\n' 595.91.07 "$version" | LC_ALL=C sort -V | head -1)" == 595.91.07 ]]
+}
+
 # Build-only reference tools for Triton AOT cubins (aot/) and RoPE tables (rope.bin)
 REF_TF_REV="${REF_TF_REV:-c4646171139ee8a3c38103eaa1699dad226ec12b}"
 REF_RECIPE_REPO="${REF_RECIPE_REPO:-https://github.com/jayleaton/deepseek-v41-tensorfold-spark.git}"
@@ -85,6 +100,7 @@ image_hash() {
     cat zig/patches-upstream/*.patch 2>/dev/null
     cat zig/Dockerfile
     cat zig/pfdense-table.json 2>/dev/null
+    if [[ "$CUDA_135" == 1 ]]; then echo "cuda-$CUDA_TOOLKIT_TAG"; fi
     echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE"
   ) | sha256sum | cut -c1-12
 }
@@ -240,6 +256,9 @@ KV_SPLIT_UNION_MIB="${KV_SPLIT_UNION_MIB:-256}"
 # and PREFILL_CHUNK/PREFILL_ROWS <= 2048 is requested, PF_8K auto-defaults to 0 so serve_knobs
 # and kv/sched stay in sync.
 PF_4K="${PF_4K:-0}"
+PF_16K="${PF_16K:-${TF_DSV41_PF_16K:-0}}"
+PF_16K_MEMORY_OK="${PF_16K_MEMORY_OK:-${TF_DSV41_PF_16K_MEMORY_OK:-0}}"
+if [[ "$PF_16K" == 1 ]]; then PF_8K="${PF_8K:-0}"; fi
 if [[ -z "${PF_8K:-}" ]]; then
   if [[ -n "${PREFILL_CHUNK:-}" && "${PREFILL_CHUNK}" != 8064 ]] || \
      [[ -n "${PREFILL_ROWS:-}" && "${PREFILL_ROWS}" != 8064 ]]; then
@@ -248,7 +267,10 @@ if [[ -z "${PF_8K:-}" ]]; then
     PF_8K=1
   fi
 fi
-if [[ "$PF_8K" == 1 ]]; then
+if [[ "$PF_16K" == 1 ]]; then
+  PREFILL_CHUNK="${PREFILL_CHUNK:-16256}"
+  PREFILL_ROWS="${PREFILL_ROWS:-16256}"
+elif [[ "$PF_8K" == 1 ]]; then
   PREFILL_CHUNK="${PREFILL_CHUNK:-8064}"
   PREFILL_ROWS="${PREFILL_ROWS:-8064}"
 elif [[ "$PF_4K" == 1 ]]; then
@@ -336,6 +358,8 @@ MHC_PROJ_DEFER="${MHC_PROJ_DEFER:-${TF_DSV41_MHC_PROJ_DEFER:-}}"
 MHC_PROJ_MIN_ROWS="${MHC_PROJ_MIN_ROWS:-${TF_DSV41_MHC_PROJ_MIN_ROWS:-2}}"
 BRANCHES_PRIO="${BRANCHES_PRIO:-${TF_DSV41_BRANCHES_PRIO:-}}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
+PREFILL_EVEN_ROWS="${PREFILL_EVEN_ROWS:-${TF_DSV41_PREFILL_EVEN_ROWS:-0}}"
+ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-0}}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-4096}}"
 # 0216: short prompts (33..511 rows) of concurrent requests read in one bit-exact program; replaces legacy PIECE_RUNS/REPLAY_RUNS
 if [[ -z "${SHORT_JOIN+x}" ]]; then
@@ -643,10 +667,21 @@ check_runtime_memory_knobs() {
 
 check_prefill_rows() {
   local v name
+  [[ "$PREFILL_EVEN_ROWS" =~ ^[0-9]{1,5}$ ]] && (( 10#$PREFILL_EVEN_ROWS <= 16256 && 10#$PREFILL_EVEN_ROWS % 16 == 0 )) ||
+    die "PREFILL_EVEN_ROWS must be 0..16256 in multiples of 16"
+  [[ "$ADMIT_COALESCE_MS" =~ ^[0-9]{1,2}$ ]] && (( 10#$ADMIT_COALESCE_MS <= 50 )) ||
+    die "ADMIT_COALESCE_MS must be 0..50"
+  [[ "$PF_16K" =~ ^[01]$ && "$PF_16K_MEMORY_OK" =~ ^[01]$ ]] || die "PF_16K and PF_16K_MEMORY_OK must be 0 or 1"
+  if [[ "$PF_16K" == 1 ]]; then
+    [[ "$PF_16K_MEMORY_OK" == 1 ]] || die "PF_16K=1 requires PF_16K_MEMORY_OK=1"
+    [[ "$PF_4K" == 0 && "$PF_8K" == 0 ]] || die "PF_16K conflicts with PF_4K and PF_8K"
+  fi
   for name in PREFILL_ROWS PREFILL_CHUNK; do
     v="${!name:-}"
     [[ -n "$v" ]] || continue
-    if [[ "${PF_8K:-0}" == 1 ]]; then
+    if [[ "$PF_16K" == 1 ]]; then
+      [[ "$v" == 16256 ]] || die "PF_16K=1 requires $name unset or 16256"
+    elif [[ "${PF_8K:-0}" == 1 ]]; then
       [[ "$v" == 8064 ]] || die "PF_8K=1 requires $name unset or 8064"
     elif [[ "${PF_4K:-0}" == 1 ]]; then
       [[ "$v" == 4096 ]] || die "PF_4K=1 requires $name unset or 4096"
@@ -807,6 +842,9 @@ dsv41_engine_env() {
   [[ -z "$MHC_PROJ_MIN_ROWS" ]] || _out+=("TF_DSV41_MHC_PROJ_MIN_ROWS=$MHC_PROJ_MIN_ROWS")
   [[ -z "${COEF_LATE:-}" ]] || _out+=("TF_DSV41_COEF_LATE=$COEF_LATE")
   [[ "${GM_GU2:-0}" != "1" ]] || _out+=("TF_DSV41_GM_GU2=1")
+  [[ "$PF_16K" != 1 ]] || _out+=("TF_DSV41_PF_16K=1" "TF_DSV41_PF_16K_MEMORY_OK=$PF_16K_MEMORY_OK")
+  [[ "$PREFILL_EVEN_ROWS" == 0 ]] || _out+=("TF_DSV41_PREFILL_EVEN_ROWS=$PREFILL_EVEN_ROWS")
+  [[ "$ADMIT_COALESCE_MS" == 0 ]] || _out+=("TF_DSV41_ADMIT_COALESCE_MS=$ADMIT_COALESCE_MS")
   [[ "${PF_8K:-0}" != "1" ]] || _out+=("TF_DSV41_PF_8K=1" "TF_DSV41_PF_8K_MEMORY_OK=1")
   [[ "${PF_4K:-0}" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
   [[ -z "${PREFILL_CHUNK:-}" ]] || _out+=("TF_DSV41_PREFILL_CHUNK=$PREFILL_CHUNK")

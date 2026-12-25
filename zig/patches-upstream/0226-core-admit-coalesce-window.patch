@@ -1,0 +1,167 @@
+From 0e6fa878979e80a3c3e439ec9eea3b8cfa764348 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Fri, 25 Dec 2026 15:42:19 -0500
+Subject: [PATCH] core: coalesce idle lane admissions against one awake
+ deadline
+
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ zig/src/core/lane_host.zig                    |  1 +
+ zig/src/core/lane_rounds.zig                  | 48 +++++++++++++++++++
+ .../deepseek_v41/env_validate_test.zig        |  4 +-
+ .../families/deepseek_v41/serve_engine.zig    |  1 +
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 7 files changed, 56 insertions(+), 1 deletion(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 7e7615d84..836ad8593 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -352,6 +352,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_3NODE_TIMING` | tool, test | logs |
+ | `TF_DSV41_ACCEPT_LOG` | tool, test | writes |
+ | `TF_DSV41_ADMIT_CACHE_KEEP_GB` | tool, test | other |
++| `TF_DSV41_ADMIT_COALESCE_MS` | tool, test | other |
+ | `TF_DSV41_ADMIT_FREE_FLOOR_GIB` | tool, test | other |
+ | `TF_DSV41_ADMIT_READERS` | tool, test | other |
+ | `TF_DSV41_AOT_GUARD` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 5a68ec406..74d2b0b6a 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -319,6 +319,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_INKLING2_FEWER_LAUNCHES` | Inkling 2 Mini on Metal: exactly `0` or `1`, default `0` (opt-in until device byte equality with main is shown). `1` keeps main's fused dense6 projections and additionally fuses six matrix-route projections through 32 rows (M3: 16-32; M5: 8-32) and the three decode role gates. `0` keeps main's projection routing and separate decode role gates. Unset or blank keeps the default; row arithmetic is preserved |
+ | `TF_INKLING2_METAL_SERIAL` | Inkling 2 Mini on Metal: exactly `0` or `1`; unset, blank or `0` uses two independent exact chains per thread for the one-row router and loop gates. `1` keeps the original `tf_inkling2_router` and `tf_inkling2_loop_gates` kernels. Both forms retain per-chain operation order and output bytes; split and simdgroup-matrix launches are unchanged |
+ | `TF_DSV41_PREFILL_EVEN_ROWS` | 0..16256 in multiples of 16, balance smaller nonzero prefill tails (default 0 disables) |
++| `TF_DSV41_ADMIT_COALESCE_MS` | 0..50 milliseconds to collect idle arrivals before a round (default 0 disables) |
+ | `TF_DSV41_PREFILL_PIECES` | DeepSeek-V4.1: exactly `0` or `1`, default 0. On CUDA, `1` lets the round planner run prompt pieces and decode rows in one pass; on Metal, `1` runs a prompt a chunk at a time between the other streams' rounds (as `--decode-share` above 0, `TENSORFOLD_PREFILL_ORDER=srpt` or a `TENSORFOLD_PREFILL_POLICY`, `_SHARE` or `_BUDGET` also do), replies taking `--decode-share`, else `TENSORFOLD_PREFILL_SHARE`, else 0.25 of wall time beside it; malformed text stops the start naming it |
+ | `TF_DSV41_LANE_ALLOC` | DeepSeek-V4.1 CUDA serving: exactly `0` or `1`; default 0. `1` replaces the fixed DSpark row trim with the lane core's measured-width, shared-row and learned-copy allocation, prices and trims copy windows, and skips DSpark proposals for root copies. Rank 0 sends the selected windows to every rank; target verification and emitted token IDs are unchanged |
+ | `TF_DSV41_CALIB` | DeepSeek-V4.1 draft pricing, any case: `cached`, `default`, `real`, `measure` or `zig`; unset or blank is `cached` on CUDA, and on Metal reads `TF_DSV41_CALIB_FILE` when set or `default` otherwise. `default` prices rounds from the built-in table with nothing timed; `measure` times a table at start, reports it and prices the rounds from it; `zig` reads this engine's stored table for the same shape, and times and stores one when there is none; `cached` and `real` read a stored table. On Metal a stored table also matches the device and checkpoint that stored it. Checked at startup on Metal; on CUDA a malformed value is refused when the engine opens. [Metal measurements](dsv41-metal-draft-pricing.md) |
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 1f387c83f..ee0b63e9a 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -80,6 +80,7 @@ pub const LaneHost = struct {
+     lesson_open: bool = false, // the learner holds a begun job (engine thread only)
+     admissions: u64 = 0, // jobs admitted so far: each job's `seq`
+     memory_lanes: ?usize = null, // lanes the backend had memory for at its last LaneMemory, until a job ends
++    admit_coalesce_ns: u64 = 0, // Idle arrival window for a family round planner.
+     warm_quiet: u64 = 0, // ns a warm pass waits for other work before its first chunk (0: none), set by its family
+     disk: rows_host.Disk = .{}, // the Mac app's questions about kept states, and the disk writer's quiet
+     unread_limits: @import("lane_host_backlog.zig").Limits = .{}, // how far a streamed reply's reader may fall behind
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index acd80f124..f8d95ebf5 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -331,6 +331,47 @@ pub fn run(h: *LaneHost, rd: Rounds) void {
+     return loop(true, h, rd);
+ }
+ 
++fn collecting(h: *const LaneHost) bool {
++    return h.admit_coalesce_ns > 0 and h.admitted.items.len == 0 and
++        h.queued.items.len > 0 and h.queued.items.len < h.info_.lanes and
++        h.cancels.items.len == 0 and !h.closing.load(.acquire);
++}
++
++/// Called under the host lock. Every wake shares the original absolute deadline.
++fn coalesce(h: *LaneHost) void {
++    if (!collecting(h)) return;
++    const until: std.Io.Timeout = .{ .deadline = .fromNow(h.io, .{ .raw = .fromNanoseconds(h.admit_coalesce_ns), .clock = .awake }) };
++    while (collecting(h)) h.wake.waitTimeout(h.io, &h.mutex, until) catch break;
++}
++
++test "idle coalescing stops on full lanes, admission, cancellation or shutdown" {
++    const t = std.testing;
++    var h: LaneHost = .{ .gpa = t.allocator, .io = t.io, .core = undefined, .info_ = .{ .lanes = 2 } };
++    var jobs: [2]*Job = undefined;
++    var ids = [_]api.Id{1};
++    h.lock();
++    defer h.unlock();
++    h.queued.items = jobs[0..1];
++    try t.expect(!collecting(&h));
++    coalesce(&h);
++    h.admit_coalesce_ns = std.time.ns_per_ms;
++    try t.expect(collecting(&h));
++    const start = std.Io.Clock.awake.now(h.io);
++    coalesce(&h);
++    try t.expect(start.durationTo(std.Io.Clock.awake.now(h.io)).toNanoseconds() >= h.admit_coalesce_ns);
++    h.queued.items = &jobs;
++    try t.expect(!collecting(&h));
++    h.queued.items = jobs[0..1];
++    h.admitted.items = jobs[1..];
++    try t.expect(!collecting(&h));
++    h.admitted.items = &.{};
++    h.cancels.items = &ids;
++    try t.expect(!collecting(&h));
++    h.cancels.items = &.{};
++    h.closing.store(true, .release);
++    try t.expect(!collecting(&h));
++}
++
+ fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
+     while (true) {
+         @import("lane_host_backlog.zig").step(h); // holds precede activity: waits are idle
+@@ -371,6 +412,13 @@ fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
+             h.unlock();
+             continue;
+         }
++        if (h.admit_coalesce_ns > 0) {
++            coalesce(h);
++            if (h.cancels.items.len != 0 or h.closing.load(.acquire)) {
++                h.unlock();
++                continue;
++            }
++        }
+         h.unlock();
+         const did = round(h, rd);
+         status.noteLive(h);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index dd8b594dc..c661f1615 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 139, 70, 35, 60 }, counts);
++    try t.expectEqual([4]usize{ 139, 71, 35, 60 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -185,6 +185,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     }
+     for ([_][]const u8{ "0", " 16 ", "2048", "16256" }) |raw| try check("TF_DSV41_PREFILL_EVEN_ROWS", raw, true);
+     for ([_][]const u8{ "1", "17", "16272", "-1", "auto" }) |raw| try check("TF_DSV41_PREFILL_EVEN_ROWS", raw, false);
++    for ([_][]const u8{ "0", " 1 ", "50" }) |raw| try check("TF_DSV41_ADMIT_COALESCE_MS", raw, true);
++    for ([_][]const u8{ "51", "-1", "0.5", "auto" }) |raw| try check("TF_DSV41_ADMIT_COALESCE_MS", raw, false);
+     for ([_][]const u8{ "0", " 640 ", "2048", "8064" }) |raw| try check("TF_DSV41_PREFILL_DECODE_ROWS", raw, true);
+     for ([_][]const u8{ "8", "500", "8080", "-1", "auto" }) |raw| try check("TF_DSV41_PREFILL_DECODE_ROWS", raw, false);
+     for ([_][]const u8{ "16", "64", "512", "1024" }) |raw| try check("TF_DSV41_SESSION_MIN", raw, true);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index b88198994..ef1e03320 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -198,6 +198,7 @@ pub const Served = struct {
+                 const sh = try gpa.create(sched_host.SchedHost);
+                 sh.* = sched_host.SchedHost.init(gpa, io, &m.gt, try sched_host.SchedHost.settings(&m.gt));
+                 s.sched = sh;
++                s.host.admit_coalesce_ns = (try @import("sys").environment.read(u64, "TF_DSV41_ADMIT_COALESCE_MS", 0)) * std.time.ns_per_ms;
+                 s.host.rounds = sh.rounds();
+                 m.gt.defer_release = true;
+                 var buf: [256]u8 = undefined;
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 39de1bf24..5a695ed9b 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -5,6 +5,7 @@ const Rule = @import("environment.zig").Rule;
+ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREPARED_ONLY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0; 1 requires verified prepared images without a checkpoint)" },
+     .{ .name = "TF_DSV41_PREPARED_KEY", .scope = .dsv41, .kind = .path, .blank_default = false, .forms = "a 64-digit hexadecimal prepared folder key" },
++    .{ .name = "TF_DSV41_ADMIT_COALESCE_MS", .scope = .dsv41, .kind = .u64, .trim = " ", .max = 50, .forms = "0..50 milliseconds to collect idle arrivals before a round (default 0 disables)" },
+     .{ .name = "TF_DSV41_ADMIT_READERS", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 4, 8, 16 }, .forms = "1, 2, 4, 8 or 16 threads that check the groups' codebook marks at a start (default 1)" },
+     .{ .name = "TF_DSV41_PREPARED_READERS", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 4, 8, 16 }, .forms = "1, 2, 4, 8 or 16 threads that read a prepared file, above 1 straight from the drive (default 1)" },
+     .{ .name = "TF_DSV41_CUDA_FUSE_DEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (native sm_121 CUDA Engram _fuse_dec epilogue; default 1)" },
+-- 
+2.98.0
+

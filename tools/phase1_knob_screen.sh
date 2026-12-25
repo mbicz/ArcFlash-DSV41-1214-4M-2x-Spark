@@ -15,9 +15,11 @@ all=(diag-sessions0 graph-bucket-512 graph-bucket-1024 graphs-max-48 sse-pace-0
      roce-chunked-20m roce-spin-200ms roce-blocks-8 l2pf-rows-24 l2pf-rows-32
      forespark-0 depth-joint-1 pf-fp8-comm pf-acc16 idx-split-auto)
 
+stage2=(prefill-even-2048 admit-coalesce-2 admit-coalesce-5 pf-16k)
+
 usage() {
   cat <<'EOF'
-Usage: phase1_knob_screen.sh --profile NAME --image TAG [--run | --dry-run] CASE... | all
+Usage: phase1_knob_screen.sh --profile NAME --image TAG [--run | --dry-run] CASE... | all | stage2
        phase1_knob_screen.sh --list
 
 IMAGE may supply the existing Docker tag. Dry-run is the default.
@@ -27,6 +29,7 @@ IMAGE may supply the existing Docker tag. Dry-run is the default.
 --bench-cmd EXE  Also run this executable per case with CASE and CASE_DIR.
 --keep-last    Leave the last case running, skipping the closing baseline and recovery.
 Use API_KEY for a bearer token or API_KEY=1 with API_KEY_FILE for server file auth.
+Use stage2 with the quickwins image. Its pf-16k case consents to the larger workspace and prepares AOT variants.
 FP8 cases require separate quality checks before adoption.
 EOF
 }
@@ -48,6 +51,9 @@ case_env() {
     depth-joint-1) overrides=(DEPTH_JOINT=1) ;;
     pf-fp8-comm) overrides=(MHC_PF_FP8_COMM=1) ;;
     pf-acc16) overrides=(FP8_ACC16=1) ;;
+    prefill-even-2048) overrides=(PREFILL_EVEN_ROWS=2048) ;;
+    admit-coalesce-2|admit-coalesce-5) overrides=("ADMIT_COALESCE_MS=${1##*-}") ;;
+    pf-16k) overrides=(PF_16K=1 PF_16K_MEMORY_OK=1 PF_4K=0 PF_8K=0 PREFILL_ROWS=16256 PREFILL_CHUNK=16256 PREPARE=1) ;;
     idx-split-auto) overrides=(IDX_SPLIT=auto) ;;
     *) fail "unknown case $1" ;;
   esac
@@ -56,7 +62,7 @@ case_env() {
 while (( $# )); do
   case "$1" in
     --list)
-      for c in baseline "${all[@]}"; do case_env "$c"; printf '%-20s %s\n' "$c" "${overrides[*]}"; done
+      for c in baseline "${all[@]}" "${stage2[@]}"; do case_env "$c"; printf '%-20s %s\n' "$c" "${overrides[*]}"; done
       exit 0 ;;
     --dry-run|--run) mode=${1#--} ;;
     --keep-last) keep_last=1 ;;
@@ -72,6 +78,7 @@ while (( $# )); do
       esac
       shift ;;
     -h|--help) usage; exit 0 ;;
+    stage2) cases+=("${stage2[@]}") ;;
     all) cases+=("${all[@]}") ;;
     *) case_env "$1"; cases+=("$1") ;;
   esac
@@ -91,15 +98,15 @@ for c in "${cases[@]}"; do
 done
 if (( !keep_last )); then sequence+=(baseline); fi
 
-# Re-enumerate baseline graph variants on leaving a bucket experiment, even after failure.
-graph_dirty=0
+# Re-enumerate baseline assets after a graph or workspace experiment, even after failure.
+assets_dirty=0
 restore=0
 restart() {
   local name=$1
   case_env "$name"
-  if [[ "$name" == graph-bucket-* ]]; then
-    graph_dirty=1
-  elif (( graph_dirty )); then
+  if [[ "$name" == graph-bucket-* || "$name" == pf-16k ]]; then
+    assets_dirty=1
+  elif (( assets_dirty )); then
     overrides+=(PREPARE=1)
   else
     overrides+=(PREPARE=0)
@@ -114,7 +121,7 @@ restart() {
     env "${common[@]}" ./stop.sh || return 1
     env "${common[@]}" "${overrides[@]}" ./start.sh || return 1
   fi
-  if [[ "$name" != graph-bucket-* ]]; then graph_dirty=0; fi
+  if [[ "$name" != graph-bucket-* && "$name" != pf-16k ]]; then assets_dirty=0; fi
   if [[ "$name" == baseline ]]; then restore=0; fi
 }
 

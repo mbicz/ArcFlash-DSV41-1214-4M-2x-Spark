@@ -3,6 +3,7 @@
 # scripts/prepare.sh supplies this file, pfdense-table.json, and patches-upstream/ as the build context.
 # Both ranks use the same image. Keep PyTorch and Triton for asset generation.
 ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
+ARG TOOLKIT_STAGE=base
 FROM ${BASE_IMAGE} AS base
 RUN <<'EOF'
     set -eu
@@ -11,6 +12,25 @@ RUN <<'EOF'
       cmake make libibverbs1 ibverbs-providers rdma-core ffmpeg
     rm -rf /var/lib/apt/lists/*
 EOF
+
+# BuildKit skips this stage for the stock image. Use the base image's signed NVIDIA apt source.
+FROM base AS cuda135
+ARG CUDA_TOOLKIT_TAG=13.5.79
+RUN <<'EOF'
+    set -eu
+    test "$CUDA_TOOLKIT_TAG" = 13.5.79
+    apt-get update
+    apt-get install -y --no-install-recommends \
+      "cuda-nvcc-13-5=${CUDA_TOOLKIT_TAG}-1" cuda-cudart-dev-13-5 cuda-cccl-13-5 \
+      libcublas-13-5=13.11.0.59-1 libcublas-dev-13-5=13.11.0.59-1
+    ln -sfnT /usr/local/cuda-13.5 /usr/local/cuda
+    /usr/local/cuda/bin/nvcc --version | grep -F "V$CUDA_TOOLKIT_TAG"
+    test -e /usr/local/cuda/lib64/libcublasLt.so.13
+    rm -rf /var/lib/apt/lists/*
+EOF
+ENV CUDA_HOME=/usr/local/cuda-13.5 \
+    PATH=/usr/local/cuda-13.5/bin:${PATH} \
+    LD_LIBRARY_PATH=/usr/local/cuda-13.5/lib64:${LD_LIBRARY_PATH}
 
 # Native JPEG and WebP decoders for vision inputs.
 FROM base AS codecs
@@ -40,7 +60,8 @@ RUN <<'EOF'
     cp -P /codecs/jpeg-turbo/lib/libturbojpeg.so.0* /codecs/webp/lib/libwebpdecoder.so.3* /opt/tensorfold/lib/
 EOF
 
-FROM base AS builder
+FROM ${TOOLKIT_STAGE} AS builder
+ARG CUDA_TOOLKIT_TAG
 ARG ZIG_VERSION=0.17.0
 ARG ZIG_SHA256=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
 ARG ZIG_MIRRORS="https://zig.linus.dev/zig"
@@ -102,8 +123,8 @@ EOF
 
 # Keep both Zig caches outside the image and serialize writers on a shared builder.
 ARG SM=121
-RUN --mount=type=cache,id=dsv41-global-${ZIG_VERSION}-sm${SM},target=/root/.cache/zig,sharing=locked \
-    --mount=type=cache,id=dsv41-local-${ZIG_VERSION}-sm${SM},target=/tensorfold/.zig-cache,sharing=locked <<'EOF'
+RUN --mount=type=cache,id=dsv41-global-${ZIG_VERSION}-sm${SM}${CUDA_TOOLKIT_TAG},target=/root/.cache/zig,sharing=locked \
+    --mount=type=cache,id=dsv41-local-${ZIG_VERSION}-sm${SM}${CUDA_TOOLKIT_TAG},target=/tensorfold/.zig-cache,sharing=locked <<'EOF'
     set -eu
     mkdir -p /opt/tensorfold/share/doc/tensorfold /opt/tensorfold/lib
     /usr/local/cuda/bin/nvcc -fatbin -O3 -std=c++17 "-gencode=arch=compute_${SM},code=sm_${SM}" \
@@ -124,7 +145,7 @@ RUN --mount=type=cache,id=dsv41-global-${ZIG_VERSION}-sm${SM},target=/root/.cach
     done
 EOF
 
-FROM base AS runtime
+FROM ${TOOLKIT_STAGE} AS runtime
 RUN pip install --no-cache-dir av
 COPY --from=codecs /opt/tensorfold/lib/ /opt/tensorfold/lib/
 COPY --from=builder /opt/tensorfold/ /opt/tensorfold/

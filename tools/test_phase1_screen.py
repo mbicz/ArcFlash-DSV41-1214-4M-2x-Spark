@@ -87,6 +87,15 @@ echo "$PROFILE $PREPARE ${GRAPH_BUCKET:-default} ${ROCE_BLOCKS:-default}" >>trac
                                         "turbo 1 512 default", "turbo 1 default default"])
         self.assertIn("roce-blocks-8\tfailed", (self.root / "out/status.tsv").read_text())
 
+    def test_stage2_isolates_cases_and_restores_workspace_assets(self):
+        result = self.screen("--profile", "sprint", "--image", "pinned", "stage2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        trace = (self.root / "trace").read_text().splitlines()[1::2]
+        self.assertEqual([line.split()[1] for line in trace], ["0", "0", "0", "0", "1", "1"])
+        status = (self.root / "out/status.tsv").read_text()
+        for name in ("prefill-even-2048", "admit-coalesce-2", "admit-coalesce-5", "pf-16k"):
+            self.assertIn(name, status)
+
     def test_explicit_keep_last(self):
         result = self.screen("--profile", "strict", "--image", "pinned", "--keep-last", "graph-bucket-512")
         self.assertEqual(result.returncode, 0, result.stderr)

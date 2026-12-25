@@ -54,6 +54,62 @@ class Profiles(unittest.TestCase):
             expected = [] if key in {"SESSION_DISK", "EXPERT_TOPP"} else [setting + value]
             self.assertEqual([arg for arg in args if arg.startswith(setting)], expected, key)
 
+    def engine(self, **env):
+        return self.bash("-euc", 'source scripts/config.sh; check_prefill_rows; '
+                         'dsv41_engine_env args; printf "%s\n" "${args[@]}"', **env).splitlines()
+
+    def test_quickwins_defaults_and_limits(self):
+        defaults = self.engine()
+        self.assertIn("TF_DSV41_PF_8K=1", defaults)
+        for key in ("PREFILL_EVEN_ROWS", "ADMIT_COALESCE_MS", "PF_16K"):
+            self.assertFalse(any(x.startswith("TF_DSV41_" + key + "=") for x in defaults))
+        args = self.engine(PREFILL_EVEN_ROWS="16256", TF_DSV41_ADMIT_COALESCE_MS="50")
+        self.assertIn("TF_DSV41_PREFILL_EVEN_ROWS=16256", args)
+        self.assertIn("TF_DSV41_ADMIT_COALESCE_MS=50", args)
+        for key, values in {"PREFILL_EVEN_ROWS": ("1", "16272", "-16", "x"),
+                            "ADMIT_COALESCE_MS": ("51", "1.5", "-1", "x")}.items():
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(subprocess.CalledProcessError):
+                    self.engine(**{key: value})
+
+    def test_workspace_requires_consent_and_exclusive_rows(self):
+        opts = dict(PF_16K="1", PF_16K_MEMORY_OK="1")
+        args = self.engine(**opts)
+        for value in ("PF_16K=1", "PF_16K_MEMORY_OK=1", "PREFILL_CHUNK=16256", "PREFILL_ROWS=16256"):
+            self.assertEqual(args.count("TF_DSV41_" + value), 1)
+        self.assertNotIn("TF_DSV41_PF_8K=1", args)
+        for bad in (dict(PF_16K_MEMORY_OK="0"), dict(PF_4K="1"), dict(PF_8K="1"),
+                    dict(PREFILL_ROWS="8064"), dict(PREFILL_CHUNK="16384"), dict(PF_16K="2")):
+            with self.subTest(bad=bad), self.assertRaises(subprocess.CalledProcessError):
+                self.engine(**{**opts, **bad})
+
+    def test_switch_resets_workspace_and_screen_overrides(self):
+        local = self.root / "scripts/local.sh"
+        local.write_text("PROFILE=sprint\nPF_16K=1\nPF_16K_MEMORY_OK=1\nPREFILL_CHUNK=16256\n"
+                         "PREFILL_ROWS=16256\nPREFILL_EVEN_ROWS=2048\nADMIT_COALESCE_MS=5\nCUDA_135=1\n")
+        self.bash("scripts/switch.sh", "turbo", "--no-restart")
+        self.assertEqual(local.read_text(), "PROFILE=turbo\nCUDA_135=1\n")
+
+    def test_toolkit_opt_in_and_driver_floor(self):
+        zig = self.root / "zig"
+        (zig / "patches-upstream").mkdir(parents=True)
+        (zig / "patches-upstream/0001.patch").touch()
+        (zig / "pfdense-table.json").touch()
+        shutil.copy2(ROOT / "zig/Dockerfile", zig)
+        cmd = 'source scripts/config.sh; echo "$CUDA_TOOLKIT_TAG"; image_hash'
+        default = self.bash("-euc", cmd)
+        self.assertEqual(default, self.bash("-euc", cmd, CUDA_135="0"))
+        selected = self.bash("-euc", cmd, CUDA_135="1")
+        self.assertEqual(selected.splitlines()[0], "13.5.79")
+        self.assertNotEqual(default.splitlines()[1], selected.splitlines()[1])
+        for bad in (dict(CUDA_135="2"), dict(CUDA_135="1", CUDA_TOOLKIT_TAG="latest")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.bash("-euc", cmd, **bad)
+        self.bash("-euc", "source scripts/config.sh; cuda_driver_ok 595.91.07; cuda_driver_ok 596.1.0")
+        for version in ("595.91.06", "594.99.99", "unknown", ""):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.bash("-euc", 'source scripts/config.sh; cuda_driver_ok "$1"', "driver", version)
+
     def test_switch_clears_all_preset_keys(self):
         config = (self.root / "scripts/config.sh").read_text().split('case "$PROFILE" in')[1].split("esac")[0]
         keys = set(re.findall(r"^    ([A-Z0-9_]+)=", config, re.M))

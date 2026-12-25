@@ -149,6 +149,15 @@ check_workers
 need_worker 1
 worker 1 'docker info >/dev/null 2>&1' || die "$(worker_host 1) cannot talk to its docker daemon"
 worker 1 'nvidia-smi -L >/dev/null 2>&1' || warn "nvidia-smi failed on $(worker_host 1)"
+toolkit_args=()
+if [[ "$CUDA_135" == 1 ]]; then
+  driver_query='nvidia-smi --query-gpu=driver_version --format=csv,noheader'
+  head_driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader)
+  peer_driver=$(worker 1 "$driver_query")
+  cuda_driver_ok "$head_driver" && cuda_driver_ok "$peer_driver" ||
+    die "CUDA $CUDA_TOOLKIT_TAG requires driver 595.91.07 or newer on both nodes"
+  toolkit_args=(--build-arg TOOLKIT_STAGE=cuda135 --build-arg CUDA_TOOLKIT_TAG="$CUDA_TOOLKIT_TAG")
+fi
 detect_links
 log "Link: this node $HEAD_ADDR ($HEAD_DEV, RoCE $HEAD_HCAS) <-> $(worker_host 1) $WORKER_ADDR ($WORKER_DEV, RoCE $WORKER_HCAS)"
 
@@ -170,7 +179,7 @@ elif [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
   mkdir -p "$ctx/patches-upstream"
   cp -r zig/patches-upstream/. "$ctx/patches-upstream/" 2>/dev/null || true
   nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
-  DOCKER_BUILDKIT=1 docker build "${nocache[@]}" -t "$IMAGE" -f "$ctx/Dockerfile" \
+  DOCKER_BUILDKIT=1 docker build "${nocache[@]}" "${toolkit_args[@]}" -t "$IMAGE" -f "$ctx/Dockerfile" \
     --build-arg BASE_IMAGE="$BASE_IMAGE" \
     --build-arg TF_REPO="$TF_REPO" \
     --build-arg TF_REF="$TF_REF" \
