@@ -1,0 +1,537 @@
+From 8b3f00878f58f5fb0d16054002a9106d4c8c054e Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sat, 26 Dec 2026 08:30:20 -0500
+Subject: [PATCH] dsv41: index committed Hybrid Spark copy tails over bounded
+ full history
+
+Opt in with TF_DSV41_HYBRID_FULL_HISTORY. Bound both chains together to 64 probes and 12 MiB of tables per 1M stream. Allocate at admission and verify against the committed text before target verification.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ .../deepseek_v41/draft/hybrid_spark.zig       | 148 ++++++++++++---
+ .../draft/hybrid_verifier_test.zig            |   2 +-
+ zig/src/families/deepseek_v41/draft/lanes.zig |   3 +
+ .../deepseek_v41/draft/w12b_suffix_index.zig  | 179 ++++++++++++++++++
+ .../deepseek_v41/env_validate_test.zig        |   4 +-
+ zig/src/platform/environment_deepseek.zig     |   1 +
+ .../platform/environment_deepseek_test.zig    |   2 +-
+ 9 files changed, 306 insertions(+), 35 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/draft/w12b_suffix_index.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 20da6dc61..ca631a1d4 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -488,6 +488,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_GRAPH_ROWS_MAX` | tool, test | other |
+ | `TF_DSV41_GREEDY_GPU` | tool, test | other |
+ | `TF_DSV41_HYBRID_CONTAINS` | tool, test | other |
++| `TF_DSV41_HYBRID_FULL_HISTORY` | tool, test | other |
+ | `TF_DSV41_HYBRID_MAX_ROWS` | tool, test | other |
+ | `TF_DSV41_HYBRID_SPARK` | tool, test | other |
+ | `TF_DSV41_IDX_IOTA` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 7693cf1d3..a5d00b636 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -769,6 +769,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_C1_CONCAVE_COPY` | 0, 1, on, off, true or false (any case) |
+ | `TF_DSV41_COPY_LOGISTIC` | 0, 1, on, off, true or false (any case) |
+ | `TF_DSV41_HYBRID_CONTAINS` | 0, 1, on, off, true or false (any case) |
++| `TF_DSV41_HYBRID_FULL_HISTORY` | 0, 1, on, off, true or false (any case) |
+ | `TF_DSV41_SPEC_DRAFT` | 0, 1, on, off, true or false (any case) |
+ | `TF_DSV41_DEPTH` | cost or static (case-insensitive) |
+ | `TF_DSV41_DRAFT_DEPTH` | 0..15; enabled Hybrid Spark: 0..max_rows-1 (up to 63) |
+diff --git a/zig/src/families/deepseek_v41/draft/hybrid_spark.zig b/zig/src/families/deepseek_v41/draft/hybrid_spark.zig
+index f0605c0ef..5f92ef400 100644
+--- a/zig/src/families/deepseek_v41/draft/hybrid_spark.zig
++++ b/zig/src/families/deepseek_v41/draft/hybrid_spark.zig
+@@ -1,6 +1,7 @@
+ //! Opt-in 32/64-row Hybrid Spark copy-draft prior, concave verify pricing, Contains tail, and prediction sentinel.
+ const std = @import("std");
+ const Allocator = std.mem.Allocator;
++const suffix = @import("w12b_suffix_index.zig");
+ const lookup = @import("lookup.zig");
+ const calib = @import("calib.zig");
+ pub const max_linear: usize = hybrid_wide_max_rows;
+@@ -38,6 +39,7 @@ pub const Settings = struct {
+     concave_copy: bool = false,
+     copy_logistic: bool = false,
+     contains: bool = false,
++    full_history: bool = false,
+
+     pub fn parse(get: *const fn ([*:0]const u8) ?[]const u8) !Settings {
+         const on = try @import("sys").environment.value(bool, "TF_DSV41_HYBRID_SPARK", get("TF_DSV41_HYBRID_SPARK"), false);
+@@ -49,6 +51,7 @@ pub const Settings = struct {
+             .concave_copy = try @import("sys").environment.value(bool, "TF_DSV41_C1_CONCAVE_COPY", get("TF_DSV41_C1_CONCAVE_COPY"), on),
+             .copy_logistic = try @import("sys").environment.value(bool, "TF_DSV41_COPY_LOGISTIC", get("TF_DSV41_COPY_LOGISTIC"), on),
+             .contains = try @import("sys").environment.value(bool, "TF_DSV41_HYBRID_CONTAINS", get("TF_DSV41_HYBRID_CONTAINS"), on),
++            .full_history = try @import("sys").environment.value(bool, "TF_DSV41_HYBRID_FULL_HISTORY", get("TF_DSV41_HYBRID_FULL_HISTORY"), false),
+         };
+     }
+
+@@ -241,6 +244,11 @@ test "hybrid spark settings default off, enable cleanly, and reject invalid valu
+     Env.pairs = &.{.{ "TF_DSV41_HYBRID_SPARK", "on" }};
+     const on = try Settings.parse(&Env.get);
+     try std.testing.expect(on.enabled and on.max_rows == hybrid_max_rows and on.concave_copy and on.copy_logistic and on.contains);
++    try std.testing.expect(!on.full_history);
++    Env.pairs = &.{.{ "TF_DSV41_HYBRID_FULL_HISTORY", "1" }};
++    try std.testing.expect((try Settings.parse(&Env.get)).full_history);
++    Env.pairs = &.{.{ "TF_DSV41_HYBRID_FULL_HISTORY", "2" }};
++    try std.testing.expectError(error.InvalidEnvironment, Settings.parse(&Env.get));
+     Env.pairs = &.{.{ "TF_DSV41_HYBRID_MAX_ROWS", "32" }};
+     try std.testing.expectError(error.HybridMaxRowsRequiresEnable, Settings.parse(&Env.get));
+     Env.pairs = &.{ .{ "TF_DSV41_HYBRID_SPARK", "on" }, .{ "TF_DSV41_HYBRID_MAX_ROWS", "128" } };
+@@ -250,12 +258,25 @@ test "hybrid spark settings default off, enable cleanly, and reject invalid valu
+
+ /// Per-stream post-MTP copy-tail tracker (non-displacing: only appends after DSpark MTP rows).
+ pub const State = struct {
++    index: ?suffix.Index = null,
++
+     last_len: u32 = 0,
+     last_mtp: u32 = 0,
+     last_from_ctx: bool = false,
+     ctx_kept: f64 = 0.0,
+     ctx_tried: f64 = 0.0,
+
++    pub fn admit(s: *State, gpa: Allocator, hybrid: Settings, stream: anytype) !void {
++        if (!hybrid.enabled or !hybrid.contains or !hybrid.full_history) return;
++        if (stream.images.len != 0 or stream.audios.len != 0) return;
++        s.index = try suffix.Index.init(gpa, stream.prompt_len +| stream.max_new);
++    }
++
++    pub fn deinit(s: *State, gpa: Allocator) void {
++        if (s.index) |*idx| idx.deinit(gpa);
++        s.* = .{};
++    }
++
+     pub fn recordWindow(s: *State, tokens_len: usize, parents: ?[]const i32, mtp_n: u32) void {
+         if (parents == null and tokens_len <= max_linear) {
+             s.last_len = @intCast(tokens_len);
+@@ -284,6 +305,40 @@ pub const State = struct {
+         return @min(0.95, (s.ctx_kept + 2.0 * 0.78) / (s.ctx_tried + 2.0));
+     }
+
++    fn recent(ctx: []const u32, query: []const u32) suffix.Match {
++        const qlen = query.len;
++        const scan_start: usize = if (ctx.len > 8192) ctx.len - 8192 else 0;
++        const last0 = query[qlen - 1];
++        const last1 = query[qlen - 2];
++        const last2 = query[qlen - 3];
++        var best_mlen: usize = 0;
++        var best_idx: usize = 0;
++        var runner_mlen: usize = 0;
++        var runner_next: u32 = 0;
++        var i: usize = ctx.len - 1;
++        while (i > scan_start + 2) {
++            i -= 1;
++            if (ctx[i] != last0 or ctx[i - 1] != last1 or ctx[i - 2] != last2) continue;
++            var mlen: usize = 3;
++            const max_m = @min(@as(usize, 15), @min(qlen, i + 1));
++            while (mlen < max_m and ctx[i - mlen] == query[qlen - 1 - mlen]) : (mlen += 1) {}
++            if (i + 1 < ctx.len) {
++                if (mlen > best_mlen) {
++                    if (best_mlen > 0) {
++                        runner_mlen = best_mlen;
++                        runner_next = ctx[best_idx];
++                    }
++                    best_mlen = mlen;
++                    best_idx = i + 1;
++                } else if (mlen > runner_mlen) {
++                    runner_mlen = mlen;
++                    runner_next = ctx[i + 1];
++                }
++            }
++        }
++        return .{ .len = best_mlen, .next = best_idx, .agree = runner_mlen >= 3 and runner_next == ctx[best_idx] };
++    }
++
+     /// Append matched context suffix tokens after DSpark MTP rows with logistic + Bayes shrunk confidences.
+     pub fn extend(
+         s: *State,
+@@ -318,46 +373,38 @@ pub const State = struct {
+         const take_b: usize = @min(base_n, default_max_rows - qlen);
+         @memcpy(qbuf[qlen .. qlen + take_b], held[0..take_b]);
+         qlen += take_b;
+-        const query = qbuf[0..qlen];
++        // For wide MTP blocks the lookup key ends at the last held draft.
++        const query = if (hybrid.full_history and base_n >= suffix.max_match)
++            held[base_n - suffix.max_match .. base_n]
++        else
++            qbuf[0..qlen];
+         if (ctx.len < 4 or qlen < 3) return;
+
+-        const scan_start: usize = if (ctx.len > 8192) ctx.len - 8192 else 0;
+-        const last0 = query[qlen - 1];
+-        const last1 = query[qlen - 2];
+-        const last2 = query[qlen - 3];
+-        var best_mlen: usize = 0;
+-        var best_idx: usize = 0;
+-        var runner_mlen: usize = 0;
+-        var runner_next: u32 = 0;
+-        var i: usize = ctx.len - 1;
+-        while (i > scan_start + 2) {
+-            i -= 1;
+-            if (ctx[i] != last0 or ctx[i - 1] != last1 or ctx[i - 2] != last2) continue;
+-            var mlen: usize = 3;
+-            const max_m = @min(@as(usize, 15), @min(qlen, i + 1));
+-            while (mlen < max_m and ctx[i - mlen] == query[qlen - 1 - mlen]) : (mlen += 1) {}
+-            if (i + 1 < ctx.len) {
+-                if (mlen > best_mlen) {
+-                    if (best_mlen > 0) {
+-                        runner_mlen = best_mlen;
+-                        runner_next = ctx[best_idx];
+-                    }
+-                    best_mlen = mlen;
+-                    best_idx = i + 1;
+-                } else if (mlen > runner_mlen) {
+-                    runner_mlen = mlen;
+-                    runner_next = ctx[i + 1];
++        const match = if (hybrid.full_history) blk: {
++            const idx = if (s.index) |*idx| idx else return;
++            break :blk idx.find(ctx, query);
++        } else recent(ctx, query);
++        const best_idx = match.next;
++        const best_mlen = match.len;
++        if (best_mlen < 3 or best_idx >= ctx.len) return;
++
++        var ext_len: usize = @min(room, ctx.len - best_idx);
++        if (hybrid.full_history) {
++            // Copy directly from the authoritative committed slice. The index
++            // carries positions only. No virtual token may reach the verifier.
++            for (ctx[best_idx..][0..ext_len], 0..) |tok, j| {
++                if (tok >= lookup.vbase) {
++                    ext_len = j;
++                    break;
+                 }
+             }
++            if (ext_len == 0) return;
+         }
+-        if (best_mlen < 3 or best_idx >= ctx.len) return;
+-
+-        const ext_len: usize = @min(room, ctx.len - best_idx);
+         if (hybrid.copy_logistic) {
+             var hs: [max_linear]f64 = undefined;
+             var qs: [max_linear]f64 = undefined;
+             const total_k = @min(@as(usize, base_n) + ext_len, max_linear);
+-            const agree = runner_mlen >= 3 and runner_next == ctx[best_idx];
++            const agree = match.agree;
+             ngramConditionalProbs(best_mlen, agree, total_k, hs[0..total_k]);
+             bayesShrinkProbs(hs[base_n..total_k], s.ctx_kept, s.ctx_tried, 2.0, qs[0..ext_len]);
+             for (0..ext_len) |j| {
+@@ -422,3 +469,42 @@ test "State.extend does not underflow when ctx[0..2] matches the query tail" {
+     st.extend(.{ .enabled = true, .max_rows = 32, .concave_copy = true, .copy_logistic = true, .contains = true }, &ctx, 30, &held, &conf, &n, 31, &cal);
+     try std.testing.expect(!st.last_from_ctx and n == 2);
+ }
++
++test "full history: only committed tokens, unchanged MTP, fresh restored streams, no multimodal carry" {
++    const gpa = std.testing.allocator;
++    var cal = try calib.Calibration.init(gpa, 5);
++    defer cal.deinit(gpa);
++    var ctx: [10000]u32 = @splat(12);
++    @memcpy(ctx[0..7], &[_]u32{ 13, 14, 15, 16, 17, 18, 19 });
++    var held: [max_linear]u32 = @splat(0);
++    var conf: [max_linear]f64 = @splat(0.0);
++    var st: State = .{};
++    defer st.deinit(gpa);
++    var settings: Settings = .{ .enabled = true, .contains = true, .max_rows = 32 };
++    const text = .{ .prompt_len = ctx.len, .max_new = 15, .images = &.{}, .audios = &.{} };
++    try st.admit(gpa, settings, text);
++    try std.testing.expect(st.index == null);
++    var n: u32 = 2;
++    held[0] = 14;
++    held[1] = 15;
++    st.extend(settings, &ctx, 13, &held, &conf, &n, 6, &cal);
++    try std.testing.expectEqual(2, n);
++    settings.full_history = true;
++    try st.admit(gpa, settings, text);
++    st.extend(settings, &ctx, 13, &held, &conf, &n, 6, &cal);
++    try std.testing.expectEqualSlices(u32, &.{ 14, 15, 16, 17, 18, 19 }, held[0..n]);
++    st.recordWindow(n + 1, null, 2);
++    st.consumeLast(3);
++    held[0] = 88;
++    held[1] = 77;
++    n = 2;
++    st.extend(settings, &ctx, 66, &held, &conf, &n, 6, &cal);
++    try std.testing.expectEqual(2, n);
++    try std.testing.expectEqual(ctx.len, st.index.?.end);
++    st.deinit(gpa);
++    try st.admit(gpa, settings, .{ .prompt_len = 5, .max_new = 12, .images = &.{1}, .audios = &.{} });
++    try std.testing.expect(st.index == null);
++    try st.admit(gpa, settings, text);
++    try std.testing.expectEqual(0, st.index.?.end);
++    try std.testing.expectEqual(0, st.ctx_tried);
++}
+diff --git a/zig/src/families/deepseek_v41/draft/hybrid_verifier_test.zig b/zig/src/families/deepseek_v41/draft/hybrid_verifier_test.zig
+index 42cdeda4c..5148e52a5 100644
+--- a/zig/src/families/deepseek_v41/draft/hybrid_verifier_test.zig
++++ b/zig/src/families/deepseek_v41/draft/hybrid_verifier_test.zig
+@@ -23,7 +23,7 @@ fn check(width: usize, sampling: ?lanes.Sampling, corrupt: bool) !void {
+     defer drafter.deinit();
+     var costs = try @import("costs.zig").defaults(a, 64);
+     defer costs.deinit(a);
+-    const x = try ln.Lanes.init(a, target.target(), drafter.pass(), costs, .{ .shape = drafter.shape, .slots = 2, .depth = .{ .cap = width - 1, .hybrid = .{ .enabled = true, .max_rows = width, .contains = true } } });
++    const x = try ln.Lanes.init(a, target.target(), drafter.pass(), costs, .{ .shape = drafter.shape, .slots = 2, .depth = .{ .cap = width - 1, .hybrid = .{ .enabled = true, .max_rows = width, .contains = true, .full_history = true } } });
+     defer x.deinit();
+     const b = x.backend();
+     const prompts = [_][]const u32{ &.{ 3, 1, 4, 1, 5, 9 }, &.{ 2, 7, 1, 8, 2, 8 } };
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 2371e8c80..5aa2e88b5 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -114,6 +114,7 @@ pub const Lanes = struct {
+     pub const deinit = @import("lane_owner.zig").deinit;
+
+     pub fn drop(x: *Lanes, st: *St) void {
++        st.hybrid.deinit(x.gpa);
+         st.shown.deinit(x.gpa);
+         st.first_bits.deinit(x.gpa);
+         x.gpa.destroy(st);
+@@ -227,6 +228,7 @@ pub const Lanes = struct {
+         if (x.spec) |*sp| sp.forget(slot);
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
++        try st.hybrid.admit(x.gpa, x.policy.depth.set.hybrid, s);
+         const ids = s.prompt();
+         x.target.admit(slot, s.max_new);
+         x.target.setSalt(slot, s.cache_salt);
+@@ -279,6 +281,7 @@ pub const Lanes = struct {
+         if (x.spec) |*sp| sp.forget(slot);
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
++        try st.hybrid.admit(x.gpa, x.policy.depth.set.hybrid, s);
+         x.target.admit(slot, s.max_new);
+         x.target.setSalt(slot, s.cache_salt);
+         if (s.prompt_logprobs != null) {
+diff --git a/zig/src/families/deepseek_v41/draft/w12b_suffix_index.zig b/zig/src/families/deepseek_v41/draft/w12b_suffix_index.zig
+new file mode 100644
+index 000000000..4d7d590ec
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/w12b_suffix_index.zig
+@@ -0,0 +1,179 @@
++//! A per-stream accelerator for Hybrid Spark. Entries name the first continuation
++//! token, never a speculative row. The committed stream owns the actual tokens.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++const vbase = @import("lookup.zig").vbase;
++pub const capacity = 1 << 20;
++pub const max_match = 15;
++const probes = 64;
++
++pub const Match = struct {
++    len: usize = 0,
++    next: usize = 0,
++    second: usize = 0,
++    agree: bool = false,
++    visited: usize = 0,
++
++    fn consider(m: *Match, ctx: []const u32, n: usize, at: usize) void {
++        if (n > m.len) {
++            m.second = m.len;
++            m.agree = m.len != 0 and ctx[m.next] == ctx[at];
++            m.next = at;
++            m.len = n;
++        } else if (n > m.second) {
++            m.second = n;
++            m.agree = ctx[m.next] == ctx[at];
++        }
++    }
++};
++
++pub const Index = struct {
++    // Each width has ring/2 heads and ring backward links. Absolute
++    // offsets (zero = null) make eviction implicit. 12 MiB at 1M rows.
++    data: []u32,
++    ring: usize,
++    end: usize = 0,
++    floor: usize = 0,
++    tail: [max_match]u32 = undefined,
++
++    pub fn init(gpa: Allocator, limit: usize) !Index {
++        const ring = std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(limit, 64, capacity));
++        var idx: Index = .{ .data = try gpa.alloc(u32, 3 * ring), .ring = ring };
++        idx.reset();
++        return idx;
++    }
++
++    pub fn deinit(idx: *Index, gpa: Allocator) void {
++        gpa.free(idx.data);
++        idx.* = undefined;
++    }
++
++    pub fn reset(idx: *Index) void {
++        @memset(idx.data[0..idx.ring], 0);
++        idx.end = 0;
++        idx.floor = 0;
++    }
++
++    fn head(idx: *const Index, comptime k: usize, key: []const u32) usize {
++        var h: u32 = 0x811c9dc5;
++        for (key[key.len - k ..]) |t| h = (h ^ t) *% 0x01000193;
++        const buckets = idx.ring / 2;
++        return (if (k == 3) @as(usize, 0) else buckets) + ((h ^ (h >> 16)) & (buckets - 1));
++    }
++
++    fn link(idx: *const Index, comptime k: usize, at: usize) usize {
++        return (if (k == 3) idx.ring else 2 * idx.ring) + (at & (idx.ring - 1));
++    }
++
++    // A new admission (including session replay or rewind) has a new Index.
++    // Within that admission Stream.commit only appends. A shorter context or
++    // changed seam also invalidates the chains, including an omitted anchor.
++    fn sync(idx: *Index, ctx: []const u32) void {
++        const n = @min(idx.end, max_match);
++        if (idx.end > ctx.len or !std.mem.eql(u32, idx.tail[0..n], ctx[idx.end - n .. idx.end])) idx.reset();
++        const start = @max(idx.end, ctx.len -| idx.ring);
++        idx.floor = @max(idx.floor, ctx.len -| idx.ring);
++        for (ctx[start..], start..) |t, at| {
++            if (t >= vbase) {
++                idx.floor = at + 1;
++                continue;
++            }
++            inline for (.{ 3, 5 }) |k| {
++                if (at >= idx.floor + k) {
++                    const h = idx.head(k, ctx[0..at]);
++                    idx.data[idx.link(k, at)] = idx.data[h];
++                    idx.data[h] = @intCast(at);
++                }
++            }
++        }
++        idx.end = ctx.len;
++        const keep = @min(ctx.len, max_match);
++        @memcpy(idx.tail[0..keep], ctx[ctx.len - keep ..]);
++    }
++
++    pub fn find(idx: *Index, ctx: []const u32, query: []const u32) Match {
++        var result: Match = .{};
++        if (ctx.len > std.math.maxInt(u32)) return result;
++        idx.sync(ctx);
++        const key = query[query.len -| max_match..];
++        var q = key;
++        for (key, 0..) |t, i| {
++            if (t >= vbase) q = key[i + 1 ..];
++        }
++        // Newest first. Reserve half the budget for a shorter key, and
++        // never count the same occurrence as its own runner-up.
++        inline for (.{ 5, 3 }) |k| {
++            if (q.len >= k) {
++                const budget = if (k == 5) probes / 2 else probes;
++                var at: usize = idx.data[idx.head(k, q)];
++                while (at >= idx.floor + k and at < ctx.len and result.visited < budget) {
++                    result.visited += 1;
++                    const prev = idx.data[idx.link(k, at)];
++                    const limit = @min(q.len, at - idx.floor);
++                    var len: usize = 0;
++                    while (len < limit and ctx[at - 1 - len] == q[q.len - 1 - len]) len += 1;
++                    if (len >= k and (k == 5 or len < 5) and ctx[at] < vbase)
++                        result.consider(ctx, len, at);
++                    if (prev >= at) break;
++                    at = prev;
++                }
++            }
++        }
++        return result;
++    }
++};
++
++test "full history: bounded space, old matches, longest then newest, disjoint runners" {
++    var idx = try Index.init(std.testing.allocator, capacity + 9);
++    defer idx.deinit(std.testing.allocator);
++    try std.testing.expect(idx.data.len * 4 + @sizeOf(Index) <= 16 << 20);
++    var ctx: [10000]u32 = @splat(99);
++    const query = [_]u32{ 1, 2, 3, 4, 5, 6 };
++    @memcpy(ctx[0..7], &[_]u32{ 1, 2, 3, 4, 5, 6, 42 });
++    const only = idx.find(&ctx, &query);
++    try std.testing.expectEqual(6, only.next);
++    try std.testing.expect(!only.agree and only.second == 0);
++    @memcpy(ctx[9994..], &[_]u32{ 2, 3, 4, 5, 6, 42 });
++    const two = idx.find(&ctx, &query);
++    try std.testing.expect(two.agree and two.len == 6 and two.second == 5);
++    const three = idx.find(&ctx, &.{ 4, 5, 6 });
++    try std.testing.expect(three.next == 9999 and three.agree);
++}
++
++test "full history: reset, ring eviction, rewind, replaced seam, virtual rows and collisions" {
++    var idx = try Index.init(std.testing.allocator, 64);
++    defer idx.deinit(std.testing.allocator);
++    var ctx: [256]u32 = @splat(9);
++    const q = [_]u32{ 1, 2, 3 };
++    @memcpy(ctx[0..4], &[_]u32{ 1, 2, 3, 4 });
++    try std.testing.expectEqual(3, idx.find(ctx[0..4], &q).next);
++    for (5..ctx.len + 1) |n| _ = idx.find(ctx[0..n], &.{ 9, 9, 9 });
++    try std.testing.expectEqual(0, idx.find(&ctx, &q).len);
++    try std.testing.expectEqual(3, idx.find(ctx[0..4], &q).next);
++    ctx[1] = 8;
++    try std.testing.expectEqual(0, idx.find(ctx[0..4], &q).len);
++    idx.reset();
++    try std.testing.expectEqual(0, idx.find(&.{ 1, 2, 3, vbase, 4, 5 }, &q).len);
++    try std.testing.expectEqual(0, idx.find(&.{ 1, 2, 3, 4, vbase, 4, 5 }, &q).len);
++    try std.testing.expectEqual(0, idx.find(&.{ 1, 2, 3, 4 }, &.{ 1, vbase, 3 }).len);
++    // Force a real bucket collision. The hash alone is never proof.
++    var bad = q;
++    while (true) {
++        bad[0] += 1;
++        if (idx.head(3, &bad) == idx.head(3, &q)) break;
++    }
++    const miss = idx.find(&.{ 1, 2, 3, 4 }, &bad);
++    try std.testing.expect(miss.len == 0 and miss.visited == 1);
++}
++
++test "full history: bounded probes, 15-token key, no reallocation in decode" {
++    var buf: [3 * 512 * 4]u8 align(4) = undefined;
++    var fba = std.heap.FixedBufferAllocator.init(&buf);
++    var idx = try Index.init(fba.allocator(), 512);
++    defer idx.deinit(fba.allocator());
++    const ctx: [512]u32 = @splat(5);
++    for (128..513) |n| {
++        const m = idx.find(ctx[0..n], ctx[0..32]);
++        try std.testing.expect(m.len == 15 and m.next == n - 1 and m.agree and m.visited == 64);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 412d264ba..5f0b7d1e3 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 146, 74, 39, 60 }, counts);
++    try t.expectEqual([4]usize{ 147, 74, 39, 60 }, counts);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_GRAPHS_PRIME").kind);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_PF_PHASE_PROFILE").kind);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_ENGRAM_OWN_PF").kind);
+@@ -110,7 +110,7 @@ test "DeepSeek strict env: every switch refuses garbage and keeps 0, 1 and its e
+ }
+
+ test "DeepSeek strict env: the word forms belong to exactly the switches that read words on main" {
+-    const words = [_][]const u8{ "MHC_DEFER", "COEF_LATE", "LOOKUP", "LOOKUP_PLAN", "CODE_ACCEPT", "DRAFT_SKIP", "SAMPLED_CAL", "HYBRID_SPARK", "C1_CONCAVE_COPY", "COPY_LOGISTIC", "HYBRID_CONTAINS", "SPEC_DRAFT", "SPEC_NUCLEUS", "DRAFT_TEMP_ADAPT" };
++    const words = [_][]const u8{ "MHC_DEFER", "COEF_LATE", "LOOKUP", "LOOKUP_PLAN", "CODE_ACCEPT", "DRAFT_SKIP", "SAMPLED_CAL", "HYBRID_SPARK", "C1_CONCAVE_COPY", "COPY_LOGISTIC", "HYBRID_CONTAINS", "HYBRID_FULL_HISTORY", "SPEC_DRAFT", "SPEC_NUCLEUS", "DRAFT_TEMP_ADAPT" };
+     var toggles: usize = 0;
+     for (e.rules) |r| if (r.scope == .dsv41 and r.kind == .toggle) {
+         toggles += 1;
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 6e463720e..72c75ef24 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -124,6 +124,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_C1_CONCAVE_COPY", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .blank_default = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_COPY_LOGISTIC", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .blank_default = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_HYBRID_CONTAINS", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .blank_default = false, .forms = "0, 1, on, off, true or false (any case)" },
++            .{ .name = "TF_DSV41_HYBRID_FULL_HISTORY", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .blank_default = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_SPEC_DRAFT", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_SPEC_NUCLEUS", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_DEPTH", .scope = .dsv41, .kind = .word, .words = &.{ "cost", "static" }, .fold = true, .trim = " \t\r\n", .forms = "cost or static" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 4bb5c4c2e..341f1321a 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -198,7 +198,7 @@ test "DeepSeek runtime: legacy aliases, sets, case and pair grammar retain accep
+     try t.expectEqual(@as(?[2]u32, .{ 7, 1024 }), try e.pair("TF_DSV41_PF_DENSE_CFG", " 7, 1024 "));
+     for ([_][]const u8{ "8", "0,0", "0,1025", "0,1,2", "bad" }) |raw|
+         try t.expectError(error.InvalidEnvironment, e.pair("TF_DSV41_PF_DENSE_CFG", raw));
+-    for ([_][]const u8{ "CODE_ACCEPT", "DRAFT_SKIP", "SAMPLED_CAL", "HYBRID_SPARK", "C1_CONCAVE_COPY", "COPY_LOGISTIC", "HYBRID_CONTAINS", "SPEC_DRAFT", "SPEC_NUCLEUS" }) |suffix| {
++    for ([_][]const u8{ "CODE_ACCEPT", "DRAFT_SKIP", "SAMPLED_CAL", "HYBRID_SPARK", "C1_CONCAVE_COPY", "COPY_LOGISTIC", "HYBRID_CONTAINS", "HYBRID_FULL_HISTORY", "SPEC_DRAFT", "SPEC_NUCLEUS" }) |suffix| {
+         var buf: [64]u8 = undefined;
+         const name = try std.fmt.bufPrintSentinel(&buf, "TF_DSV41_{s}", .{suffix}, 0);
+         try t.expect(try e.value(bool, name, "TRUE", false));

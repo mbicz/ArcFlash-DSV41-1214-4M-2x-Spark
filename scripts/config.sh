@@ -295,6 +295,10 @@ DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
 GRAPHS_PRIME="${GRAPHS_PRIME:-${TF_DSV41_GRAPHS_PRIME:-0}}"
+# Wave 2 runtime experiments. No preset enables these.
+HYBRID_FULL_HISTORY="${HYBRID_FULL_HISTORY:-${TF_DSV41_HYBRID_FULL_HISTORY:-0}}"
+ENC_CQSP64="${ENC_CQSP64:-${TF_DSV41_ENC_CQSP64:-0}}"
+ENC_CQSP64_START="${ENC_CQSP64_START:-${TF_DSV41_ENC_CQSP64_START:-0}}"
 # Runtime graph and host program caps (override via recipe names or TF_DSV41_*; 0 disables graphs / keeps all programs).
 PROGRAMS_MAX="${PROGRAMS_MAX:-${TF_DSV41_PROGRAMS_MAX:-64}}"
 DRAFT_GRAPHS_MAX="${DRAFT_GRAPHS_MAX:-${TF_DSV41_DRAFT_GRAPHS_MAX:-}}"
@@ -747,6 +751,9 @@ check_prefill_rows() {
   [[ "$DS_HEAD2_MAX_ROWS" =~ ^[0-9]{2}$ ]] && (( 10#$DS_HEAD2_MAX_ROWS >= 16 && 10#$DS_HEAD2_MAX_ROWS <= 64 )) ||
     die "DS_HEAD2_MAX_ROWS must be 16..64"
   [[ "$GRAPHS_PRIME" =~ ^[01]$ ]] || die "GRAPHS_PRIME must be 0 or 1"
+  [[ "$HYBRID_FULL_HISTORY" =~ ^[01]$ ]] || die "HYBRID_FULL_HISTORY must be 0 or 1"
+  [[ "$ENC_CQSP64" =~ ^[012]$ ]] || die "ENC_CQSP64 must be 0, 1 or 2"
+  [[ "$ENC_CQSP64_START" =~ ^([0-9]|1[0-9])$ ]] || die "ENC_CQSP64_START must be 0..19"
   [[ "$LIN2_ROT" =~ ^[01]$ ]] || die "LIN2_ROT must be 0 or 1"
   check_nonneg_int_range THINKING_MAX_PCT "$THINKING_MAX_PCT" 95
   if [[ -n "$ATTN_WR_MAX_ROWS" ]]; then
@@ -1009,6 +1016,11 @@ dsv41_engine_env() {
   [[ "${GM_FP8_AHEAD:-0}" != "1" ]] || _out+=("TF_DSV41_GM_FP8_AHEAD=1")
   [[ "${ENGRAM_X8:-0}" != "1" ]] || _out+=("TF_DSV41_ENGRAM_X8=1")
   [[ "$ENGRAM_OWN_PF" != 1 ]] || _out+=("TF_DSV41_ENGRAM_OWN_PF=1")
+  [[ "$HYBRID_FULL_HISTORY" != 1 ]] || _out+=("TF_DSV41_HYBRID_FULL_HISTORY=1")
+  if [[ "$ENC_CQSP64" != 0 ]]; then
+    _out+=("TF_DSV41_ENC_CQSP64=$ENC_CQSP64")
+    [[ "$ENC_CQSP64_START" == 0 ]] || _out+=("TF_DSV41_ENC_CQSP64_START=$ENC_CQSP64_START")
+  fi
   [[ -z "${PREPARED_READERS:-}" ]] || _out+=("TF_DSV41_PREPARED_READERS=$PREPARED_READERS")
   [[ -z "${ADMIT_READERS:-}" ]] || _out+=("TF_DSV41_ADMIT_READERS=$ADMIT_READERS")
   # 0204..0220 (ArcFlash v1.2.0) knobs

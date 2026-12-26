@@ -1,0 +1,1464 @@
+From 65a253730ccaaeba952589580150f85c7d7cc8bd Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sat, 26 Dec 2026 08:49:58 -0500
+Subject: [PATCH] dsv41: add opt-in CQSP-64 encoder stages A and B
+
+Admit matching peer panels on both ranks, keep the TP reduction order and local FP8 round trips, and preserve the original mHC ownership transition. Stage B exchanges SWA boundaries and full precision compressor projections before the existing carry path.
+
+Exercise both ranks, split KV, wider 16K input, layer starts, memory limits and fallback segments in the host prefill suite.
+---
+ docs/environment-names.md                     |   2 +
+ docs/environment.md                           |   2 +
+ zig/build/dsv41_state.zig                     |   4 +-
+ zig/src/families/deepseek_v41/block.zig       |   1 +
+ zig/src/families/deepseek_v41/block_calls.zig |   1 +
+ .../families/deepseek_v41/block_prefill.zig   |  11 +-
+ .../deepseek_v41/block_prefill_attn.zig       | 147 +++++---
+ .../deepseek_v41/block_prefill_mhc.zig        |   5 +-
+ .../deepseek_v41/block_prefill_select.zig     |  11 +-
+ zig/src/families/deepseek_v41/cqsp64.zig      |  54 +++
+ zig/src/families/deepseek_v41/cqsp64_attn.zig | 152 ++++++++
+ zig/src/families/deepseek_v41/cqsp64_glue.zig | 107 ++++++
+ zig/src/families/deepseek_v41/cqsp64_load.zig | 195 ++++++++++
+ zig/src/families/deepseek_v41/cqsp64_test.zig | 338 ++++++++++++++++++
+ zig/src/families/deepseek_v41/cuda_model.zig  |   5 +
+ .../deepseek_v41/engram_own_pf_test.zig       |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../deepseek_v41/forward_prefill_glue.zig     |   3 +
+ zig/src/families/deepseek_v41/longpf.zig      |  27 +-
+ zig/src/families/deepseek_v41/mhc_split.zig   |   7 +
+ zig/src/platform/environment_deepseek.zig     |   2 +
+ 21 files changed, 1018 insertions(+), 59 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/cqsp64.zig
+ create mode 100644 zig/src/families/deepseek_v41/cqsp64_attn.zig
+ create mode 100644 zig/src/families/deepseek_v41/cqsp64_glue.zig
+ create mode 100644 zig/src/families/deepseek_v41/cqsp64_load.zig
+ create mode 100644 zig/src/families/deepseek_v41/cqsp64_test.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index ca631a1d4..e52f7d5b0 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -428,6 +428,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_DS_HEAD2_MAX_ROWS` | tool, test | other |
+ | `TF_DSV41_EMBED_MMAP` | tool, test | other |
+ | `TF_DSV41_ENDING_FIRST` | tool, test | other |
++| `TF_DSV41_ENC_CQSP64` | tool, test | other |
++| `TF_DSV41_ENC_CQSP64_START` | tool, test | other |
+ | `TF_DSV41_ENGRAM_AIO` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CACHE` | tool, test | other |
+ | `TF_DSV41_ENGRAM_CPU` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index a5d00b636..b6225203d 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -294,6 +294,8 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_GLM_KEYED_DRAFTS` | GLM-5.3-Flash on Metal: exactly `0` or `1`; default 1: a sampled stream's MTP drafts are drawn with the stream's own keyed rule (seed, top-k, top-p, min-p, at half its temperature) at the position each draft would fill, so a draft is often the token the target's draw there picks. `0` drafts the MTP head's argmax. Replies are the same either way |
+ | `TF_DSV41_SMALL` | DeepSeek-V4.1 on Metal: exactly `0` or `1`; `1` reads the checkpoint's config at its own small shapes (the served smoke test's tiny model); default 0 |
+ | `TF_DSV41_ASSETS` | DeepSeek-V4.1 on Metal: a directory path without control characters that holds the Engram token map; unset or blank reads it beside the checkpoint |
++| `TF_DSV41_ENC_CQSP64` | 0 (off), 1 (Stage A) or 2 (Stages A and B) |
++| `TF_DSV41_ENC_CQSP64_START` | first encoder layer 0..19 (default 0) |
+ | `TF_DSV41_ENGRAM_DIR` | DeepSeek-V4.1 on Metal: a directory path without control characters that holds the packed Engram tables; unset or blank takes the checkpoint's `engram_table_dir` |
+ | `TF_DSV41_ENGRAM_VERIFY` | DeepSeek-V4.1 on Metal: exactly `sample` or `full`; `full` also checks every byte of the Engram tables against their manifest at boot; default `sample` |
+ | `TF_DSV41_POOL_TOKENS` | DeepSeek-V4.1 on Metal: a whole number of positions from 256 through `--parallel` x `--context` that every slot shares, so `--parallel 4 --context 1048576 TF_DSV41_POOL_TOKENS=1048576` holds one 1M request or four 256K reservations (each reservation includes reply and draft reserves; four literal 256K prompts need a larger pool once reply and draft reserves are added); `--context` stays the most one request uses and is cut to the pool when larger; a request takes its prompt, its reply limit and one window of drafts at once (the reply limit the server enforces: `max_tokens`, or `--max-tokens` when a client omits it, plus `--thinking-reserve` when thinking, cut to the window) and waits while too few positions are free; refused by name when it is out of range or does not fit the GPU working set; unset or blank: each slot holds `--context` positions, as before. On CUDA it sizes the paged pool |
+diff --git a/zig/build/dsv41_state.zig b/zig/build/dsv41_state.zig
+index 1ddb2579d..73b5b3b1e 100644
+--- a/zig/build/dsv41_state.zig
++++ b/zig/build/dsv41_state.zig
+@@ -21,8 +21,8 @@ pub fn steps(b: *std.Build) void {
+             b.step("compile-dsv41-forward", "Emit Linux forward, graphs and prefill bodies").dependOn(&check.step);
+         } else {
+             const pf = @import("dsv41_cuda.zig").module(b, target, "engram_own_pf_test.zig", false);
+-            const engram = b.addTest(.{ .root_module = pf, .filters = &.{ "Engram own prefill:", "mhc_pf_opt_test." } });
+-            b.step("test-dsv41-engram-prefill-host", "Split mHC and Engram prefill launch plans on both ranks").dependOn(&b.addRunArtifact(engram).step);
++            const engram = b.addTest(.{ .root_module = pf, .filters = &.{ "Engram own prefill:", "mhc_pf_opt_test.", "CQSP-64:" } });
++            b.step("test-dsv41-engram-prefill-host", "Split mHC, Engram and CQSP-64 prefill launch plans on both ranks").dependOn(&b.addRunArtifact(engram).step);
+             const fwd_step = b.step("test-dsv41-forward", "Host forward and prompt plan checks");
+             _ = @import("shard_helper.zig").attach(b, fwd_step, check, 4);
+         }
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 36ebe81c7..ce656e2a0 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -108,6 +108,7 @@ pub const Options = struct {
+     mhc_pf_fused: bool = false,
+     /// TF_DSV41_MHC_PF_SPLIT (0 / 1, default 0): row-sharded TP=2 prefill mHC state (mhc_split.zig)
+     mhc_pf_split: bool = false,
++    cqsp: @import("cqsp64.zig").Settings = .{},
+     /// TF_DSV41_MHC_PF_FP8_COMM (0 / 1, default 0): E4M3FN + per-row FP32 scale wire pack for split mHC collectives
+     mhc_pf_fp8_comm: bool = false,
+     /// TF_DSV41_ROUTER_OWN (0 / 1, default 0): with mhc_pf_split, each rank routes its own rows before gathering experts' input
+diff --git a/zig/src/families/deepseek_v41/block_calls.zig b/zig/src/families/deepseek_v41/block_calls.zig
+index 99765cf94..1491fd571 100644
+--- a/zig/src/families/deepseek_v41/block_calls.zig
++++ b/zig/src/families/deepseek_v41/block_calls.zig
+@@ -40,6 +40,7 @@ pub const Begin = enum { none, window, layer };
+
+ pub const Call = struct {
+     triton: bool,
++    cqsp_panel: bool = false, // split KV blocks use segment coordinates, this CUDA panel uses owner coordinates
+     glue: bool = false, // the forward's own step (positions, exchanges, Engram rows): no captured launch
+     begin: Begin = .none,
+     /// the compiled kernel's name (Triton) or "<extension>.<function>"
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 96cba1a8b..a6ca0c318 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -85,6 +85,7 @@ pub const Seg = struct {
+     mhc_cut: ?mhc_split.Cut = null,
+     routed: bool = false, // TF_DSV41_ROUTER_OWN: the site before this layer's experts has their picks already
+     mhc_active: bool = false,
++    cqsp: @import("cqsp64.zig").Stage = .off,
+
+     /// Whether prefill attention Triton kernels request PDL (opt-in, off by default): `e.o.pdl` if present, or `s.pdl`.
+     pub fn pdlEnabled(s: *const Seg) bool {
+@@ -135,7 +136,7 @@ pub const Seg = struct {
+
+     // -- dense EXL3 projections ----------------------------------------------------------------------------------
+
+-    fn effForm(form: Form, k2: u32) Form {
++    pub fn effForm(form: Form, k2: u32) Form {
+         return if (form == .lanes and std.mem.indexOfScalar(u32, &dense.dense3_k2s, k2) == null) .strips else form;
+     }
+
+@@ -280,7 +281,7 @@ pub const Seg = struct {
+         });
+     }
+
+-    fn fp8Pre(s: *Seg, p: *const PfDense, w: []const u8, form: Form, k: i64, n: i64, k2: u32, x8: Arg, xsc: Arg, y: Arg) !void {
++    pub fn fp8Pre(s: *Seg, p: *const PfDense, w: []const u8, form: Form, k: i64, n: i64, k2: u32, x8: Arg, xsc: Arg, y: Arg) !void {
+         const e = s.e;
+         const m = e.n;
+         const words, const sk, const snb = try trellisArgs(e, w, form, k, n, k2);
+@@ -288,7 +289,7 @@ pub const Seg = struct {
+             x8,                                   xsc,
+             words,                                .{ .i = sk },
+             .{ .i = snb },                        try e.weight("{s}.svh", .{w}, .f16, &.{n}),
+-            .none,                                try e.view(y.t.role, y.t.dt, &.{ m, n }, &.{ n, 1 }, y.t.offset),
++            .none,                                try e.view(y.t.role, y.t.dt, &.{ m, n }, &.{ if (s.cqsp == .off) n else y.t.stride[0], 1 }, y.t.offset),
+             .{ .i = k2 },                         .{ .b = form == .lanes },
+             .{ .i = fp8GroupFor(p, e, m, k, n) },
+         });
+@@ -496,6 +497,7 @@ pub const Seg = struct {
+             // TF_DSV41_PF_TBO: a layer's attention part starts here (the first's at the program's first call)
+             if (i > 0) if (e.marks) |m| try m.append(e.a, e.out.items.len);
+             e.layer_ratio = e.cfg.compressRatio(L);
++            s.cqsp = @import("cqsp64.zig").stage(s, L);
+             if (s.part == .decoder and i == 0) {
+                 // entered (forward._layers): the first block's attention site is the stash's
+             } else if (i == 0 or e.cfg.isEngram(L)) {
+@@ -511,7 +513,8 @@ pub const Seg = struct {
+             // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
+             if (s.mhc_cut) |cut| {
+                 s.mhc_active = true;
+-                try block_prefill_mhc.mhcSwap(e, try e.buf("L.part", .{}, .bf16, &.{ n, D }), cut, !block_prefill_mhc.fusedOk(e, cut.h0));
++                // The transition also owns L1/L14 Engram, even without a wire swap.
++                if (s.cqsp == .off) try block_prefill_mhc.mhcSwap(e, try e.buf("L.part", .{}, .bf16, &.{ n, D }), cut, !block_prefill_mhc.fusedOk(e, cut.h0));
+             } else if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
+             s.sent_attn = false;
+             if (e.marks) |m| try m.append(e.a, e.out.items.len); // its MoE part
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 4409e36ee..d644c28d7 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -15,6 +15,7 @@ const pieceAt = prefill.Seg.pieceAt;
+ const selection = prefill.Seg.selection;
+ const rowsOf = prefill.Seg.rowsOf;
+ const stashArgs = prefill.stashArgs;
++const owned = @import("cqsp64_attn.zig");
+ const pf_heads = @import("prefill_heads.zig");
+
+ // -- attention -----------------------------------------------------------------------------------------------
+@@ -29,17 +30,22 @@ fn rope(e: *E, x: Arg, heads: i64, dim: i64) !void {
+
+ /// `rope` reading each row's position from `positions` (a multi-segment run: every segment's, "w.mpos64").
+ fn ropeAt(e: *E, x: Arg, heads: i64, dim: i64, positions: []const u8, pdl: bool) !void {
++    return ropeSlice(e, x, heads, dim, positions, 0, pdl);
++}
++
++pub fn ropeSlice(e: *E, x: Arg, heads: i64, dim: i64, positions: []const u8, first: i64, pdl: bool) !void {
+     const n = e.n;
+-    const xv = try e.view(x.t.role, .bf16, &.{ n, heads, dim }, &.{ heads * dim, dim, 1 }, 0);
++    const xv = try e.view(x.t.role, .bf16, &.{ n, heads, dim }, &.{ heads * dim, dim, 1 }, x.t.offset);
++    const pos64 = try e.view(.{ .buf = positions }, .i64, &.{n}, &.{1}, first * 8);
+     try e.triton("_rope", .{ n, @divExact(heads, 4), 1 }, &.{
+-        .{ .name = "X", .arg = xv },                                            .{ .name = "x_rs", .arg = .{ .i = heads * dim } },
+-        .{ .name = "x_hs", .arg = .{ .i = dim } },                              .{ .name = "OUT", .arg = xv },
+-        .{ .name = "o_rs", .arg = .{ .i = heads * dim } },                      .{ .name = "o_hs", .arg = .{ .i = dim } },
+-        .{ .name = "CS", .arg = try e.ropeTable() },                            .{ .name = "cs_rs", .arg = .{ .i = 64 } },
+-        .{ .name = "POS", .arg = try e.t(.{ .buf = positions }, .i64, &.{n}) }, .{ .name = "H", .arg = .{ .i = heads } },
+-        .{ .name = "NOPE", .arg = .{ .i = dim - 64 } },                         .{ .name = "NB", .arg = .{ .i = 64 } },
+-        .{ .name = "HALF", .arg = .{ .i = 32 } },                               .{ .name = "BH", .arg = .{ .i = 4 } },
+-        .{ .name = "INV", .arg = .{ .b = false } },                             .{ .name = "COPY", .arg = .{ .b = false } },
++        .{ .name = "X", .arg = xv },                       .{ .name = "x_rs", .arg = .{ .i = heads * dim } },
++        .{ .name = "x_hs", .arg = .{ .i = dim } },         .{ .name = "OUT", .arg = xv },
++        .{ .name = "o_rs", .arg = .{ .i = heads * dim } }, .{ .name = "o_hs", .arg = .{ .i = dim } },
++        .{ .name = "CS", .arg = try e.ropeTable() },       .{ .name = "cs_rs", .arg = .{ .i = 64 } },
++        .{ .name = "POS", .arg = pos64 },                  .{ .name = "H", .arg = .{ .i = heads } },
++        .{ .name = "NOPE", .arg = .{ .i = dim - 64 } },    .{ .name = "NB", .arg = .{ .i = 64 } },
++        .{ .name = "HALF", .arg = .{ .i = 32 } },          .{ .name = "BH", .arg = .{ .i = 4 } },
++        .{ .name = "INV", .arg = .{ .b = false } },        .{ .name = "COPY", .arg = .{ .b = false } },
+         .{ .name = "PDL", .arg = .{ .b = pdl } },
+     });
+ }
+@@ -69,12 +75,13 @@ pub fn indexKeys(e: *E, L: u32) !Arg {
+ pub fn kvStore(s: *Seg, lat: Arg, rows: [2]Arg, ratio: i64) !void {
+     const e = s.e;
+     const pg = try e.paging(ratio, true);
++    const start = if (s.cqsp == .ab and ratio == 0) try s.blockPos(0, e.o.rank * e.n) else try pos(e);
+     try e.triton("_kv_store", .{ e.n, 1, 1 }, &.{
+         .{ .name = "LAT", .arg = lat },                                      .{ .name = "l_stride", .arg = .{ .i = e.cfg.head_dim } },
+         .{ .name = "CS", .arg = try e.ropeTable() },                         .{ .name = "cs_stride", .arg = .{ .i = 64 } },
+         .{ .name = "V", .arg = rows[0] },                                    .{ .name = "S", .arg = rows[1] },
+         .{ .name = "v_stride", .arg = .{ .i = pg.vs } },                     .{ .name = "s_stride", .arg = .{ .i = pg.ss } },
+-        .{ .name = "POS", .arg = try pos(e) },                               .{ .name = "RATIO", .arg = .{ .i = ratio } },
++        .{ .name = "POS", .arg = start },                                    .{ .name = "RATIO", .arg = .{ .i = ratio } },
+         .{ .name = "RING", .arg = .{ .i = if (ratio == 0) s.ring else 1 } }, .{ .name = "PT", .arg = pg.pt },
+         .{ .name = "PSH", .arg = .{ .i = pg.psh } },                         .{ .name = "SL", .arg = .none },
+         .{ .name = "PTS", .arg = .{ .i = 0 } },                              .{ .name = "ROWS", .arg = .{ .b = false } },
+@@ -180,19 +187,19 @@ pub fn encoderEnd(s: *Seg, L: u32) !void {
+     try s.leave(total);
+ }
+
+-pub fn attention(s: *Seg, L: u32) !void {
++const Front = struct { x: Arg, qn: Arg, kv: Arg, cproj: Arg };
++
++fn front(s: *Seg, L: u32, own_kv: bool) !Front {
+     const e = s.e;
++    const total = e.n;
++    defer e.n = total;
++    if (s.cqsp == .ab) e.n = @divExact(total, 2);
+     const n = e.n;
+     const D: i64 = e.cfg.hidden;
+-    const md = e.cfg.mode(L);
+-    const H: i64 = try e.rankHeads();
+     const hd: i64 = e.cfg.head_dim;
+-    const IH: i64 = e.cfg.index_heads;
+-    const ID: i64 = e.cfg.index_dim;
+-    const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
+-    const indexer = md == .full or md == .reindex;
+-    // the decoder replay skips the kv source's compressor (blocks.Context.comp_done: the encoder pass stored it)
+-    const own_kv = md == .full and s.part != .decoder;
++    // Site 1 is still replicated. Later Stage B sites wrote a compact shard.
++    const first = if (s.cqsp == .ab and !s.mhc_active) e.o.rank * n else 0;
++    const x = try rowsOf(e, try e.buf("w.out", .{}, .bf16, &.{ total, D }), .bf16, first, n, D);
+     // the x projections (wq_a, wkv, a KV source's compressor), each its own matmul
+     const qa = try e.buf("L.qa", .{}, .bf16, &.{ n, e.cfg.q_lora });
+     const kva = try e.buf("L.kva", .{}, .bf16, &.{ n, hd });
+@@ -219,6 +226,58 @@ pub fn attention(s: *Seg, L: u32) !void {
+         .{ .name = "eps", .arg = .{ .f = eps } },            .{ .name = "BK", .arg = .{ .i = 512 } },
+         .{ .name = "NARROW", .arg = .{ .b = true } },        .{ .name = "PDL", .arg = .{ .b = pdl } },
+     });
++    return .{ .x = x, .qn = qn, .kv = kv, .cproj = cproj };
++}
++
++pub fn indexWeights(s: *Seg, L: u32, x: Arg, first: i64) !void {
++    const e = s.e;
++    const n = e.n;
++    const D: i64 = e.cfg.hidden;
++    const IH: i64 = e.cfg.index_heads;
++    const pdl = s.pdlEnabled();
++    const ix_w = try e.view(.{ .buf = "L.ix_w" }, .f32, &.{ n, IH }, &.{ IH, 1 }, first * IH * 4);
++    const wp = "L{d}.attn.ix_wp";
++    // Preserve the original precision choice even when only half the rows run.
++    const dispatch_rows = if (s.cqsp == .ab) 2 * n else e.kind();
++    if (e.o.rg_tc and dispatch_rows >= e.o.rg_tc_min_rows) {
++        // TF_DSV41_RG_TC: router_tc.cuh's bf16 mma.sync, fp32 sums rounded to bf16 (the same rounding, other sums)
++        try e.ext("tf_dsv41_router_gemv_v2.ix_wp", &.{ x, try e.weight(wp, .{L}, .f32, &.{ IH, D }), ix_w });
++    } else {
++        // the head weights: `_plain`'s fp64 sums, cast to bf16 then fp32 by torch
++        const w64 = try e.buf("L.ix_w64", .{}, .f64, &.{ n, IH });
++        try e.triton("_plain", .{ n, IH, 1 }, &.{
++            .{ .name = "X", .arg = x },                                         .{ .name = "x_rs", .arg = .{ .i = D } },
++            .{ .name = "W", .arg = try e.weight(wp, .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
++            .{ .name = "OUT", .arg = w64 },                                     .{ .name = "K", .arg = .{ .i = D } },
++            .{ .name = "N", .arg = .{ .i = IH } },                              .{ .name = "BK", .arg = .{ .i = 256 } },
++            .{ .name = "PDL", .arg = .{ .b = pdl } },                           .{ .name = "BF16", .arg = .{ .b = false } },
++        });
++        try e.glue("ix_w", &.{ w64, ix_w });
++    }
++}
++
++pub fn attention(s: *Seg, L: u32) !void {
++    const e = s.e;
++    const n = e.n;
++    const D: i64 = e.cfg.hidden;
++    const md = e.cfg.mode(L);
++    const H: i64 = try e.rankHeads();
++    const hd: i64 = e.cfg.head_dim;
++    const IH: i64 = e.cfg.index_heads;
++    const ID: i64 = e.cfg.index_dim;
++    const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
++    const indexer = md == .full or md == .reindex;
++    // the decoder replay skips the kv source's compressor (blocks.Context.comp_done: the encoder pass stored it)
++    const own_kv = md == .full and s.part != .decoder;
++    const f = try front(s, L, own_kv);
++    const qn = f.qn;
++    const kv = f.kv;
++    const cproj = f.cproj;
++    if (s.cqsp != .off) {
++        try owned.queries(s, L, f.x, qn, indexer);
++        return s.core(L, .none, kv, cproj, own_kv, indexer, .none, n);
++    }
++    const pdl = s.pdlEnabled();
+     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
+     const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, IH * ID });
+     if (indexer) {
+@@ -229,22 +288,7 @@ pub fn attention(s: *Seg, L: u32) !void {
+     try ropeAt(e, q, H, hd, positions, pdl);
+     if (indexer) {
+         try ropeAt(e, qi, IH, ID, positions, pdl);
+-        const wp = "L{d}.attn.ix_wp";
+-        if (e.o.rg_tc and e.kind() >= e.o.rg_tc_min_rows) {
+-            // TF_DSV41_RG_TC: router_tc.cuh's bf16 mma.sync, fp32 sums rounded to bf16 (the same rounding, other sums)
+-            try e.ext("tf_dsv41_router_gemv_v2.ix_wp", &.{ x, try e.weight(wp, .{L}, .f32, &.{ IH, D }), try e.buf("L.ix_w", .{}, .f32, &.{ n, IH }) });
+-        } else {
+-            // the head weights: `_plain`'s fp64 sums, cast to bf16 then fp32 by torch
+-            const w64 = try e.buf("L.ix_w64", .{}, .f64, &.{ n, IH });
+-            try e.triton("_plain", .{ n, IH, 1 }, &.{
+-                .{ .name = "X", .arg = x },                                         .{ .name = "x_rs", .arg = .{ .i = D } },
+-                .{ .name = "W", .arg = try e.weight(wp, .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
+-                .{ .name = "OUT", .arg = w64 },                                     .{ .name = "K", .arg = .{ .i = D } },
+-                .{ .name = "N", .arg = .{ .i = IH } },                              .{ .name = "BK", .arg = .{ .i = 256 } },
+-                .{ .name = "PDL", .arg = .{ .b = pdl } },                           .{ .name = "BF16", .arg = .{ .b = false } },
+-            });
+-            try e.glue("ix_w", &.{ w64, try e.buf("L.ix_w", .{}, .f32, &.{ n, IH }) });
+-        }
++        try indexWeights(s, L, x, 0);
+     }
+     // the CSA2 steps a segment at a time, into the group-major core output
+     const groups: i64 = try e.rankGroups();
+@@ -380,21 +424,22 @@ fn coreInto(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
+     const e = s.e;
+     const n = e.n;
+     const ratio: i64 = e.cfg.compressRatio(L);
+-    const real_heads: i64 = try e.rankHeads();
+-    const pad = pf_heads.padded(real_heads);
+-    const H: i64 = if (pad) pf_heads.core_heads else real_heads;
+     const hd: i64 = e.cfg.head_dim;
+-    const groups: i64 = try e.rankGroups();
+-    const hg = @divExact(real_heads, groups);
+     // blocks._segment: a segment the slot's ring cannot hold runs on the staging ring, the window before it in
+     const rows = try s.swa(L);
+     const slot = try slotRing(e, L);
+     const W: i64 = e.cfg.window;
+     const ring0 = 2 * W;
+     if (s.staged) try e.glue("stage_in", &.{ rows[0], rows[1], .{ .i = s.ring }, slot[0], slot[1], .{ .i = ring0 }, .{ .i = @max(0, e.start - W + 1) }, .{ .i = e.start } });
+-    try s.kvStore(try rowsOf(e, kv, .bf16, e.row0, n, hd), rows, 0);
++    if (s.cqsp == .ab) {
++        try owned.store(s, rows, kv);
++    } else try s.kvStore(try rowsOf(e, kv, .bf16, e.row0, n, hd), rows, 0);
+     // a rewind's pool rows are stored already, in pages other entries hold: it keeps the projection for the carry alone
+-    if (own_kv and s.part != .rewind) try s.compress(L, try rowsOf(e, cproj, .f32, e.row0, n, cproj.t.stride[0]));
++    if (own_kv and s.part != .rewind) {
++        const full = try rowsOf(e, cproj, .f32, e.row0, n, cproj.t.stride[0]);
++        if (s.cqsp == .ab) try owned.projections(s, full);
++        try s.compress(L, full);
++    }
+     if (indexer) try s.select(L);
+     // the fused prefill core over the SWA ring and (a compressed layer) the source's pool at the latest selection
+     const lo = try e.buf("w.lo", .{}, .i32, &.{n});
+@@ -432,6 +477,23 @@ fn coreInto(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
+             fpg = try e.paging(e.cfg.compressRatio(src), false);
+         }
+     }
++    if (s.cqsp != .off) {
++        try owned.panels(s, L, rows, lo, cv, cs, tok, cnt, fpg, ratio > 0);
++    } else try normalCore(s, L, q, o, total, fused, rows, lo, cv, cs, tok, cnt, fpg, t_stride);
++    if (s.staged) try e.glue("stage_out", &.{ slot[0], slot[1], .{ .i = ring0 }, rows[0], rows[1], .{ .i = s.ring }, .{ .i = @max(0, e.end() - W) }, .{ .i = e.end() } });
++}
++
++fn normalCore(s: *Seg, L: u32, q: Arg, o: Arg, total: i64, fused: ?WoaFused, rows: [2]Arg, lo: Arg, cv: Arg, cs: Arg, tok: Arg, cnt: Arg, fpg: E.Paging, t_stride: i64) !void {
++    const e = s.e;
++    const n = e.n;
++    const ratio: i64 = e.cfg.compressRatio(L);
++    const W: i64 = e.cfg.window;
++    const real_heads: i64 = try e.rankHeads();
++    const pad = pf_heads.padded(real_heads);
++    const H: i64 = if (pad) pf_heads.core_heads else real_heads;
++    const hd: i64 = e.cfg.head_dim;
++    const groups: i64 = try e.rankGroups();
++    const hg = @divExact(real_heads, groups);
+     const real_sink = try e.weight("L{d}.attn.sink", .{L}, .f32, &.{real_heads});
+     const sink = if (pad) try pf_heads.sink(e, real_sink) else real_sink;
+     const q_view = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2);
+@@ -512,7 +574,6 @@ fn coreInto(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
+         });
+         if (pad) try pf_heads.extract(e, out_view, try e.view(o.t.role, .bf16, &.{ groups, n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2));
+     }
+-    if (s.staged) try e.glue("stage_out", &.{ slot[0], slot[1], .{ .i = ring0 }, rows[0], rows[1], .{ .i = s.ring }, .{ .i = @max(0, e.end() - W) }, .{ .i = e.end() } });
+ }
+
+ test "prefill attention Triton kernels propagate opt-in PDL flag" {
+diff --git a/zig/src/families/deepseek_v41/block_prefill_mhc.zig b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+index 84392109a..d128248dc 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_mhc.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+@@ -151,7 +151,10 @@ fn siteSharded(s: *Seg, L: u32, which: []const u8, mode: moe.Mode, cut: mhc_spli
+     const moe_pf = @import("block_prefill_moe.zig");
+     // TF_DSV41_ROUTER_OWN: at the experts' site, route this rank's rows here and gather picks+weights behind the input
+     const routes: ?[3]Arg = if (std.mem.eql(u8, which, "hc_ffn") and moe_pf.routesOwn(e)) try moe_pf.routeOwn(s, L, cut, out_s) else null;
+-    try e.glue("mhc_gather_out", &.{ out_s_buf, try e.buf("w.out", .{}, .bf16, &.{ n, D }), swap, .{ .i = cut.h0 } });
++    if (s.cqsp == .ab and std.mem.eql(u8, which, "hc_attn")) {
++        // Only the compact owner front consumes this normalized activation.
++        try e.glue("cqsp_local", &.{ out_s, try e.buf("w.out", .{}, .bf16, &.{ m, D }), swap });
++    } else try e.glue("mhc_gather_out", &.{ out_s_buf, try e.buf("w.out", .{}, .bf16, &.{ n, D }), swap, .{ .i = cut.h0 } });
+     if (routes) |r| try e.appendLast(&r);
+     e.coef = 1 - e.coef;
+ }
+diff --git a/zig/src/families/deepseek_v41/block_prefill_select.zig b/zig/src/families/deepseek_v41/block_prefill_select.zig
+index 31ef6da06..19f1ec6f0 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_select.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_select.zig
+@@ -160,7 +160,8 @@ pub fn select(s: *Seg, L: u32) !void {
+         return;
+     }
+     // TF_DSV41_IDX_SPLIT: only this rank's rows [lo, hi), in this rank's own row blocks (the budget stays local)
+-    const cut = cutOf(s, L, reindexing);
++    // The owner front only populated QI and ix_w on this exact half.
++    const cut = if (s.cqsp == .ab) idx_split.Cut{ .n = n, .h0 = @divExact(n, 2) } else cutOf(s, L, reindexing);
+     const mine: [2]i64 = if (cut) |c| c.mine(e.o.rank) else .{ 0, n };
+     if (reindexing) {
+         // backend.reindex: the row's own scores over its candidates' positions, in row blocks under the budget
+@@ -185,7 +186,9 @@ pub fn select(s: *Seg, L: u32) !void {
+         // backend.select's stream path (full-mode layers without the candidates' scores): stream_topk.select
+         if (streamed) {
+             try s.streamSelect(src, ratio, topk, sel[0], mine);
+-            if (cut) |c| try gather(e, sel[0], c);
++            if (cut) |c| {
++                if (s.cqsp == .ab) try e.glue("cqsp_share", &.{sel[0]}) else try gather(e, sel[0], c);
++            }
+             try e.glue("counts", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = ratio } });
+             return;
+         }
+@@ -207,7 +210,9 @@ pub fn select(s: *Seg, L: u32) !void {
+         if (cand) s.cand = true;
+     }
+     // a split's candidates stay on their rank: its reindex layers take the same cut (cutOf), only selections move
+-    if (cut) |c| try gather(e, sel[0], c);
++    if (cut) |c| {
++        if (s.cqsp == .ab) try e.glue("cqsp_share", &.{sel[0]}) else try gather(e, sel[0], c);
++    }
+     try e.glue("counts", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = ratio } });
+ }
+
+diff --git a/zig/src/families/deepseek_v41/cqsp64.zig b/zig/src/families/deepseek_v41/cqsp64.zig
+new file mode 100644
+index 000000000..f772fb1a5
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cqsp64.zig
+@@ -0,0 +1,54 @@
++//! Row-owned encoder attention. Both panels keep the existing TP2 head count
++//! and TP reduction order. Only boot admits replicas into the active options.
++const std = @import("std");
++const env = @import("sys").environment;
++const block = @import("block.zig");
++const cfg = @import("config.zig");
++const pf = @import("block_prefill.zig");
++pub const version = 1;
++pub const layers = 20;
++pub const Stage = enum(u32) { off, a, ab };
++pub const Settings = struct {
++    stage: Stage = .off,
++    start: u32 = 0,
++
++    pub fn parse(get: *const fn ([]const u8) ?[]const u8) !Settings {
++        return .{
++            .stage = @fromBackingInt(@intCast(try env.value(u32, "TF_DSV41_ENC_CQSP64", get("TF_DSV41_ENC_CQSP64"), 0))),
++            .start = try env.value(u32, "TF_DSV41_ENC_CQSP64_START", get("TF_DSV41_ENC_CQSP64_START"), 0),
++        };
++    }
++};
++
++pub fn supported(c: *const cfg.Config, o: block.Options) bool {
++    return o.world == 2 and o.rank < 2 and o.format == .exl3 and c.format == .exl3 and
++        o.mhc_pf_split and o.attn_pf_cuda and !o.trace and !o.front_stage and !o.pf_tbo and o.pf_overlap < 2 and
++        c.heads == 64 and c.head_dim == 512 and c.window == 128 and c.o_groups == 8 and
++        c.q_lora == 1280 and c.o_lora == 1024 and c.hidden == 5120 and c.hc_mult == 4;
++}
++
++pub fn stage(s: *const pf.Seg, layer: u32) Stage {
++    const e = s.e;
++    const o = e.o;
++    if (o.cqsp.stage == .off or layer < o.cqsp.start or layer >= layers) return .off;
++    if (s.part != .encoder or s.short or s.multi != null or s.mhc_cut == null or !s.staged or
++        o.image_keep or o.image_rows != 0 or !supported(e.cfg, o)) return .off;
++    // Both halves must retain the original FP8 dispatch and whole compressor
++    // pairs. Leave ragged chunks, odd starts and other geometries on TP2.
++    if (e.row0 != 0 or e.n != o.prefill_rows or e.n < 2048 or @mod(e.n, 128) != 0 or @mod(e.start, 2) != 0 or
++        s.ring < e.n + 127 or !std.math.isPowerOfTwo(@as(u64, @intCast(s.ring)))) return .off;
++    return o.cqsp.stage;
++}
++
++pub const group_names = [_][]const u8{ "wq_b", "wo_a.0", "wo_a.1", "wo_a.2", "wo_a.3", "wo_b" };
++pub const Panel = struct {
++    m: i64,
++    u: i64,
++    pub fn of(n: i64, rank: u32) Panel {
++        const m = @divExact(n, 2);
++        return .{ .m = m, .u = rank * m };
++    }
++    pub fn weight(e: *pf.E, layer: u32, panel: u32, suffix: []const u8) ![]const u8 {
++        return e.fmt("{s}L{d}.attn.{s}", .{ if (panel == e.o.rank) "" else "peer.", layer, suffix });
++    }
++};
+diff --git a/zig/src/families/deepseek_v41/cqsp64_attn.zig b/zig/src/families/deepseek_v41/cqsp64_attn.zig
+new file mode 100644
+index 000000000..e80675098
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cqsp64_attn.zig
+@@ -0,0 +1,152 @@
++//! Two contiguous [m,32,512] panels in the normal [n,32,512] allocation.
++//! The mHC boundary consumes them in TP order, even on rank one.
++const cq = @import("cqsp64.zig");
++const pf = @import("block_prefill.zig");
++const attn = @import("block_prefill_attn.zig");
++const mhc = @import("block_prefill_mhc.zig");
++const Arg = @import("block_calls.zig").Arg;
++const E = pf.E;
++const Seg = pf.Seg;
++const Panel = cq.Panel;
++const group = 4096;
++const heads = 32;
++const width = heads * 512;
++
++pub fn queries(s: *Seg, L: u32, x: Arg, qn: Arg, indexer: bool) !void {
++    const e = s.e;
++    const n = e.n;
++    const p = Panel.of(n, e.o.rank);
++    defer e.n = n;
++    const qk: i64 = e.cfg.q_lora;
++    const q = try Seg.rowsOf(e, qn, .bf16, if (s.cqsp == .ab) 0 else p.u, p.m, qk);
++    e.n = p.m;
++    const q0 = try e.buf("L.q", .{}, .bf16, &.{ p.m, width });
++    const q1 = try Seg.rowsOf(e, q0, .bf16, p.m, p.m, width);
++    try s.projPair(.lanes, q, qk, try Panel.weight(e, L, 0, "wq_b"), width, q0, try Panel.weight(e, L, 1, "wq_b"), width, q1);
++    for ([_]Arg{ q0, q1 }) |view| try attn.ropeSlice(e, view, heads, 512, "w.pos64", p.u, s.pdlEnabled());
++    if (!indexer) return;
++    // Stage A retains the existing selection policy. Stage B selects its
++    // own rows, then shares only int32 selections before the split KV union.
++    const u = if (s.cqsp == .ab) p.u else 0;
++    if (s.cqsp == .a) e.n = n;
++    const ih: i64 = e.cfg.index_heads;
++    const id: i64 = e.cfg.index_dim;
++    const qi = try e.view(.{ .buf = "L.qi" }, .bf16, &.{ e.n, ih * id }, &.{ ih * id, 1 }, u * ih * id * 2);
++    try s.proj(try e.fmt("L{d}.attn.ix_wq_b", .{L}), .lanes, qn, qk, ih * id, qi);
++    try attn.ropeSlice(e, qi, ih, id, "w.pos64", u, s.pdlEnabled());
++    try attn.indexWeights(s, L, x, u);
++}
++
++pub fn store(s: *Seg, rows: [2]Arg, kv: Arg) !void {
++    const e = s.e;
++    const n = e.n;
++    defer e.n = n;
++    e.n = @divExact(n, 2);
++    try s.kvStore(kv, rows, 0);
++    // Rank 1 needs the middle window, rank 0 needs the final window
++    // for stage_out and the next segment. Reuse dead swap space as wire scratch.
++    const swap = try e.buf("L.mhc.swap", .{}, .bf16, &.{ 2, e.n, e.cfg.hidden });
++    try e.glue("cqsp_boundary", &.{ rows[0], rows[1], swap, .{ .i = s.ring }, .{ .i = e.start }, .{ .i = e.n } });
++}
++
++pub fn projections(s: *Seg, full: Arg) !void {
++    const e = s.e;
++    const m = @divExact(e.n, 2);
++    const cols = full.t.stride[0];
++    // compProj produced [m,kv|gate] in the first half. Restore the original
++    // [n,kv|gate] on both ranks before proj_carry, pool_norm and the slot commit.
++    if (e.o.rank == 1) try e.glue("copy_rows", &.{
++        try Seg.rowsOf(e, full, .f32, 0, m, cols),
++        try Seg.rowsOf(e, full, .f32, m, m, cols),
++    });
++    try e.glue("cqsp_share", &.{full});
++}
++
++const Output = struct {
++    names: [4][]const u8,
++    scales: Arg = .none,
++    suh: Arg = .none,
++    data: Arg,
++
++    fn init(s: *Seg, L: u32, panel: u32) !Output {
++        const e = s.e;
++        const m = e.n;
++        const ol: i64 = e.cfg.o_lora;
++        var out: Output = .{ .names = undefined, .data = undefined };
++        var fuse = true;
++        for (cq.group_names[1..5], 0..) |suffix, i| {
++            const name = try Panel.weight(e, L, panel, suffix);
++            out.names[i] = name;
++            if (try s.fp8K2(name, .lanes, m, group, ol) == null) fuse = false;
++        }
++        const offset = panel * 4 * m;
++        out.data = try e.view(.{ .buf = "L.o" }, if (fuse) .u8 else .bf16, &.{ 4, m, group }, &.{ m * group, group, 1 }, offset * group * @as(i64, if (fuse) 1 else 2));
++        if (fuse) {
++            out.scales = try e.view(.{ .buf = "L.osc" }, .f32, &.{ 4, m }, &.{ m, 1 }, offset * 4);
++            const suh = try e.a.alloc(Arg, 4);
++            for (out.names, suh) |name, *arg| arg.* = try e.weight("{s}.suh", .{name}, .f16, &.{group});
++            out.suh = .{ .list = suh };
++        }
++        return out;
++    }
++
++    fn project(out: Output, s: *Seg, L: u32, panel: u32) !void {
++        const e = s.e;
++        const m = e.n;
++        const ol: i64 = e.cfg.o_lora;
++        const D: i64 = e.cfg.hidden;
++        const z = try e.view(.{ .buf = "L.z" }, .bf16, &.{ m, 4 * ol }, &.{ 4 * ol, 1 }, panel * m * 4 * ol * 2);
++        for (out.names, 0..) |name, i| {
++            const g: i64 = @intCast(i);
++            const y = try e.view(z.t.role, .bf16, &.{ m, ol }, z.t.stride, z.t.offset + g * ol * 2);
++            const view = try Seg.rowsOf(e, out.data, out.data.t.dt, g * m, m, group);
++            if (out.scales == .none) {
++                try s.matmul(name, .lanes, view, group, ol, .{ .role = y.t.role, .dt = .bf16, .stride = 4 * ol, .offset = y.t.offset });
++            } else {
++                const k2 = try e.w.k2(name);
++                const sc = try e.view(out.scales.t.role, .f32, &.{m}, &.{1}, out.scales.t.offset + g * m * 4);
++                try s.fp8Pre(e.o.pfd.?, name, Seg.effForm(.lanes, k2), group, ol, k2, view, sc, y);
++            }
++        }
++        const result = try e.view(.{ .buf = "L.part" }, .bf16, &.{ m, D }, &.{ D, 1 }, panel * m * D * 2);
++        try s.proj(try Panel.weight(e, L, panel, "wo_b"), .lanes, z, 4 * ol, D, result);
++    }
++};
++
++pub fn panels(s: *Seg, L: u32, rows: [2]Arg, lo: Arg, cv: Arg, cs: Arg, tok: Arg, cnt: Arg, pg: E.Paging, comp: bool) !void {
++    const e = s.e;
++    const n = e.n;
++    const p = Panel.of(n, e.o.rank);
++    const m = p.m;
++    const D: i64 = e.cfg.hidden;
++    const pos = try s.blockPos(0, p.u);
++    const lower = try e.view(lo.t.role, .i32, &.{m}, &.{1}, lo.t.offset + p.u * 4);
++    const sel = if (comp) try Seg.rowsOf(e, tok, .i32, p.u, m, e.cfg.index_topk) else Arg.none;
++    const counts = if (comp) try e.view(cnt.t.role, .i32, &.{m}, &.{1}, cnt.t.offset + p.u * 4) else Arg.none;
++    e.n = m;
++    defer e.n = n;
++    var outputs: [2]Output = undefined;
++    // Complete BOTH attention launches before z aliases q in PF_SCRATCH_ALIAS.
++    for (&outputs, 0..) |*out, i| {
++        const j: u32 = @intCast(i);
++        out.* = try Output.init(s, L, j);
++        const q = try e.view(.{ .buf = "L.q" }, .bf16, &.{ m, heads, 512 }, &.{ width, 512, 1 }, j * m * width * 2);
++        const sink = try e.weight("{s}", .{try Panel.weight(e, L, j, "sink")}, .f32, &.{heads});
++        const fused = out.scales != .none;
++        const args = [_]Arg{
++            q,           if (comp) cv else .none, if (comp) cs else .none,        sel,              counts,
++            rows[0],     rows[1],                 lower,                          pos,              if (comp) pg.pt else .none,
++            sink,        try e.ropeTable(),       if (fused) .none else out.data, .{ .i = s.ring }, .{ .i = if (comp) pg.psh else 0 },
++            .{ .i = 8 }, .{ .i = m },             if (fused) out.data else .none, out.scales,       out.suh,
++        };
++        try e.ext("tf_dsv41_attn_cuda_v1.pf", args[0..if (fused) @as(usize, 20) else 17]);
++        e.out.items[e.out.items.len - 1].cqsp_panel = true;
++    }
++    for (outputs, 0..) |out, i| try out.project(s, L, @intCast(i));
++    const part = try e.buf("L.part", .{}, .bf16, &.{ n, D });
++    const swap = try e.buf("L.mhc.swap", .{}, .bf16, &.{ 2, m, D });
++    const peer = (1 - e.o.rank) * m;
++    const tmp = try e.buf("L.mhc.out_s", .{}, .bf16, &.{ m, D });
++    try e.glue("cqsp_local", &.{ try Seg.rowsOf(e, part, .bf16, peer, m, D), try Seg.rowsOf(e, swap, .bf16, peer, m, D), tmp });
++    if (!mhc.fusedOk(e, m)) try e.glue("copy_rows", &.{ try Seg.rowsOf(e, part, .bf16, p.u, m, D), try Seg.rowsOf(e, swap, .bf16, p.u, m, D) });
++}
+diff --git a/zig/src/families/deepseek_v41/cqsp64_glue.zig b/zig/src/families/deepseek_v41/cqsp64_glue.zig
+new file mode 100644
+index 000000000..4331adda1
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cqsp64_glue.zig
+@@ -0,0 +1,107 @@
++//! Stream-ordered transfers for the row-owned encoder. Scratch is borrowed
++//! only between mHC uses. No new decode state, streams or host copies.
++const std = @import("std");
++const dk = @import("dsv41_kernels");
++const calls = @import("block_calls.zig");
++const Runner = @import("run.zig").Runner;
++const Forward = @import("forward.zig").Forward;
++const glue = @import("forward_prefill_glue.zig");
++const split = @import("mhc_split.zig");
++
++/// An mHC wire shard that now stays here. Stage A only rounds the former
++/// peer partial. Stage B also rounds the owner's normalized input.
++pub fn local(f: *Forward, r: *Runner, c: *const calls.Call) !void {
++    if (c.args.len != 3) return error.BadGlue;
++    const src = c.args[0].arg.t;
++    const dst = c.args[1].arg.t;
++    if (src.dt != .bf16 or dst.dt != .bf16 or src.shape.len != 2 or
++        src.shape[1] != 5120 or glue.bytesOf(src) != glue.bytesOf(dst)) return error.BadGlue;
++    const from = try r.tensorAddr(src);
++    const to = try r.tensorAddr(dst);
++    if (!f.opts.mhc_pf_fp8_comm) return glue.copy(r, to, from, glue.bytesOf(src));
++    const buf = c.args[2].arg.t;
++    const rows: u32 = @intCast(src.shape[0]);
++    const stride = split.fp8RowStride(5120);
++    if (rows * stride > glue.bytesOf(buf)) return error.BadGlue;
++    const tmp = try r.tensorAddr(buf);
++    const k = r.kernels.others(r.stream);
++    try dk.mhc_pf_fused.quantRowE4m3(k, .{ .src = from, .dst = tmp, .rows = @intCast(rows), .cols = 5120, .row_stride = @intCast(stride), .pad_rows = @intCast(rows) });
++    try dk.mhc_pf_fused.dequantRowE4m3(k, .{ .src = tmp, .dst = to, .rows = @intCast(rows), .cols = 5120, .row_stride = @intCast(stride), .pad_rows = @intCast(rows) });
++}
++
++/// Non-overlapping halves of an existing full FP32 projection or int32 selection.
++pub fn share(f: *Forward, r: *Runner, c: *const calls.Call) !void {
++    if (f.comm.world() != 2 or c.args.len != 1) return error.BadGlue;
++    const t = c.args[0].arg.t;
++    if ((t.dt != .i32 and t.dt != .f32) or t.shape.len != 2 or @mod(t.shape[0], 2) != 0 or
++        t.stride[0] != t.shape[1]) return error.BadGlue;
++    const a = try r.tensorAddr(t);
++    const bytes = glue.bytesOf(t) / 2;
++    const rank = f.comm.rank();
++    try f.comm.exchange(a + rank * bytes, a + (1 - rank) * bytes, bytes, .u8, 1 - rank, r.stream.handle);
++}
++
++pub const wire_bytes = 128 * (576 + 8);
++
++const Record = struct {
++    first: usize,
++    contiguous: usize,
++
++    // The owner sends its last window. Its peer consumes the same
++    // absolute positions, including when those positions wrap the ring.
++    fn of(ring: usize, start: usize, m: usize, rank: usize) Record {
++        const first = (start + (rank + 1) * m - 128) % ring;
++        return .{ .first = first, .contiguous = @min(128, ring - first) };
++    }
++};
++
++/// Keep the transfer size independent of ring wrap. The first 128 value
++/// rows are followed by their 128 scale rows, with no padding.
++fn transfer(r: *Runner, c: *const calls.Call, wire: u64, ring: usize, record: Record, send: bool) !void {
++    const n = record.contiguous;
++    var ptr = wire;
++    for ([_]usize{ 576, 8 }, 0..) |stride, i| {
++        const t = c.args[i].arg.t;
++        if (glue.bytesOf(t) < ring * stride) return error.BadGlue;
++        const base = try r.tensorAddr(t);
++        const at = base + record.first * stride;
++        const next = ptr + n * stride;
++        if (send) {
++            try glue.copy(r, ptr, at, n * stride);
++            try glue.copy(r, next, base, (128 - n) * stride);
++        } else {
++            try glue.copy(r, at, ptr, n * stride);
++            try glue.copy(r, base, next, (128 - n) * stride);
++        }
++        ptr += 128 * stride;
++    }
++}
++
++pub fn boundary(f: *Forward, r: *Runner, c: *const calls.Call) !void {
++    const x = c.args;
++    if (x.len != 6 or f.comm.world() != 2 or glue.bytesOf(x[2].arg.t) < 2 * wire_bytes) return error.BadGlue;
++    const ring: usize = @intCast(x[3].arg.i);
++    const start: usize = @intCast(x[4].arg.i);
++    const m: usize = @intCast(x[5].arg.i);
++    if (ring < 2 * m + 127 or m < 128) return error.BadGlue;
++    const send = try r.tensorAddr(x[2].arg.t);
++    const recv = send + wire_bytes;
++    const rank = f.comm.rank();
++    try transfer(r, c, send, ring, Record.of(ring, start, m, rank), true);
++    try f.comm.exchange(send, recv, wire_bytes, .u8, 1 - rank, r.stream.handle);
++    try transfer(r, c, recv, ring, Record.of(ring, start, m, 1 - rank), false);
++}
++
++test "CQSP-64: SWA wire layout across wrapped middle and tail windows" {
++    for ([_]usize{ 2048, 4096, 8064, 16256 }) |n| {
++        const ring = std.math.ceilPowerOfTwoAssert(usize, n + 127);
++        const m = n / 2;
++        for ([_]usize{ 0, 64, ring - m + 32, ring - n + 96, 3 * ring + 172 }) |start| for (0..2) |rank| {
++            const r = Record.of(ring, start, m, rank);
++            for (0..128) |row| {
++                const source = if (row < r.contiguous) r.first + row else row - r.contiguous;
++                try std.testing.expectEqual((start + (rank + 1) * m - 128 + row) % ring, source);
++            }
++        };
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/cqsp64_load.zig b/zig/src/families/deepseek_v41/cqsp64_load.zig
+new file mode 100644
+index 000000000..24ea9e052
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cqsp64_load.zig
+@@ -0,0 +1,195 @@
++//! Install only the peer's resident attention forms after the baseline plan
++//! is bound. No duplicate trellises or changes to prepared checkpoint keys.
++const std = @import("std");
++const cuda = @import("cuda");
++const weights = @import("cuda_weights.zig");
++const graphs = @import("graphs.zig");
++const cq = @import("cqsp64.zig");
++const pf = @import("block_prefill.zig");
++const block = @import("block.zig");
++const Allocator = std.mem.Allocator;
++const Kind = @import("named.zig").Kind;
++
++const per_layer = 3 * cq.group_names.len + 1;
++const Group = struct { k: usize, n: usize };
++const groups = [_]Group{
++    .{ .k = 1280, .n = 16384 },
++    .{ .k = 4096, .n = 1024 },
++    .{ .k = 4096, .n = 1024 },
++    .{ .k = 4096, .n = 1024 },
++    .{ .k = 4096, .n = 1024 },
++    .{ .k = 4096, .n = 5120 },
++};
++
++const Entry = struct {
++    name: []const u8,
++    src: u64,
++    offset: usize,
++    len: usize,
++    tensor: ?weights.Tensor = null, // null names an already transformed .lanes/.T role
++};
++
++pub const Plan = struct {
++    bytes: usize = 0,
++    count: usize = 0,
++    entries: [cq.layers * per_layer]Entry = undefined,
++    widths: [cq.layers * groups.len]u8 = @splat(0),
++
++    fn add(p: *Plan, name: []const u8, src: u64, len: usize, tensor: ?weights.Tensor) !void {
++        if (src == 0 or len == 0 or p.count >= p.entries.len) return error.BadReplica;
++        const at = std.mem.alignForward(usize, p.bytes, 256);
++        p.entries[p.count] = .{ .name = name, .src = src, .offset = at, .len = len, .tensor = tensor };
++        p.count += 1;
++        p.bytes = std.math.add(usize, at, len) catch return error.BadReplica;
++    }
++
++    fn addTensor(p: *Plan, a: Allocator, w: *const weights.Weights, name: []const u8, bytes: usize, kind: Kind) !void {
++        const t = w.get(name) orelse return error.MissingWeight;
++        if (t.len != bytes or t.kind != kind) return error.BadReplica;
++        try p.add(try std.fmt.allocPrint(a, "peer.{s}", .{name}), t.ptr, bytes, t);
++    }
++
++    pub fn build(a: Allocator, w: *const weights.Weights, widths: *const block.Widths, runner: anytype, start: u32) !Plan {
++        if (start >= cq.layers) return error.BadReplica;
++        var p: Plan = .{};
++        for (start..cq.layers) |l| {
++            for (groups, cq.group_names, 0..) |shape, suffix, i| {
++                const prefix = try std.fmt.allocPrint(a, "L{d}.attn.{s}", .{ l, suffix });
++                const k2 = try widths.k2(prefix);
++                if (k2 == 0 or k2 > 16) return error.BadReplica;
++                p.widths[l * groups.len + i] = @intCast(k2);
++                const form: []const u8 = if (pf.Seg.effForm(.lanes, k2) == .lanes) "lanes" else "T";
++                const role = try std.fmt.allocPrint(a, "s.{s}.{s}", .{ prefix, form });
++                const form_src = runner.addressOf(role) orelse return error.MissingWeight;
++                const trellis = w.get(try std.fmt.allocPrint(a, "{s}.trellis", .{prefix})) orelse return error.MissingWeight;
++                if (trellis.len != shape.k * shape.n * k2 / 16) return error.BadReplica;
++                try p.add(try std.fmt.allocPrint(a, "s.peer.{s}.{s}", .{ prefix, form }), form_src, trellis.len, null);
++                try p.addTensor(a, w, try std.fmt.allocPrint(a, "{s}.suh", .{prefix}), 2 * shape.k, .f16);
++                try p.addTensor(a, w, try std.fmt.allocPrint(a, "{s}.svh", .{prefix}), 2 * shape.n, .f16);
++            }
++            try p.addTensor(a, w, try std.fmt.allocPrint(a, "L{d}.attn.sink", .{l}), 32 * 4, .f32);
++        }
++        return p;
++    }
++};
++
++pub fn fits(available: ?f64, floor: f64, bytes: usize) bool {
++    const gib = available orelse return false;
++    return gib - @as(f64, @floatFromInt(bytes)) / (1 << 30) >= floor;
++}
++
++/// Agree before changing either rank's program. A rank missing any role or
++/// unable to allocate its slab votes no and both use the original path.
++pub fn install(m: anytype, own_prefill: bool, settings: cq.Settings) !bool {
++    const f = &m.f;
++    if (settings.stage == .off or f.comm.world() != 2) return false;
++    var agreement = try graphs.Agreement.init(&m.driver, f.comm, m.stream);
++    defer agreement.deinit();
++    const vote = agreement.agree();
++    const eligible = own_prefill and cq.supported(&m.cfg, f.opts) and
++        @import("forward_prefill.zig").state(f).mode == .replay;
++    if (!try vote.all(vote.ctx, eligible)) return false;
++
++    var scratch = std.heap.ArenaAllocator.init(m.gpa);
++    defer scratch.deinit();
++    const maybe_plan: ?Plan = Plan.build(scratch.allocator(), &m.weights, &m.widths, &m.runner, settings.start) catch null;
++    if (!try vote.all(vote.ctx, maybe_plan != null)) return false;
++    const plan = &maybe_plan.?;
++    // The peer must use the same sequence of byte counts and transformed layouts.
++    var agreed = plan.widths;
++    const peer = agreement.peer();
++    try peer.broadcast(peer.ctx, &agreed);
++    if (!try vote.all(vote.ctx, std.mem.eql(u8, &agreed, &plan.widths))) return false;
++    const budget = @import("forward_prefill_k4.zig");
++    const floor = if (m.boot_check) |b| @max(b.hard + b.reserve + b.dip, try budget.wsFloorGiB() + @as(f64, @floatFromInt(b.workspace)) / (1 << 30)) else try budget.hardFloorGiB();
++    if (!try vote.all(vote.ctx, fits(graphs.memAvailableGiB(), floor, plan.bytes))) return false;
++    var slab: ?cuda.DeviceBuffer = cuda.DeviceBuffer.allocVia(&m.driver, plan.bytes, null) catch |err| switch (err) {
++        error.OutOfMemory, error.OutOfDeviceMemory => null,
++        else => return err,
++    };
++    defer if (slab) |*buf| buf.free();
++    // Recheck the measured floor once the allocator has accounted for the slab.
++    // Reserve its owner entry on both ranks before either queues an exchange.
++    const owner_ready = if (m.weights.bufs.ensureUnusedCapacity(m.gpa, 1)) true else |_| false;
++    if (!try vote.all(vote.ctx, slab != null and owner_ready and fits(graphs.memAvailableGiB(), floor, 0))) return false;
++    const base = slab.?.ptr;
++    // Weights owns the allocation through stream drain, including boot abort.
++    m.weights.bufs.appendAssumeCapacity(slab.?);
++    slab = null;
++    m.weights.bytes += plan.bytes;
++    for (plan.entries[0..plan.count]) |entry| {
++        try f.comm.exchange(entry.src, base + entry.offset, entry.len, .u8, 1 - f.comm.rank(), m.stream.handle);
++    }
++    try m.stream.synchronize();
++    try f.comm.check();
++    const a = m.arena.allocator();
++    for (plan.entries[0..plan.count]) |entry| {
++        const addr = base + entry.offset;
++        if (entry.tensor) |src| {
++            var dst = src;
++            dst.ptr = addr;
++            dst.sha256 = @splat(0);
++            const key = try m.gpa.dupe(u8, entry.name);
++            errdefer m.gpa.free(key);
++            try m.weights.map.putNoClobber(m.gpa, key, dst);
++        } else try m.runner.external(entry.name, addr);
++    }
++    for (settings.start..cq.layers) |l| {
++        for (cq.group_names, 0..) |suffix, i| {
++            const name = try std.fmt.allocPrint(a, "peer.L{d}.attn.{s}", .{ l, suffix });
++            try m.widths.dense.putNoClobber(a, name, plan.widths[l * groups.len + i]);
++        }
++    }
++    f.opts.cqsp = settings;
++    std.log.scoped(.dsv41).info("CQSP-64 rank {d} stage {t}, L{d}..19, {d} peer bytes", .{ f.comm.rank(), settings.stage, settings.start, plan.bytes });
++    return true;
++}
++
++test "CQSP-64: replica offsets, sizes, partial layer ranges and missing forms" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const Fake = struct {
++        missing: bool = false,
++        pub fn addressOf(f: @This(), _: []const u8) ?u64 {
++            return if (f.missing) null else 0x1000;
++        }
++        fn put(w: *weights.Weights, key: []const u8, bytes: usize, kind: Kind) !void {
++            try w.map.put(w.gpa, key, .{ .ptr = 0x2000, .len = bytes, .kind = kind, .sha256 = @splat(0) });
++        }
++    };
++    var w: weights.Weights = .{ .gpa = a };
++    var widths: block.Widths = .{};
++    try @import("widths_listing.zig").parseDense(a, &widths, @embedFile("fixtures/dense-k2.txt"));
++    for (0..cq.layers) |l| {
++        for (groups, cq.group_names) |shape, suffix| {
++            const name = try std.fmt.allocPrint(a, "L{d}.attn.{s}", .{ l, suffix });
++            const k2 = try widths.k2(name);
++            try Fake.put(&w, try std.fmt.allocPrint(a, "{s}.trellis", .{name}), shape.k * shape.n * k2 / 16, .i16);
++            try Fake.put(&w, try std.fmt.allocPrint(a, "{s}.suh", .{name}), 2 * shape.k, .f16);
++            try Fake.put(&w, try std.fmt.allocPrint(a, "{s}.svh", .{name}), 2 * shape.n, .f16);
++        }
++        try Fake.put(&w, try std.fmt.allocPrint(a, "L{d}.attn.sink", .{l}), 128, .f32);
++    }
++    for ([_]u32{ 0, 4, 19 }) |start| {
++        const p = try Plan.build(a, &w, &widths, Fake{}, start);
++        try t.expectEqual((20 - start) * 19, p.count);
++        var end: usize = 0;
++        for (p.entries[0..p.count], 0..) |v, i| {
++            try t.expectEqual(std.mem.alignForward(usize, end, 256), v.offset);
++            if (i % 19 == 18) {
++                try t.expectEqual(128, v.len);
++                try t.expectEqualStrings(try std.fmt.allocPrint(a, "peer.L{d}.attn.sink", .{start + i / 19}), v.name);
++            }
++            end = v.offset + v.len;
++        }
++        try t.expectEqual(end, p.bytes);
++        if (start == 0) try t.expect(p.bytes > 560 << 20 and p.bytes < 580 << 20);
++        try t.expect(fits(6, 5, p.bytes));
++        try t.expect(!fits(5, 5, p.bytes));
++        try t.expect(!fits(null, 5, p.bytes));
++    }
++    try t.expectError(error.MissingWeight, Plan.build(a, &w, &widths, Fake{ .missing = true }, 0));
++    try t.expectError(error.BadReplica, Plan.build(a, &w, &widths, Fake{}, 20));
++}
+diff --git a/zig/src/families/deepseek_v41/cqsp64_test.zig b/zig/src/families/deepseek_v41/cqsp64_test.zig
+new file mode 100644
+index 000000000..6c5e46ed3
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cqsp64_test.zig
+@@ -0,0 +1,338 @@
++//! Inspect real emitted calls, including split KV, the compact panels and
++//! the state transition that decides which Engram rows are consumed.
++const std = @import("std");
++const t = std.testing;
++const cq = @import("cqsp64.zig");
++const block = @import("block.zig");
++const pf = @import("block_prefill.zig");
++const calls = @import("block_calls.zig");
++const mhc = @import("mhc_split.zig");
++const buffers = @import("buffers.zig");
++const long = @import("longpf.zig");
++const cfg: @import("config.zig").Config = .{};
++const pfd: @import("knob_types.zig").PfDense = .{};
++const layers = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
++const eq = std.mem.eql;
++
++test {
++    _ = @import("cqsp64_load.zig");
++}
++
++const Env = struct {
++    var mode: ?[]const u8 = null;
++    var start: ?[]const u8 = null;
++    fn get(name: []const u8) ?[]const u8 {
++        if (eq(u8, name, "TF_DSV41_ENC_CQSP64")) return mode;
++        if (eq(u8, name, "TF_DSV41_ENC_CQSP64_START")) return start;
++        return null;
++    }
++};
++
++test "CQSP-64: default and explicit off retain bootstrap identity, active stage and start agree" {
++    defer Env.mode = null;
++    defer Env.start = null;
++    try t.expectEqual(cq.Settings{}, try cq.Settings.parse(&Env.get));
++    const base: [32]u8 = @splat(7);
++    try t.expectEqual(base, mhc.combineAgreement(base, &Env.get).?);
++    Env.mode = "0";
++    Env.start = "4";
++    try t.expectEqual(base, mhc.combineAgreement(base, &Env.get).?);
++    Env.mode = "1";
++    const a = mhc.combineAgreement(base, &Env.get);
++    try t.expect(!std.meta.eql(base, a.?));
++    Env.mode = "2";
++    const ab = mhc.combineAgreement(base, &Env.get);
++    try t.expect(!std.meta.eql(a, ab));
++    try t.expectEqual(cq.Settings{ .stage = .ab, .start = 4 }, try cq.Settings.parse(&Env.get));
++    Env.start = "19";
++    try t.expect(!std.meta.eql(ab, mhc.combineAgreement(base, &Env.get)));
++    for ([_][]const u8{ "20", "-1", "x" }) |bad| {
++        Env.start = bad;
++        try t.expectError(error.InvalidEnvironment, cq.Settings.parse(&Env.get));
++    }
++    Env.start = null;
++    for ([_][]const u8{ "3", "-1", "on" }) |bad| {
++        Env.mode = bad;
++        try t.expectError(error.InvalidEnvironment, cq.Settings.parse(&Env.get));
++    }
++}
++
++fn options(rank: u32) block.Options {
++    return @import("forward_prefill_k4.zig").k4OptionsRows(.{
++        .rank = rank,
++        .world = 2,
++        .limit = 65536,
++        .rope_rows = 67584,
++        .gm_v2 = .one,
++        .mhc_pf_split = true,
++        .attn_pf_cuda = true,
++        .engram_own_pf = true,
++        .pfd = &pfd,
++        .pf_dense_fp8 = true,
++        .mhc_pf_fused = true,
++        .rg_tc = true,
++        .pool = .{ .comp_pages = 1024, .ik_pages = 1024, .pts = 512, .split = true },
++    }, 8064);
++}
++
++test "CQSP-64: TP2 text encoder only, full even segments and active mHC cut" {
++    var w: block.Widths = .{};
++    var e: pf.E = .{ .a = t.allocator, .cfg = &cfg, .w = &w, .o = options(0), .n = 8064, .start = 2 };
++    var s: pf.Seg = .{ .e = &e, .part = .encoder, .staged = true, .ring = 8192, .mhc_cut = mhc.Cut.of(e.n) };
++    try t.expectEqual(cq.Stage.off, cq.stage(&s, 0));
++    e.o.cqsp = .{ .stage = .a, .start = 4 };
++    try t.expectEqual(cq.Stage.off, cq.stage(&s, 3));
++    try t.expectEqual(cq.Stage.a, cq.stage(&s, 4));
++    try t.expectEqual(cq.Stage.a, cq.stage(&s, 19));
++    try t.expectEqual(cq.Stage.off, cq.stage(&s, 20));
++    const good = e.o;
++    for (0..11) |i| {
++        e.o = good;
++        switch (i) {
++            0 => e.o.world = 1,
++            1 => e.o.world = 4,
++            2 => e.o.format = .release_fp8,
++            3 => e.o.image_keep = true,
++            4 => e.o.image_rows = 2,
++            5 => e.o.mhc_pf_split = false,
++            6 => e.o.attn_pf_cuda = false,
++            7 => e.o.pf_overlap = 2,
++            8 => e.o.pf_tbo = true,
++            9 => e.o.front_stage = true,
++            else => e.o.prefill_rows = 16256,
++        }
++        try t.expectEqual(cq.Stage.off, cq.stage(&s, 4));
++    }
++    e.o = good;
++    for ([_]pf.Part{ .decoder, .rewind, .whole }) |part| {
++        s.part = part;
++        try t.expectEqual(cq.Stage.off, cq.stage(&s, 4));
++    }
++    s.part = .encoder;
++    e.start = 1;
++    try t.expectEqual(cq.Stage.off, cq.stage(&s, 4));
++    e.start = 0;
++    s.mhc_cut = null;
++    try t.expectEqual(cq.Stage.off, cq.stage(&s, 4));
++    try t.expectEqual(74752, @import("cqsp64_glue.zig").wire_bytes);
++}
++
++fn widths(a: std.mem.Allocator) !block.Widths {
++    const listing = @import("widths_listing.zig");
++    var w: block.Widths = .{};
++    try listing.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try listing.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    for ([_][]const u8{ "L1.engram.wkv", "L14.engram.wkv" }) |key| try w.dense.put(a, key, 0);
++    for (0..20) |l| for (cq.group_names) |suffix| {
++        const key = try std.fmt.allocPrint(a, "L{d}.attn.{s}", .{ l, suffix });
++        const k2 = try w.k2(key);
++        try w.dense.put(a, try std.fmt.allocPrint(a, "peer.{s}", .{key}), k2);
++    };
++    return w;
++}
++
++test "CQSP-64: full emitted programs retain TP order, Engram ownership, original scratch and carry" {
++    for ([_]u32{ 0, 1 }) |rank| for ([_]cq.Stage{ .a, .ab }) |stage| for ([_]bool{ false, true }) |fp8| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const w = try widths(a);
++        var o = options(rank);
++        o.mhc_pf_fused = fp8;
++        o.mhc_pf_fp8_comm = fp8;
++        o.pf_dense_fp8 = fp8;
++        const n = 8064;
++        const m = 4032;
++        const u: i64 = @as(i64, rank) * m;
++        const start = 8192;
++        const baseline = try pf.emitReplay(a, &cfg, &w, o, &layers, n, start, .encoder);
++        var plan: buffers.Plan = .{ .a = a };
++        try plan.add(baseline);
++        try @import("index_scratch.zig").plan(&plan, n, o, &cfg, "");
++        o.cqsp = .{ .stage = stage };
++        const cs = try pf.emitReplay(a, &cfg, &w, o, &layers, n, start, .encoder);
++        try @import("prefill_scratch.zig").validate(try pf.ownCalls(a, cs, "k4~"));
++        var actual: buffers.Plan = .{ .a = a };
++        try actual.add(cs);
++        for (actual.sizes.keys(), actual.sizes.values()) |role, bytes| {
++            if (std.mem.startsWith(u8, role, "s.peer.")) continue;
++            if ((plan.sizes.get(role) orelse 0) < bytes) {
++                std.debug.print("unplanned {s} {d} > {d}\n", .{ role, bytes, plan.sizes.get(role) orelse 0 });
++                return error.Unplanned;
++            }
++        }
++        var panels: usize = 0;
++        var swaps: usize = 0;
++        var gathers: usize = 0;
++        var local: usize = 0;
++        var borders: usize = 0;
++        var projections: usize = 0;
++        var selections: usize = 0;
++        var engrams: usize = 0;
++        var carries: usize = 0;
++        var last_pos: i64 = -1;
++        var front: usize = 0;
++        for (cs) |*c| {
++            const x = c.args;
++            if (eq(u8, c.name, "glue.block_pos")) last_pos = x[1].arg.i;
++            if (eq(u8, c.name, "glue.mhc_swap")) {
++                try t.expectEqualStrings("L.moe16", x[0].arg.t.role.buf);
++                swaps += 1;
++            }
++            if (eq(u8, c.name, "glue.mhc_gather_out")) gathers += 1;
++            if (eq(u8, c.name, "glue.cqsp_local")) {
++                if (eq(u8, x[0].arg.t.role.buf, "L.part")) {
++                    try t.expectEqual((m - u) * 5120 * 2, x[0].arg.t.offset);
++                    try t.expectEqual(x[0].arg.t.offset, x[1].arg.t.offset);
++                } else try t.expectEqualStrings("w.out", x[1].arg.t.role.buf);
++                local += 1;
++            }
++            if (eq(u8, c.name, "glue.cqsp_boundary")) borders += 1;
++            if (eq(u8, c.name, "glue.cqsp_share")) {
++                try t.expectEqual(n, x[0].arg.t.shape[0]);
++                if (x[0].arg.t.dt == .f32) projections += 1 else selections += 1;
++            }
++            if (eq(u8, c.name, "glue.proj_carry")) {
++                try t.expectEqual(n, x[1].arg.t.shape[0]);
++                carries += 1;
++            }
++            if (eq(u8, c.name, "tf_dsv41_plain_bf16.gemm")) {
++                try t.expectEqual(m, x[3].arg.i);
++                try t.expectEqual(u * 6144 * 2, x[0].arg.t.offset);
++                engrams += 1;
++            }
++            if (eq(u8, c.name, "tf_dsv41_attn_cuda_v1.rms2")) {
++                try t.expectEqual(if (stage == .a) @as(i64, n) else m, x[0].arg.t.shape[0]);
++                front += 1;
++            }
++            if (eq(u8, c.name, "_rope") and x[0].arg.t.shape[2] == 512) {
++                try t.expectEqual(m, x[0].arg.t.shape[0]);
++                try t.expectEqual(u * 8, x[8].arg.t.offset);
++            }
++            if (eq(u8, c.name, "tf_dsv41_attn_cuda_v1.pf")) {
++                const j: i64 = @intCast(panels % 2);
++                try t.expectEqual(m, x[0].arg.t.shape[0]);
++                try t.expectEqual(j * m * 32 * 512 * 2, x[0].arg.t.offset);
++                try t.expectEqual(m, x[16].arg.i);
++                try t.expectEqual(u * 4, x[7].arg.t.offset);
++                try t.expectEqual(0, x[8].arg.t.offset);
++                try t.expectEqual(1, x[8].arg.t.shape[0]);
++                try t.expectEqual(start + u, last_pos);
++                try t.expectEqual(j != rank, std.mem.startsWith(u8, x[10].arg.t.role.weight, "peer."));
++                const data = x[if (fp8) @as(usize, 17) else 12].arg.t;
++                try t.expectEqual(j * m * 4 * 4096 * @as(i64, if (fp8) 1 else 2), data.offset);
++                if (x[3].arg == .t) {
++                    try t.expectEqual(u * cfg.index_topk * 4, x[3].arg.t.offset);
++                    try t.expectEqual(u * 4, x[4].arg.t.offset);
++                    try t.expect(long.readsExchange(c));
++                    const sub = long.panelBlock(c, m - 16, m + 16).?;
++                    try t.expectEqual(16, sub[1] - sub[0]);
++                    try t.expectEqual(u + sub[0], sub[2]);
++                    try t.expect(long.panelBlock(c, m - u, n - u) == null);
++                }
++                panels += 1;
++            }
++        }
++        try t.expectEqual(20, front);
++        try t.expectEqual(40, panels);
++        try t.expectEqual(20, swaps);
++        try t.expectEqual(2, engrams);
++        try t.expectEqual(3, carries);
++        try t.expectEqual(if (stage == .a) @as(usize, 40) else 21, gathers);
++        try t.expectEqual(if (stage == .a) @as(usize, 20) else 39, local);
++        try t.expectEqual(if (stage == .a) @as(usize, 0) else 20, borders);
++        try t.expectEqual(if (stage == .a) @as(usize, 0) else 3, projections);
++        try t.expectEqual(projections, selections);
++    };
++}
++
++test "CQSP-64: layer four start, 16K workspace, original ix precision and replicated KV" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w = try widths(a);
++    // K2=16 early groups and K2=12 later groups exercise the wider pack.
++    for (0..20) |l| for (cq.group_names) |suffix| {
++        const key = try std.fmt.allocPrint(a, "L{d}.attn.{s}", .{ l, suffix });
++        const k2: u32 = if (l < 4) 16 else 12;
++        try w.dense.put(a, key, k2);
++        try w.dense.put(a, try std.fmt.allocPrint(a, "peer.{s}", .{key}), k2);
++    };
++    const n = 16256;
++    const m = n / 2;
++    var o = @import("forward_prefill_k4.zig").k4OptionsRows(options(1), n);
++    o.pool = null;
++    o.cqsp = .{ .stage = .ab, .start = 4 };
++    o.rg_tc_min_rows = 10000;
++    o.mhc_pf_fused = false;
++    o.mhc_pf_fp8_comm = true;
++    const emitted = try pf.emitReplay(a, &cfg, &w, o, &layers, n, 64, .encoder);
++    const cs = try pf.ownCalls(a, emitted, "k4~");
++    try @import("prefill_scratch.zig").validate(cs);
++    var regular: usize = 0;
++    var compact: usize = 0;
++    var swaps: usize = 0;
++    var gathers: usize = 0;
++    var index: usize = 0;
++    var carry: usize = 0;
++    var grouped: i64 = 0;
++    for (cs) |*c| {
++        const x = c.args;
++        if (eq(u8, c.name, "tf_dsv41_attn_cuda_v1.pf")) {
++            try t.expect(!long.readsExchange(c));
++            if (!c.cqsp_panel) {
++                try t.expectEqual(0, compact);
++                try t.expectEqual(n, x[0].arg.t.shape[0]);
++                regular += 1;
++            } else {
++                try t.expectEqual(m, x[0].arg.t.shape[0]);
++                try t.expectEqual(m * 4, x[7].arg.t.offset);
++                compact += 1;
++            }
++        }
++        if (eq(u8, c.name, "glue.mhc_swap")) swaps += 1;
++        if (eq(u8, c.name, "glue.mhc_gather_out")) gathers += 1;
++        if (eq(u8, c.name, "glue.proj_carry")) {
++            try t.expectEqual(n, x[1].arg.t.shape[0]);
++            carry += 1;
++        }
++        if (eq(u8, c.name, "tf_dsv41_router_gemv_v2.ix_wp")) {
++            try t.expectEqual(if (index == 0) @as(i64, n) else m, x[0].arg.t.shape[0]);
++            index += 1;
++        }
++        if (eq(u8, c.name, "tf_dsv41_pfdense_v1.gemm_fp8_pre") and
++            eq(u8, x[7].arg.t.role.buf, "L.k4~z"))
++        {
++            try t.expectEqual(4096, x[7].arg.t.stride[0]);
++            try t.expectEqual((@divFloor(@mod(grouped, 8), 4) * m * 4096 + @mod(grouped, 4) * 1024) * 2, x[7].arg.t.offset);
++            grouped += 1;
++        }
++    }
++    try t.expectEqual(4, regular);
++    try t.expectEqual(32, compact);
++    try t.expectEqual(24, swaps);
++    try t.expectEqual(24, gathers);
++    try t.expectEqual(3, index);
++    try t.expectEqual(3, carry);
++    try t.expectEqual(16 * 8, grouped);
++}
++
++test "CQSP-64: ragged, odd and image segments emit the ordinary TP2 calls" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    for (0..3) |i| {
++        var o = options(0);
++        o.cqsp = .{ .stage = .ab };
++        o.image_keep = i == 2;
++        const cs = try pf.emitReplay(a, &cfg, &w, o, &layers, if (i == 0) 7936 else 8064, if (i == 1) 1 else 0, .encoder);
++        var swaps: usize = 0;
++        for (cs) |c| {
++            try t.expect(!c.cqsp_panel);
++            try t.expect(!std.mem.startsWith(u8, c.name, "glue.cqsp_"));
++            if (eq(u8, c.name, "glue.mhc_swap")) swaps += 1;
++        }
++        try t.expectEqual(40, swaps);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 1f00cf61f..179bba126 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -483,6 +483,11 @@ pub const Model = struct {
+         tr.step("end", cuda.usage(false));
+         tr.trim();
+         if (m.dev_arena) |x| x.endBoot(m.tcfg.rank); // TF_DSV41_ARENA=pack: boot's buffers in, the rest as before
++        const cqsp = try @import("cqsp64.zig").Settings.parse(&@import("serve_knobs.zig").env);
++        if (cqsp.stage != .off) {
++            if (!try @import("cqsp64_load.zig").install(m, o.own_prefill, cqsp) and !quiet and m.tcfg.rank == 0)
++                std.log.scoped(.dsv41).warn("CQSP-64 unavailable or outside the memory budget, keeping the original prefill", .{});
++        }
+         // the boot check on the boot's own figures: what it took, the dip below idle, the hard floor
+         if (m.boot_check) |b| try kvs.afterBoot(b);
+         const Ready = struct {
+diff --git a/zig/src/families/deepseek_v41/engram_own_pf_test.zig b/zig/src/families/deepseek_v41/engram_own_pf_test.zig
+index f0537896e..1f30f2a05 100644
+--- a/zig/src/families/deepseek_v41/engram_own_pf_test.zig
++++ b/zig/src/families/deepseek_v41/engram_own_pf_test.zig
+@@ -16,6 +16,7 @@ const layers = [_]u32{ 0, 1, 2, 8, 14, 20 };
+
+ test {
+     _ = @import("mhc_pf_opt_test.zig");
++    _ = @import("cqsp64_test.zig");
+ }
+
+ const Env = struct {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 5f0b7d1e3..354a033d6 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 147, 74, 39, 60 }, counts);
++    try t.expectEqual([4]usize{ 147, 76, 39, 60 }, counts);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_GRAPHS_PRIME").kind);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_PF_PHASE_PROFILE").kind);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_ENGRAM_OWN_PF").kind);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index 61eb430f9..05ac18ecb 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -206,6 +206,9 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+     if (eql(u8, step, "pf_seg")) return segGlue(f, r, c);
+     if (eql(u8, step, "mpositions")) return runPositions(f, r, c);
+     if (eql(u8, step, "ced_stash") or eql(u8, step, "ced_load")) return stashCopy(f, r, c, eql(u8, step, "ced_stash"));
++    if (eql(u8, step, "cqsp_local")) return @import("cqsp64_glue.zig").local(f, r, c);
++    if (eql(u8, step, "cqsp_share")) return @import("cqsp64_glue.zig").share(f, r, c);
++    if (eql(u8, step, "cqsp_boundary")) return @import("cqsp64_glue.zig").boundary(f, r, c);
+     if (eql(u8, step, "mhc_swap")) return @import("mhc_split_glue.zig").swap(f, r, c);
+     if (eql(u8, step, "mhc_gather_out")) return @import("mhc_split_glue.zig").gatherOut(f, r, c);
+     if (eql(u8, step, "mhc_sync_tail")) return @import("mhc_split_glue.zig").syncTail(f, r, c);
+diff --git a/zig/src/families/deepseek_v41/longpf.zig b/zig/src/families/deepseek_v41/longpf.zig
+index 69e203663..12534b2ee 100644
+--- a/zig/src/families/deepseek_v41/longpf.zig
++++ b/zig/src/families/deepseek_v41/longpf.zig
+@@ -134,7 +134,8 @@ pub fn readsExchange(c: *const calls.Call) bool {
+             .t => |t| t,
+             else => return false,
+         };
+-        return cv.role == .buf and std.mem.eql(u8, cv.role.buf, "w.kx.recv");
++        return cv.role == .buf and (std.mem.eql(u8, cv.role.buf, "w.kx.recv") or
++            (c.cqsp_panel and std.mem.endsWith(u8, cv.role.buf, "~kx.recv")));
+     }
+     return false;
+ }
+@@ -251,13 +252,28 @@ pub fn release(s: *State, r: *run.Runner) !void {
+     z.buf = null;
+ }
+
++/// The union has full-segment coordinates, while a CQSP panel has a
++/// compact Q and a sliced LO. Every rank fetches even a disjoint block.
++pub fn panelBlock(c: *const calls.Call, a: i64, b: i64) ?[3]i64 {
++    if (!c.cqsp_panel) return .{ a, b, a };
++    const u = @divExact(c.args[7].arg.t.offset, 4);
++    const lo = @max(a, u);
++    const hi = @min(b, u + c.args[0].arg.t.shape[0]);
++    return if (lo < hi) .{ lo - u, hi - u, lo } else null;
++}
++
+ /// The calls attendBlocks issues for `c`, one a block, probed before the window's first launch (Runner.guard).
+ fn guardBlocks(gpa: std.mem.Allocator, r: *run.Runner, k: anytype, c: *const calls.Call) !void {
+     var arena = std.heap.ArenaAllocator.init(gpa);
+     defer arena.deinit();
+     const subs = try arena.allocator().alloc(calls.Call, k.blocks.items.len);
+-    for (k.blocks.items, subs) |b, *sub| sub.* = try blockCall(arena.allocator(), c, b.a, b.b);
+-    try r.guard(subs);
++    var n: usize = 0;
++    for (k.blocks.items) |b| {
++        const sub = panelBlock(c, b.a, b.b) orelse continue;
++        subs[n] = try blockCall(arena.allocator(), c, sub[0], sub[1]);
++        n += 1;
++    }
++    try r.guard(subs[0..n]);
+ }
+
+ fn attendBlocks(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, start: u64, c: *const calls.Call) !void {
+@@ -269,9 +285,10 @@ fn attendBlocks(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, s
+     defer arena.deinit();
+     for (k.blocks.items, 0..) |b, j| {
+         try k.fetchBlock(r, j);
+-        const p: i32 = @intCast(start + b.a);
++        const span = panelBlock(c, b.a, b.b) orelse continue;
++        const p: i32 = @intCast(start + @as(u64, @intCast(span[2])));
+         try r.d.check(r.d.api.cuMemsetD32Async(s.pos.?.ptr, @bitCast(p), 1, r.stream.handle), "cuMemsetD32Async");
+-        const sub = try blockCall(arena.allocator(), c, b.a, b.b);
++        const sub = try blockCall(arena.allocator(), c, span[0], span[1]);
+         try r.issue(&sub);
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/mhc_split.zig b/zig/src/families/deepseek_v41/mhc_split.zig
+index 3259b1e7e..2ff461d5f 100644
+--- a/zig/src/families/deepseek_v41/mhc_split.zig
++++ b/zig/src/families/deepseek_v41/mhc_split.zig
+@@ -59,6 +59,13 @@ pub fn combineAgreement(base: ?[32]u8, get: Get) ?[32]u8 {
+     flags = foldFlag(flags, router_own_name, get("TF_DSV41_ROUTER_OWN"));
+     flags = foldFlag(flags, short_join_name, get("TF_DSV41_SHORT_JOIN"));
+     flags = foldFlag(flags, "TF_DSV41_ENGRAM_OWN_PF", get("TF_DSV41_ENGRAM_OWN_PF"));
++    const cq = @import("cqsp64.zig");
++    const setting = cq.Settings.parse(get) catch return foldValue(flags, "TF_DSV41_ENC_CQSP64", "invalid");
++    if (setting.stage != .off) {
++        const tag = [_]u8{ cq.version, @intCast(@backingInt(setting.stage)), @intCast(setting.start) };
++        flags = foldValue(flags, "TF_DSV41_ENC_CQSP64", &tag);
++        flags = foldFlag(flags, "TF_DSV41_ATTN_PF_CUDA", get("TF_DSV41_ATTN_PF_CUDA"));
++    }
+     const key = "TF_DSV41_PF_EXPERT_TOPP";
+     const p = @import("serve_knobs.zig").pfExpertTopp(get) catch return foldValue(flags, key, "invalid");
+     if (p == 0) return flags;
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 72c75ef24..af8b68f54 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -31,6 +31,8 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_DRAFT_BATCH_PROJ", .scope = .dsv41, .kind = .word, .words = &.{ "0", "1", "check" }, .fold = false, .forms = "0 (per slot), 1 (one batched projection), or check (batched plus per-slot comparison); unset or blank: 0" },
+             .{ .name = "TF_DSV41_SLOT_DRAFT_GROUP", .scope = .dsv41, .kind = .u32, .min = 1, .blank_default = false, .forms = "a positive whole slot group no larger than the runtime group maximum (unset: that maximum)" },
+             .{ .name = "TF_DSV41_DS_HEAD2_MAX_ROWS", .scope = .dsv41, .kind = .u32, .min = 16, .max = 64, .trim = " ", .forms = "a whole count 16..64 (default 16)" },
++            .{ .name = "TF_DSV41_ENC_CQSP64", .scope = .dsv41, .kind = .u32, .max = 2, .trim = " \t", .forms = "0 (off), 1 (Stage A) or 2 (Stages A and B)" },
++            .{ .name = "TF_DSV41_ENC_CQSP64_START", .scope = .dsv41, .kind = .u32, .max = 19, .trim = " \t", .forms = "first encoder layer 0..19 (default 0)" },
+             .{ .name = "TF_DSV41_ENGRAM_GATE", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_ENGRAM_GATE_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .trim = " \t", .forms = "a whole count 1..4294967295 (default 128)" },
+             .{ .name = "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", .scope = .dsv41, .kind = .real, .max = 9223372036, .trim = " \t", .forms = "a finite number from 0 to 9223372036 (default 30)" },

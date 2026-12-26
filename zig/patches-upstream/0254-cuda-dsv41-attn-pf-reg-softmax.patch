@@ -1,0 +1,93 @@
+From 1e6ffe3a18f65ec1e839f0d23299e09878d07665 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sat, 26 Dec 2026 08:25:21 -0500
+Subject: [PATCH] cuda: keep dsv41 prefill softmax state in the owning lane
+
+Warp zero alone reads and writes m and l. Keep the same FP32 updates, cross-warp broadcasts, barriers, shared offsets and sink normalization. Declare the existing reciprocal intrinsic for the Clang host checker.
+---
+ tools/zig/cuda_host/cuda_runtime.h        |  1 +
+ zig/kernels/cuda/deepseek_v41/attn_pf.cuh | 20 ++++++++------------
+ 2 files changed, 9 insertions(+), 12 deletions(-)
+
+diff --git a/tools/zig/cuda_host/cuda_runtime.h b/tools/zig/cuda_host/cuda_runtime.h
+index f0f54966e..82e956da7 100644
+--- a/tools/zig/cuda_host/cuda_runtime.h
++++ b/tools/zig/cuda_host/cuda_runtime.h
+@@ -53,6 +53,7 @@ __device__ unsigned __float_as_uint(float); __device__ float __int_as_float(int)
+ __device__ double __longlong_as_double(long long); __device__ long long __double2ll_rz(double);
+ __device__ float __double2float_rn(double);
+ __device__ float __double2float_rz(double); __device__ int __float2int_rn(float);
++__device__ float __frcp_rn(float);
+ __device__ float __fadd_rn(float,float); __device__ float __fsub_rn(float,float);
+ __device__ float __fmul_rn(float,float); __device__ float __fdiv_rn(float,float); __device__ float __fsqrt_rn(float);
+ __device__ float __fmaf_rn(float,float,float); __device__ float __expf(float);
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_pf.cuh b/zig/kernels/cuda/deepseek_v41/attn_pf.cuh
+index 8a2ab37bc..16651c7cb 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_pf.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_pf.cuh
+@@ -18,7 +18,7 @@ constexpr int PF_SM_WSUM = PF_SM_TMAX + 512;      // [2 wm][4 wn][16] fp32 warp
+ constexpr int PF_SM_ROW = PF_SM_WSUM + 512;       // [3][32] fp32: nm, alpha, active                           384
+ constexpr int PF_SM_PHYS = PF_SM_ROW + 384;       // [2][32] int32 ping-pong physical rows (-1: masked)        256
+ constexpr int PF_SM_HAS = PF_SM_PHYS + 256;       // [2] int32 non-empty tile flags + pad                      128
+-constexpr int PF_SM_ML = PF_SM_HAS + 128;         // [4][32] fp32: m, l, af, den                               512
++constexpr int PF_SM_ML = PF_SM_HAS + 128;         // [4][32] fp32: pad, pad, af, den                           512
+ constexpr int PF_SM_CS = PF_SM_ML + 512;          // [64] fp32 cos/sin pairs at pos[0] + r                     256
+ constexpr int PF_SMEM = PF_SM_CS + 256;           // 88,832 B (<= 101,376 B on sm_120/sm_121)
+ static_assert(PF_SMEM == 88832 && PF_SMEM <= 101376, "attn_pf shared memory exceeds sm_120/sm_121 limit");
+@@ -355,9 +355,7 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+     float* sm_act = sm_al + PF_BMQ;
+     int* sm_phys = reinterpret_cast<int*>(sm + PF_SM_PHYS);
+     int* sm_has = reinterpret_cast<int*>(sm + PF_SM_HAS);
+-    float* sm_m = reinterpret_cast<float*>(sm + PF_SM_ML);
+-    float* sm_l = sm_m + PF_BMQ;
+-    float* sm_af = sm_l + PF_BMQ;
++    float* sm_af = reinterpret_cast<float*>(sm + PF_SM_ML) + 2 * PF_BMQ;
+     float* sm_den = sm_af + PF_BMQ;
+     float* sm_cs = reinterpret_cast<float*>(sm + PF_SM_CS);
+     const float NINF = -INFINITY;
+@@ -372,10 +370,9 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+             *reinterpret_cast<uint4*>(sm + PF_SM_Q + pf_swz512(hl, c)) = tf_common::ld_global_l2(q4 + c, evict_pol);
+         }
+     }
+-    if (tid < PF_BMQ) {
+-        sm_m[tid] = NINF;
+-        sm_l[tid] = 0.0f;
+-    }
++    // Lane tid of warp zero owns this row across every tile and the sink.
++    // Only the per-tile broadcasts and final factors cross warps.
++    float m = NINF, l = 0.0f;
+     if (tid < 64) sm_cs[tid] = a.cs[static_cast<long long>(qpos) * a.csst + tid];
+     pf_resolve<COMP>(a, sm_phys, sm_has, tid, r, qpos, lo, ring_mask, n_comp, n_comp_tiles, total_tiles, 0, 0);
+     __syncthreads();
+@@ -439,12 +436,12 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+                 const float* tm4 = sm_tmax + (tid >> 4) * 64 + (tid & 15);
+                 const float tm = fmaxf(fmaxf(tm4[0], tm4[16]), fmaxf(tm4[32], tm4[48]));
+                 const bool act = tm != NINF;
+-                const float om = sm_m[tid];
++                const float om = m;
+                 const float nm = act ? fmaxf(om, tm) : om;
+                 sm_nm[tid] = nm;
+                 sm_al[tid] = act ? (om == NINF ? 0.0f : texp(__fsub_rn(om, nm))) : 1.0f;
+                 sm_act[tid] = act ? 1.0f : 0.0f;
+-                sm_m[tid] = nm;
++                m = nm;
+             }
+             __syncthreads();
+
+@@ -475,7 +472,7 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+             if (tid < PF_BMQ) {
+                 const float* w4 = sm_wsum + (tid >> 4) * 64 + (tid & 15);
+                 const float sum = __fadd_rn(__fadd_rn(w4[0], w4[32]), __fadd_rn(w4[16], w4[48]));
+-                sm_l[tid] = __fmaf_rn(sm_l[tid], sm_al[tid], sum);
++                l = __fmaf_rn(l, sm_al[tid], sum);
+             }
+             const float al0 = sm_al[h0], al1 = sm_al[h1];
+ #pragma unroll
+@@ -512,7 +509,6 @@ __device__ __forceinline__ void pf_body(PfArgs a) {
+
+     if (a.x8 != nullptr) pf_prefetch_suh(a, sm, warp, lane);
+     if (tid < PF_BMQ) {
+-        const float m = sm_m[tid], l = sm_l[tid];
+         const float sink = a.sink[hb * PF_BMQ + tid];
+         const float top = fmaxf(m, sink);
+         const float af = (m == NINF) ? 0.0f : texp(__fsub_rn(m, top));

@@ -79,10 +79,35 @@ class Profiles(unittest.TestCase):
                     with self.subTest(key=key, value=value), self.assertRaises(subprocess.CalledProcessError):
                         self.engine(**{prefix + key: value})
 
+    def test_wave2_defaults_and_precedence(self):
+        keys = ("HYBRID_FULL_HISTORY", "ENC_CQSP64", "ENC_CQSP64_START")
+        flags = tuple(f"TF_DSV41_{key}=" for key in keys)
+        for profile in ("turbo", "quality", "rb-quality", "balanced", "strict", "sprint"):
+            args = self.engine(PROFILE=profile)
+            self.assertFalse(any(arg.startswith(flags) for arg in args), profile)
+        self.assertEqual(self.engine(), self.engine(HYBRID_FULL_HISTORY="0", TF_DSV41_HYBRID_FULL_HISTORY="1",
+                                                   ENC_CQSP64="0", TF_DSV41_ENC_CQSP64="2", ENC_CQSP64_START="4"))
+        for prefix in ("", "TF_DSV41_"):
+            for mode, start in (("1", "0"), ("2", "4"), ("2", "19")):
+                overrides = dict(HYBRID_FULL_HISTORY="1", ENC_CQSP64=mode, ENC_CQSP64_START=start)
+                args = self.engine(**{prefix + k: v for k, v in overrides.items()})
+                expected = [f"TF_DSV41_{k}={v}" for k, v in overrides.items() if v != "0"]
+                self.assertCountEqual([arg for arg in args if arg.startswith(flags)], expected)
+
+    def test_wave2_rejects_invalid_overrides(self):
+        for prefix in ("", "TF_DSV41_"):
+            for key, bad in {"HYBRID_FULL_HISTORY": ("yes", "-1", "01", "2"),
+                             "ENC_CQSP64": ("3", "-1", "02", "on"),
+                             "ENC_CQSP64_START": ("20", "-1", "04", "1.5", "4294967296")}.items():
+                for value in bad:
+                    with self.subTest(key=key, value=value), self.assertRaises(subprocess.CalledProcessError):
+                        self.engine(**{prefix + key: value})
+
     def test_switch_resets_v140_runtime_overrides_and_keeps_build(self):
         local = self.root / "scripts/local.sh"
         build = "CUDA_135=1\nTF_CUDA_SM121A_MXFP8=1\n"
-        runtime = ("DS_HEAD2_MAX_ROWS", "LIN2_ROT", "THINKING_MAX_PCT", "GRAPHS_PRIME")
+        runtime = ("DS_HEAD2_MAX_ROWS", "LIN2_ROT", "THINKING_MAX_PCT", "GRAPHS_PRIME",
+                   "HYBRID_FULL_HISTORY", "ENC_CQSP64", "ENC_CQSP64_START")
         local.write_text("PROFILE=sprint\n" + build +
                          "".join(f"{k}=old\nexport TF_DSV41_{k}=old\n" for k in runtime))
         self.bash("scripts/switch.sh", "quality", "--no-restart")
