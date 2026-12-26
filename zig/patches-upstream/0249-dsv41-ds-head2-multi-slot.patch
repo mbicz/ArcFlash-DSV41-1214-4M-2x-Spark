@@ -1,0 +1,233 @@
+From 314053feb050c68b9cd80ef14e6a96884a4b9f9a Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sat, 26 Dec 2026 07:28:27 -0500
+Subject: [PATCH] dsv41: run the two-step draft head in bounded row groups
+
+Allow up to 64 rows with TF_DSV41_DS_HEAD2_MAX_ROWS, keeping the
+16-row default. Offset the rotated input and in-place logits together
+for each scan and refinement. Preserve one DSpark body, output and
+candidate chain per pass.
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ .../families/deepseek_v41/ds_head2_test.zig   | 40 ++++++++++++++++++-
+ zig/src/families/deepseek_v41/dspark_dev.zig  |  3 +-
+ .../families/deepseek_v41/dspark_slots.zig    |  7 ++--
+ .../deepseek_v41/dspark_slots_device.zig      |  6 ++-
+ .../deepseek_v41/env_validate_test.zig        |  4 +-
+ .../deepseek_v41/kernels_glue_ops.zig         | 13 ++++++
+ zig/src/platform/environment_deepseek.zig     |  1 +
+ zig/src/platform/environment_dsv41_rules.zig  |  2 +-
+ 10 files changed, 67 insertions(+), 11 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index e82b1e260731172129dc1ced2de6a3ce94f3d8e0..a96f1a938bc1a2eda656f0ad196932f399fc37fa 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -425,6 +425,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_DRAFT_TIMED` | tool, test | other |
+ | `TF_DSV41_DSPARK_BLOCK` | tool, test | other |
+ | `TF_DSV41_DS_HEAD2` | tool, test | other |
++| `TF_DSV41_DS_HEAD2_MAX_ROWS` | tool, test | other |
+ | `TF_DSV41_EMBED_MMAP` | tool, test | other |
+ | `TF_DSV41_ENDING_FIRST` | tool, test | other |
+ | `TF_DSV41_ENGRAM_AIO` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index c445568f10679da8d3b33c8de619751858640642..84136ab11a1fdd7421ca15a407a19ae6022f45c3 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -626,6 +626,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_DRAFT_CHAIN` | 0 or 1 (1 runs the draft chain on the device; unset or blank: host chain) |
+ | `TF_DSV41_DRAFT_OVERLAP` | 0 or 1 (1 overlaps device-started ingests with the window tail; unset or blank: serial) |
+ | `TF_DSV41_DS_HEAD2` | 0 or 1 (default 0): the drafter reads a 2-bit copy of its output head and refines the best four words of every 2,048 in six bits (~260 MB/rank); only proposals change, target verification is unchanged |
++| `TF_DSV41_DS_HEAD2_MAX_ROWS` | 16..64 (default 16). With DS_HEAD2 enabled, use the two-step head through this many rows per pass. At 40, four or eight five-row slots share one body and candidate step. Each head launch takes at most 16 rows (90 KiB for the scan). Larger passes keep the full head. |
+ | `TF_DSV41_DRAFT_CAPTURE` | 0 or 1 (1 captures each new draft pass key; unset or blank: no captures) |
+ | `TF_DSV41_SAMP_BATCH` | 0 or 1 (1 batches keyed sampling segments; unset or blank: 0) |
+ | `TF_DSV41_DRAFT_BATCH_PROJ` | 0 (per slot), 1 (one batched projection), or check (batched plus per-slot comparison); unset or blank: 0 |
+diff --git a/zig/src/families/deepseek_v41/ds_head2_test.zig b/zig/src/families/deepseek_v41/ds_head2_test.zig
+index 0e29fd9fc561da0d6bcb74a89cb2a23e76048e97..da284271e953d47edad73422af8f3de403aca8d6 100644
+--- a/zig/src/families/deepseek_v41/ds_head2_test.zig
++++ b/zig/src/families/deepseek_v41/ds_head2_test.zig
+@@ -24,8 +24,8 @@ test "TF_DSV41_DS_HEAD2: only the head linear is replaced by glue.ds_head2 under
+     const cfg: Config = .{};
+     for ([_]bool{ false, true }) |r1| {
+         const o: block.Options = .{ .limit = 8192, .r1 = r1, .rank = 1, .world = 2, .branches = true };
+-        for ([_]i64{ 1, 2, 3 }) |slots| {
+-            const whole = try emit.emitPassSlots(a, &cfg, &w, o, 5, slots, 4);
++        for ([_]i64{ 1, 2, 3, 4, 8 }) |slots| {
++            const whole = try emit.emitPassSlots(a, &cfg, &w, o, 5, slots, 8);
+             const hc = emit.headCall(whole).?;
+             try t.expectEqual(if (r1) emit.HeadKind.dense3 else emit.HeadKind.linear, hc.kind);
+             const two = (try emit.withHead2(a, whole)).?;
+@@ -56,3 +56,39 @@ test "TF_DSV41_DS_HEAD2: the copy's parts follow each other, 2 and 4 bits a weig
+     try t.expectEqual(h.at(1, V), h.at(2, 0));
+     try t.expectEqual(h.ptr + dk.ops.Head2.bytes(V), h.at(2, V));
+ }
++
++test "DSpark two-step head scans and refines each contiguous row once, including tails inside slots" {
++    const Recorder = struct {
++        total: usize,
++        next: usize = 0,
++        pending: usize = 0,
++        x: u64 = 0,
++        y: u64 = 0,
++
++        pub fn dsHead2Scan(r: *@This(), x: u64, h: dk.ops.Head2, y: u64, n: usize) !void {
++            try t.expectEqual(@as(usize, 0), r.pending);
++            try t.expectEqual(@min(16, r.total - r.next), n);
++            try t.expectEqual(1024 + r.next * 5120 * 2, x);
++            try t.expectEqual(4096 + r.next * h.V * 4, y);
++            r.pending = n;
++            r.x = x;
++            r.y = y;
++        }
++
++        pub fn dsHead2Again(r: *@This(), y: u64, base: u64, x: u64, _: dk.ops.Head2, n: usize, width: usize, step: usize, alpha: f32) !void {
++            try t.expect(r.pending == n and n > 0 and n <= 16);
++            try t.expect(r.x == x and r.y == y and base == 0 and width == 1 and step == 0 and alpha == 1);
++            r.next += n;
++            r.pending = 0;
++        }
++    };
++    const h: dk.ops.Head2 = .{ .ptr = 1 << 20, .V = 64640 };
++    for (1..65) |rows| {
++        var record: Recorder = .{ .total = rows };
++        try h.project(&record, 1024, 4096, rows);
++        try t.expect(record.next == rows and record.pending == 0);
++    }
++    var empty: Recorder = .{ .total = 0 };
++    try t.expectError(error.Shape, h.project(&empty, 1024, 4096, 0));
++    try t.expectError(error.Shape, h.project(&empty, 1024, 4096, 65));
++}
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index d6d97414eaade1f9aeb1591e8263e0cf46076b92..87902b479c218e5af7cbe2a5bbedbafc36585164 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -359,8 +359,7 @@ pub const Dev = struct {
+         const ops = r.kernels.others(r.stream);
+         const xh_ptr = try r.tensorAddr(xh);
+         const lg_ptr = try r.tensorAddr(logits);
+-        try ops.dsHead2Scan(xh_ptr, h, lg_ptr, rows);
+-        try ops.dsHead2Again(lg_ptr, 0, xh_ptr, h, rows, 1, 0, 1.0);
++        try h.project(ops, xh_ptr, lg_ptr, rows);
+     }
+
+     /// ds_out on the device for `rows` rows at offset `at` (no sync or alloc; graphable): candidates, gather, copies.
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 69724fc4a77bba30e23dd0e20c92cddaede1648c..508b54b1776cb32a87abe59df57049846193fb09 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -33,7 +33,7 @@ pub const SlotPass = struct {
+     arena: std.heap.ArenaAllocator,
+     /// a pass's launches by its slot count - 1
+     programs: [][]const calls.Call,
+-    /// TF_DSV41_DS_HEAD2: passes with the head read in two steps (by slot count - 1); empty when off, null for >16 rows
++    /// TF_DSV41_DS_HEAD2: passes with the head read in two steps (by slot count - 1); empty when off, null over the cap
+     head2_programs: []const ?[]const calls.Call = &.{},
+     h64: []i64,
+     h32: []i32,
+@@ -300,13 +300,14 @@ pub const SlotPass = struct {
+         gpa.destroy(x);
+     }
+
+-    /// TF_DSV41_DS_HEAD2: rewrite every pass with at most 16 rows to use the two-step draft head.
++    /// TF_DSV41_DS_HEAD2: select the head once per pass size, before graph capture.
+     fn rewriteHead2(x: *SlotPass) !void {
+         const a = x.arena.allocator();
+         const block: usize = x.f.cfg.dspark_block;
++        const limit = try @import("sys").environment.read(u32, "TF_DSV41_DS_HEAD2_MAX_ROWS", 16);
+         const two = try a.alloc(?[]const calls.Call, x.programs.len);
+         for (two, x.programs, 1..) |*t, pg, k| {
+-            t.* = if (k * block <= 16) try emit.withHead2(a, pg) else null;
++            t.* = if (k * block <= limit) try emit.withHead2(a, pg) else null;
+         }
+         x.head2_programs = two;
+     }
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index d71b16e3e6a09827edd31eb8237016893e089d67..b3af2beaa9aa2c8673fb962712e59406dd7c7965 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -425,8 +425,10 @@ pub fn markSeen(x: *SlotPass, key: u32) void {
+ pub fn groupBody(ctx: *anyopaque, stream: cuda.Stream) anyerror!void {
+     const x: *SlotPass = @ptrCast(@alignCast(ctx));
+     _ = stream;
+-    const pg = if (x.head2_programs.len >= x.cur_k) (x.head2_programs[x.cur_k - 1] orelse x.programs[x.cur_k - 1]) else x.programs[x.cur_k - 1];
+-    try x.f.runner.window(pg);
++    // Only the head launches in subgroups. Keep one ds_out over the pass's original slot order.
++    const index = x.cur_k - 1;
++    const two = if (index < x.head2_programs.len) x.head2_programs[index] else null;
++    try x.f.runner.window(two orelse x.programs[index]);
+ }
+
+ // glue ---------------------------------------------------------------------------------------------------------
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 63977f5c875b9792c0464fd43a7f953675678af2..2ecd5f65570333f8ffbff52624109603ef021074 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 144, 72, 39, 60 }, counts);
++    try t.expectEqual([4]usize{ 144, 73, 39, 60 }, counts);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_PF_PHASE_PROFILE").kind);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_ENGRAM_OWN_PF").kind);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+@@ -136,6 +136,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     };
+     try check("TF_DSV41_ENGRAM_READERS", "32", true);
+     try check("TF_DSV41_ENGRAM_READERS", "33", false);
++    for ([_][]const u8{ "16", "17", "40", "64" }) |raw| try check("TF_DSV41_DS_HEAD2_MAX_ROWS", raw, true);
++    for ([_][]const u8{ "15", "65" }) |raw| try check("TF_DSV41_DS_HEAD2_MAX_ROWS", raw, false);
+     try check("TF_DSV41_GEN_STREAMS", "0", false);
+     try check("TF_DSV41_FLOOR_HARD_GIB", "0", false);
+     try check("TF_DSV41_PF_WS_FLOOR_GIB", "0", true);
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 6c516992fa24902071468d43efe50fb82fe15805..e7f7497f6451dc1f152e70c995a2e2784148fdc6 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -382,6 +382,19 @@ pub const Head2 = struct {
+         for (head2_word[0..i]) |w| p += w * h.V;
+         return p + head2_word[i] * v;
+     }
++
++    /// Both kernels use local row indices. A subgroup can cross a slot boundary without splitting its chain.
++    pub fn project(h: Head2, o: anytype, xh: u64, logits: u64, rows: usize) !void {
++        if (rows == 0 or rows > 64) return error.Shape;
++        var start: usize = 0;
++        while (start < rows) : (start += 16) {
++            const count = @min(16, rows - start);
++            const x = xh + start * head2_k * @sizeOf(f16);
++            const y = logits + start * h.V * @sizeOf(f32);
++            try o.dsHead2Scan(x, h, y, count);
++            try o.dsHead2Again(y, 0, x, h, count, 1, 0, 1.0);
++        }
++    }
+ };
+
+ /// Words [v, v + n) of the copy from their unpacked EXL3 weights `wq` [K, n] f16; `turned` [n, K] f32 is scratch, `bad` an i32 count.
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index d6c7427e742d1824caebf69552741f6f7b5a281a..e606d2b2abd1e1f1ca939182c2c74f511eb0124d 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -30,6 +30,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_SAMP_BATCH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 batches keyed sampling segments; unset or blank: 0)" },
+             .{ .name = "TF_DSV41_DRAFT_BATCH_PROJ", .scope = .dsv41, .kind = .word, .words = &.{ "0", "1", "check" }, .fold = false, .forms = "0 (per slot), 1 (one batched projection), or check (batched plus per-slot comparison); unset or blank: 0" },
+             .{ .name = "TF_DSV41_SLOT_DRAFT_GROUP", .scope = .dsv41, .kind = .u32, .min = 1, .blank_default = false, .forms = "a positive whole slot group no larger than the runtime group maximum (unset: that maximum)" },
++            .{ .name = "TF_DSV41_DS_HEAD2_MAX_ROWS", .scope = .dsv41, .kind = .u32, .min = 16, .max = 64, .trim = " ", .forms = "a whole count 16..64 (default 16)" },
+             .{ .name = "TF_DSV41_ENGRAM_GATE", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_ENGRAM_GATE_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .trim = " \t", .forms = "a whole count 1..4294967295 (default 128)" },
+             .{ .name = "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", .scope = .dsv41, .kind = .real, .max = 9223372036, .trim = " \t", .forms = "a finite number from 0 to 9223372036 (default 30)" },
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 77eeed55fe95c45eacd73fde087084bf44f65d55..f0f4019bf27de71aa4dd77aabd1f590ac21a51ff 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -65,7 +65,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREFILL_PIECES", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GREEDY_GPU", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_TIMED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-    .{ .name = "TF_DSV41_DS_HEAD2", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 reads the drafter's output head in two steps: 2-bit scan + 6-bit top-4/2048 refinement; default 0)" },
++    .{ .name = "TF_DSV41_DS_HEAD2", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (default 0, 1 enables the two-step draft head up to TF_DSV41_DS_HEAD2_MAX_ROWS)" },
+     .{ .name = "TF_DSV41_LANE_ALLOC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SYNC_EACH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_POLL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

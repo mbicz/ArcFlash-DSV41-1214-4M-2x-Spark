@@ -83,6 +83,14 @@ case "$CUDA_135" in
   *) echo "CUDA_135 must be 0 or 1" >&2; return 1 ;;
 esac
 
+# Build-time only. Keep the base toolkit and the plain CUDA 13.5 image available for comparisons.
+TF_CUDA_SM121A_MXFP8="${TF_CUDA_SM121A_MXFP8:-0}"
+case "$TF_CUDA_SM121A_MXFP8" in
+  0) ;;
+  1) [[ "$CUDA_135" == 1 ]] || { echo "TF_CUDA_SM121A_MXFP8=1 requires CUDA_135=1" >&2; return 1; } ;;
+  *) echo "TF_CUDA_SM121A_MXFP8 must be 0 or 1" >&2; return 1 ;;
+esac
+
 cuda_driver_ok() {
   local version=$1
   [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] &&
@@ -101,6 +109,7 @@ image_hash() {
     cat zig/Dockerfile
     cat zig/pfdense-table.json 2>/dev/null
     if [[ "$CUDA_135" == 1 ]]; then echo "cuda-$CUDA_TOOLKIT_TAG"; fi
+    if [[ "$TF_CUDA_SM121A_MXFP8" == 1 ]]; then echo "sm_121a-mxfp8-unit-scale"; fi
     echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE"
   ) | sha256sum | cut -c1-12
 }
@@ -270,6 +279,8 @@ REASONING_EFFORT="${REASONING_EFFORT:-high}"
 # 0106: optional per-effort reasoning token caps when a request omits thinking_budget (0 = disabled)
 THINKING_BUDGET_LOW="${THINKING_BUDGET_LOW:-0}"
 THINKING_BUDGET_MEDIUM="${THINKING_BUDGET_MEDIUM:-0}"
+# Optional cap on default reasoning as a percentage of the effective reply limit. Can change answers.
+THINKING_MAX_PCT="${THINKING_MAX_PCT:-${TF_DSV41_THINKING_MAX_PCT:-0}}"
 # Optional extra thinking-token headroom above max_tokens (0 = strict max_tokens compliance, default)
 THINKING_RESERVE="${THINKING_RESERVE:-0}"
 LOOP_GUARD="${LOOP_GUARD:-1}"            # 1: tensorfold --loop-guard closes reasoning that repeats itself verbatim
@@ -397,6 +408,8 @@ ROUTER_ROUND="${ROUTER_ROUND:-${TF_DSV41_ROUTER_ROUND:-1}}"
 ROUTER_OWN="${ROUTER_OWN:-${TF_DSV41_ROUTER_OWN:-1}}"
 SEARCH_FIRST="${SEARCH_FIRST:-${TF_DSV41_SEARCH_FIRST:-1}}"
 DS_HEAD2="${DS_HEAD2:-${TF_DSV41_DS_HEAD2:-1}}"
+# Total rows eligible for DS_HEAD2. Each coarse scan still uses at most 16 rows.
+DS_HEAD2_MAX_ROWS="${DS_HEAD2_MAX_ROWS:-${TF_DSV41_DS_HEAD2_MAX_ROWS:-16}}"
 IX_WP_KERNEL="${IX_WP_KERNEL:-${TF_DSV41_IX_WP_KERNEL:-1}}"
 ENGRAM_CPU="${ENGRAM_CPU:-${TF_DSV41_ENGRAM_CPU:-auto}}"
 ENGRAM_SPIN_US="${ENGRAM_SPIN_US:-${TF_DSV41_ENGRAM_SPIN_US:-5000}}"
@@ -504,6 +517,8 @@ MHC_PFDEC="${MHC_PFDEC:-17}"
 COEF_LATE="${COEF_LATE:-${TF_DSV41_COEF_LATE:-1}}"
 LIN2="${LIN2:-1}"
 LIN2_CLUSTER="${LIN2_CLUSTER:-1}"
+# Pair folded wo_a tiles at 17..64 rows independently of the regular LIN2 kernels.
+LIN2_ROT="${LIN2_ROT:-${TF_DSV41_LIN2_ROT:-0}}"
 ROUND_GRAPH="${ROUND_GRAPH:-split,gate}"
 ROUND_GRAPH_HEAD="${ROUND_GRAPH_HEAD:-}"
 CALIB="${CALIB:-zig}"
@@ -729,6 +744,10 @@ check_session_fairness() {
 
 check_prefill_rows() {
   local v name
+  [[ "$DS_HEAD2_MAX_ROWS" =~ ^[0-9]{2}$ ]] && (( 10#$DS_HEAD2_MAX_ROWS >= 16 && 10#$DS_HEAD2_MAX_ROWS <= 64 )) ||
+    die "DS_HEAD2_MAX_ROWS must be 16..64"
+  [[ "$LIN2_ROT" =~ ^[01]$ ]] || die "LIN2_ROT must be 0 or 1"
+  check_nonneg_int_range THINKING_MAX_PCT "$THINKING_MAX_PCT" 95
   if [[ -n "$ATTN_WR_MAX_ROWS" ]]; then
     [[ "$ATTN_WR_MAX_ROWS" =~ ^[0-9]{2}$ ]] && (( 10#$ATTN_WR_MAX_ROWS >= 32 && 10#$ATTN_WR_MAX_ROWS <= 64 )) ||
       die "ATTN_WR_MAX_ROWS must be 32..64"
@@ -781,6 +800,7 @@ dsv41_engine_env() {
     "TF_DSV41_SLOTS=$PARALLEL"
     "TF_DSV41_ROWS_CAP=${ROWS_CAP:-64}"
     "TF_DSV41_DRAFTS=$DRAFTS"
+    "TF_DSV41_DS_HEAD2_MAX_ROWS=$DS_HEAD2_MAX_ROWS"
     "TF_DSV41_SLOT_DRAFTS=$DRAFTS"
     "TF_DSV41_SPEC_DRAFT=$DRAFTS"
     "TF_DSV41_DRAFT_GRAPHS=$DRAFTS"
@@ -788,6 +808,7 @@ dsv41_engine_env() {
     "TF_DSV41_R1=$R1"
     "TF_DSV41_OWN_PREFILL=$OWN_PREFILL"
     "TF_DSV41_SAMPLING=1"
+    "TF_DSV41_THINKING_MAX_PCT=$THINKING_MAX_PCT"
     "TF_DSV41_KV_SPLIT=$KV_SPLIT"
     "TF_DSV41_KV_SPLIT_COMPACT=${KV_SPLIT_COMPACT:-1}"
     "TF_DSV41_KV_SPLIT_EARLY=${KV_SPLIT_EARLY:-0}"
@@ -854,6 +875,7 @@ dsv41_engine_env() {
     "TF_DSV41_MHC_PFDEC=${MHC_PFDEC:-17}"
     "TF_DSV41_LIN2=${LIN2:-1}"
     "TF_DSV41_LIN2_CLUSTER=${LIN2_CLUSTER:-1}"
+    "TF_DSV41_LIN2_ROT=$LIN2_ROT"
     "TF_DSV41_ROUND_GRAPH=${ROUND_GRAPH:-split,gate}"
     "TF_DSV41_CALIB=${CALIB:-zig}"
     "TF_DSV41_CALIB_DIR=$CALIB_DIR"

@@ -1,0 +1,575 @@
+From c0a0c8e449c9b49aac59177c1ff1079f20363481 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sat, 26 Dec 2026 07:32:26 -0500
+Subject: [PATCH] cuda: share folded wo_a weights between two row tiles
+
+Gate paired 17..64 row launches on TF_DSV41_LIN2_ROT and ROT_FOLD
+bit 0. Reuse each B fragment while keeping the original per-row MMA
+order, split counters, stores and Hadamard rotation. Register launch
+geometry and extend host dispatch and device byte comparisons.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/kernels/cuda/exl3_block/dense3.cu         |  25 +++
+ zig/kernels/cuda/exl3_block/dense3_rot.cuh    | 186 ++++++++++--------
+ zig/src/core/contract/dsv41_pending_1.zig     |  14 ++
+ zig/src/cuda/exl3_block_rot.zig               |  74 ++++++-
+ zig/src/families/deepseek_v41/catalog.zig     |   2 +-
+ .../deepseek_v41/catalog_geometry.zig         |   3 +-
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/kernels.zig     |   5 +-
+ zig/src/platform/environment_deepseek.zig     |   1 +
+ .../platform/environment_deepseek_test.zig    |   1 +
+ .../cuda/deepseek_v41/rot_fold_check.zig      |  11 +-
+ 13 files changed, 232 insertions(+), 94 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index a96f1a938bc1a2eda656f0ad196932f399fc37fa..5e1b28554d8649918a5a140ed7d3a6d5381f9d5f 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -525,6 +525,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_LIN2` | release, tool, test | other |
+ | `TF_DSV41_LIN2_CLUSTER` | release, tool, test | other |
+ | `TF_DSV41_LIN2_PF` | release, tool, test | other |
++| `TF_DSV41_LIN2_ROT` | tool, test | other |
+ | `TF_DSV41_LIN2_WK` | release, tool, test | other |
+ | `TF_DSV41_LONG_PROMPT` | tool, test | other |
+ | `TF_DSV41_LOOKUP` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 84136ab11a1fdd7421ca15a407a19ae6022f45c3..c9a260c009fc01a7a81e9584e1ccfff6ea16d37c 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -644,6 +644,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_GRAPH_ROWS_MAX` | a whole count 0..18446744073709551615 (default 64); graph capture requires 1–64 and refuses blank and padded text, while draft pricing trims text, treats blank as unset and clamps to 1–64 |
+ | `TF_DSV41_LIN2` | 0 or off or 1 or on or lanes or linear (case-insensitive). The lanes kernel handles 17..64 rows and the linear kernel handles 17..32. |
+ | `TF_DSV41_LIN2_PF` | 0 or 1 |
++| `TF_DSV41_LIN2_ROT` | 0 or 1 (default 0). With ROT_FOLD bit 0, share decoded wo_a weights across two 16-row tiles at 17..64 rows. Independent of LIN2. Each tile retains its own split-K reduction and rotation. |
+ | `TF_DSV41_LIN2_CLUSTER` | 0 or 1 |
+ | `TF_DSV41_LIN2_WK` | a whole count 4 / 8 (default both) |
+ | `TF_DSV41_L2PF` | 0 or off or none or false or 1 or on or true or bulk (case-insensitive) |
+diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
+index 5edb8ef355a29c8db4f0bbe232523ce76d90f6aa..1d7e3766f2d0b47a198d7ccd962c89421a208e92 100644
+--- a/zig/kernels/cuda/exl3_block/dense3.cu
++++ b/zig/kernels/cuda/exl3_block/dense3.cu
+@@ -491,6 +491,31 @@ template __global__ void dsv41_dense3::lanes_rot_kernel<16, 2, 4, 3>(const dsv41
+     const dsv41_dense3::RotOut);
+ template __global__ void dsv41_dense3::lanes_rot_kernel<16, 2, 8, 1>(const dsv41_x3seg::LinTable, int, int,
+     const dsv41_dense3::RotOut);
++// TF_DSV41_LIN2_ROT uses lanes2's occupancy bounds for the second tile's accumulators.
++template __global__ void dsv41_dense3::lanes_rot2_kernel<4, 2, 4, 2>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
++template __global__ void dsv41_dense3::lanes_rot2_kernel<4, 2, 8, 1>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
++template __global__ void dsv41_dense3::lanes_rot2_kernel<6, 2, 4, 2>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
++template __global__ void dsv41_dense3::lanes_rot2_kernel<6, 2, 8, 1>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
++template __global__ void dsv41_dense3::lanes_rot2_kernel<8, 2, 4, 2>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
++template __global__ void dsv41_dense3::lanes_rot2_kernel<8, 2, 8, 1>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
++template __global__ void dsv41_dense3::lanes_rot2_kernel<10, 2, 4, 2>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
++template __global__ void dsv41_dense3::lanes_rot2_kernel<10, 2, 8, 1>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
++template __global__ void dsv41_dense3::lanes_rot2_kernel<12, 2, 4, 2>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
++template __global__ void dsv41_dense3::lanes_rot2_kernel<12, 2, 8, 1>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
++template __global__ void dsv41_dense3::lanes_rot2_kernel<16, 2, 4, 2>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
++template __global__ void dsv41_dense3::lanes_rot2_kernel<16, 2, 8, 1>(const dsv41_x3seg::LinTable, int, int,
++    const dsv41_dense3::RotOut);
+ // TF_DSV41_DENSE3_MINB4's instances (exl3_block_dense_m8.zig): M <= 8 WK=4 at 4 CTAs/SM.
+ template __global__ void dsv41_dense3::lanes_linear_m8_kernel<4, 2, 4, 4>(const dsv41_x3seg::LinTable, int, int);
+ template __global__ void dsv41_dense3::lanes_linear_m8_kernel<6, 2, 4, 4>(const dsv41_x3seg::LinTable, int, int);
+diff --git a/zig/kernels/cuda/exl3_block/dense3_rot.cuh b/zig/kernels/cuda/exl3_block/dense3_rot.cuh
+index eab272762dbc2e5564ce0f9bb96ac9dd0d90a95f..d9269f1e1d52d2cd7c71f9c861aa3e59b3f808e0 100644
+--- a/zig/kernels/cuda/exl3_block/dense3_rot.cuh
++++ b/zig/kernels/cuda/exl3_block/dense3_rot.cuh
+@@ -35,10 +35,9 @@ __device__ __forceinline__ void rot_out(const float (&y)[4], int y_dtype, const
+     dsv41_x3seg::store4(xh, dsv41_x3seg::F16, 4 * lane, v);
+ }
+
+-// lanes_linear_kernel's statements verbatim, plus the segment's RotOut entry and a rot_out after each final store
+-template <int K2, int CB, int WK, int MINB>
+-__global__ void __launch_bounds__(WK * 32, MINB) lanes_rot_kernel(const LinTable tab, int y_dtype, int M,
+-                                                                  const RotOut ro) {
++// Only the weight traversal spans tiles. Each 16-row tile has its own accumulators and split-K counter.
++template <int K2, int CB, int WK, int Tiles>
++__device__ __forceinline__ void lanes_rot_body(const LinTable& tab, int y_dtype, int M, const RotOut& ro) {
+     constexpr int G = group_steps(K2), GW = gwords<K2>();
+     extern __shared__ __align__(16) float red[];              // WK * RH * 128 floats
+     __shared__ int last;
+@@ -72,114 +71,141 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_rot_kernel(const LinTable
+     const size_t gstride = (size_t)G * s.stride_k;
+     const int col0 = nb * 128;
+
+-    for (int m0 = 0, pass = 0; m0 < M; m0 += 16, ++pass) {
+-        const int R = min(16, M - m0);
+-
+-        float acc[8][2][4];
+-#pragma unroll
+-        for (int i = 0; i < 8; ++i)
++    for (int base_m = 0; base_m < M; base_m += 16 * Tiles) {
++        const int active = Tiles == 2 && M - base_m > 16 ? 2 : 1;
++        float acc[Tiles][8][2][4] = {};
++        const half* x0[Tiles];
++        const half* x1[Tiles];
+ #pragma unroll
+-            for (int h = 0; h < 2; ++h)
+-#pragma unroll
+-                for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
+-
+-        const int r0 = m0 + (g < R ? g : R - 1), r1 = m0 + (g + 8 < R ? g + 8 : R - 1);
+-        const half* x0 = xh + (size_t)r0 * K;
+-        const half* x1 = xh + (size_t)r1 * K;
++        for (int u = 0; u < Tiles; ++u) {
++            const int m0 = u < active ? base_m + 16 * u : base_m;
++            const int R = min(16, M - m0);
++            x0[u] = xh + (size_t)(m0 + min(g, R - 1)) * K;
++            x1[u] = xh + (size_t)(m0 + min(g + 8, R - 1)) * K;
++        }
+         uint32_t cur[GW], nxt[GW];
+         if (groups > 0) load_group(base, cur);
+-        if (pass == 0) pdl_wait();                            // weights above, xh / Z / counters below
+-        uint32_t a[4], an[4];
+-        if (steps > 0) load_a(x0, x1, kt0, t, a);
++        if (base_m == 0) pdl_wait();
++        uint32_t a[Tiles][4], an[Tiles][4];
++#pragma unroll
++        for (int u = 0; u < Tiles; ++u)
++            if (steps > 0 && u < active) load_a(x0[u], x1[u], kt0, t, a[u]);
+ #pragma unroll 1
+         for (int gi = 0; gi < groups; ++gi) {
+             if (gi + 1 < groups) load_group(base + (size_t)(gi + 1) * gstride, nxt);
+ #pragma unroll
+             for (int st = 0; st < G; ++st) {
+                 const int i = gi * G + st;
+-                if (i + 1 < steps) load_a(x0, x1, kt0 + i + 1, t, an);   // the next step's input, one step early
++#pragma unroll
++                for (int u = 0; u < Tiles; ++u)
++                    if (i + 1 < steps && u < active) load_a(x0[u], x1[u], kt0 + i + 1, t, an[u]);
+ #pragma unroll
+                 for (int j = 0; j < 8; j += 2) {
+                     uint32_t b[2][2][2];
+                     pair_frags<K2, CB>(cur, st, j, lane, b);
+-                    mma16816(acc[j][0], a, b[0][0]);
+-                    mma16816(acc[j][1], a, b[0][1]);
+-                    mma16816(acc[j + 1][0], a, b[1][0]);
+-                    mma16816(acc[j + 1][1], a, b[1][1]);
++#pragma unroll
++                    for (int u = 0; u < Tiles; ++u) if (u < active) {
++                        mma16816(acc[u][j][0], a[u], b[0][0]);
++                        mma16816(acc[u][j][1], a[u], b[0][1]);
++                        mma16816(acc[u][j + 1][0], a[u], b[1][0]);
++                        mma16816(acc[u][j + 1][1], a[u], b[1][1]);
++                    }
+                 }
+ #pragma unroll
+-                for (int c = 0; c < 4; ++c) a[c] = an[c];
++                for (int u = 0; u < Tiles; ++u) if (i + 1 < steps && u < active) {
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) a[u][c] = an[u][c];
++                }
+             }
++            if (gi + 1 < groups) {
+ #pragma unroll
+-            for (int c = 0; c < GW; ++c) cur[c] = nxt[c];
++                for (int c = 0; c < GW; ++c) cur[c] = nxt[c];
++            }
+         }
++        if (base_m + 16 * Tiles >= M) pdl_trigger();
+
+-        if (m0 + 16 >= M) pdl_trigger();                     // the last pass's weights are read
+-
+-        for (int rlo = 0; rlo < R; rlo += 8) {
+-            const int rn = min(R - rlo, 8);
+-            __syncthreads();
+-            if (on && g < RH) {
+ #pragma unroll
+-                for (int i = 0; i < 8; ++i)
++        for (int tile = 0; tile < Tiles; ++tile) if (tile < active) {
++            const int m0 = base_m + 16 * tile, R = min(16, M - m0);
++            const int pass = m0 >> 4;
++            for (int rlo = 0; rlo < R; rlo += 8) {
++                const int rn = min(R - rlo, 8);
++                __syncthreads();
++                if (on && g < RH) {
+ #pragma unroll
+-                    for (int h = 0; h < 2; ++h) {
+-                        const int col = i * 16 + h * 8 + 2 * t;
+-                        *reinterpret_cast<float2*>(red + (warp * RH + g) * 128 + col) =
+-                            rlo ? make_float2(acc[i][h][2], acc[i][h][3]) : make_float2(acc[i][h][0], acc[i][h][1]);
+-                    }
+-            }
+-            __syncthreads();
++                    for (int i = 0; i < 8; ++i)
++#pragma unroll
++                        for (int h = 0; h < 2; ++h) {
++                            const int col = i * 16 + h * 8 + 2 * t;
++                            *reinterpret_cast<float2*>(red + (warp * RH + g) * 128 + col) =
++                                rlo ? make_float2(acc[tile][i][h][2], acc[tile][i][h][3])
++                                    : make_float2(acc[tile][i][h][0], acc[tile][i][h][1]);
++                        }
++                }
++                __syncthreads();
+
+-            if (SK == 1) {
+-                for (int r = warp; r < rn; r += WK) {
+-                    float v[4];
+-                    const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
+-                    v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
+-                    for (int w = 1; w < wk; ++w) {
+-                        const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + 4 * lane);
+-                        v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
++                if (SK == 1) {
++                    for (int r = warp; r < rn; r += WK) {
++                        float v[4];
++                        const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
++                        v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
++                        for (int w = 1; w < wk; ++w) {
++                            const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + 4 * lane);
++                            v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
++                        }
++                        dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
++                        dsv41_x3seg::store4(y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, v);
++                        rot_out(v, y_dtype, rsuh + col0, rxh + (size_t)(m0 + rlo + r) * ro.ld + col0, lane);
+                     }
+-                    dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    dsv41_x3seg::store4(y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, v);
+-                    rot_out(v, y_dtype, rsuh + col0, rxh + (size_t)(m0 + rlo + r) * ro.ld + col0, lane);
+-                }
+-            } else {
+-                for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
+-                    const int r = idx >> 5, c = 4 * (idx & 31);
+-                    float4 sm = *reinterpret_cast<const float4*>(red + r * 128 + c);
+-                    for (int w = 1; w < wk; ++w) {
+-                        const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + c);
+-                        sm.x += qv.x; sm.y += qv.y; sm.z += qv.z; sm.w += qv.w;
++                } else {
++                    for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
++                        const int r = idx >> 5, c = 4 * (idx & 31);
++                        float4 sm = *reinterpret_cast<const float4*>(red + r * 128 + c);
++                        for (int w = 1; w < wk; ++w) {
++                            const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + c);
++                            sm.x += qv.x; sm.y += qv.y; sm.z += qv.z; sm.w += qv.w;
++                        }
++                        *reinterpret_cast<float4*>(Z + ((size_t)split * M + m0 + rlo + r) * N + col0 + c) = sm;
+                     }
+-                    *reinterpret_cast<float4*>(Z + ((size_t)split * M + m0 + rlo + r) * N + col0 + c) = sm;
+                 }
+             }
+-        }
+-        if (SK > 1) {
+-            __threadfence();
+-            __syncthreads();
+-            if (threadIdx.x == 0) last = atomicAdd(counters + pass * NB + nb, 1) == SK - 1;
+-            __syncthreads();
+-            if (last) {
++            if (SK > 1) {
+                 __threadfence();
+-                for (int r = warp; r < R; r += WK) {
+-                    const size_t at = ((size_t)m0 + r) * N + col0 + 4 * lane;
+-                    float4 sm = __ldcg(reinterpret_cast<const float4*>(Z + at));
+-                    for (int qq = 1; qq < SK; ++qq) {
+-                        const float4 u = __ldcg(reinterpret_cast<const float4*>(Z + (size_t)qq * M * N + at));
+-                        sm.x += u.x; sm.y += u.y; sm.z += u.z; sm.w += u.w;
++                __syncthreads();
++                if (threadIdx.x == 0) last = atomicAdd(counters + pass * NB + nb, 1) == SK - 1;
++                __syncthreads();
++                if (last) {
++                    __threadfence();
++                    for (int r = warp; r < R; r += WK) {
++                        const size_t at = ((size_t)m0 + r) * N + col0 + 4 * lane;
++                        float4 sm = __ldcg(reinterpret_cast<const float4*>(Z + at));
++                        for (int qq = 1; qq < SK; ++qq) {
++                            const float4 u = __ldcg(reinterpret_cast<const float4*>(Z + (size_t)qq * M * N + at));
++                            sm.x += u.x; sm.y += u.y; sm.z += u.z; sm.w += u.w;
++                        }
++                        float v[4] = {sm.x, sm.y, sm.z, sm.w};
++                        dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
++                        dsv41_x3seg::store4(y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, v);
++                        rot_out(v, y_dtype, rsuh + col0, rxh + (size_t)(m0 + r) * ro.ld + col0, lane);
+                     }
+-                    float v[4] = {sm.x, sm.y, sm.z, sm.w};
+-                    dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    dsv41_x3seg::store4(y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, v);
+-                    rot_out(v, y_dtype, rsuh + col0, rxh + (size_t)(m0 + r) * ro.ld + col0, lane);
++                    if (threadIdx.x == 0) counters[pass * NB + nb] = 0;
+                 }
+-                if (threadIdx.x == 0) counters[pass * NB + nb] = 0;
+             }
++            __syncthreads();
+         }
+-        __syncthreads();
+     }
+ }
+
++template <int K2, int CB, int WK, int MINB>
++__global__ void __launch_bounds__(WK * 32, MINB) lanes_rot_kernel(const LinTable tab, int y_dtype, int M,
++                                                                  const RotOut ro) {
++    lanes_rot_body<K2, CB, WK, 1>(tab, y_dtype, M, ro);
++}
++
++template <int K2, int CB, int WK, int MINB>
++__global__ void __launch_bounds__(WK * 32, MINB) lanes_rot2_kernel(const LinTable tab, int y_dtype, int M,
++                                                                   const RotOut ro) {
++    lanes_rot_body<K2, CB, WK, 2>(tab, y_dtype, M, ro);
++}
++
+ }  // namespace dsv41_dense3
+diff --git a/zig/src/core/contract/dsv41_pending_1.zig b/zig/src/core/contract/dsv41_pending_1.zig
+index e98779a2007eadc6cccf414ba4e9df831206557a..74e140d95824add61e57c53a56c7046eab3a9320 100644
+--- a/zig/src/core/contract/dsv41_pending_1.zig
++++ b/zig/src/core/contract/dsv41_pending_1.zig
+@@ -327,6 +327,20 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense316lanes_rot_kernelILi10ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense316lanes_rot_kernelILi10ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense316lanes_rot_kernelILi12ELi2ELi4ELi3EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense316lanes_rot_kernelILi12ELi2ELi4ELi3EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense316lanes_rot_kernelILi12ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense316lanes_rot_kernelILi12ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense316lanes_rot_kernelILi16ELi2ELi4ELi3EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense316lanes_rot_kernelILi16ELi2ELi4ELi3EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense316lanes_rot_kernelILi16ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense316lanes_rot_kernelILi16ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi4ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi4ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi4ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi4ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi6ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi6ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi6ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi6ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi8ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi8ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi8ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi8ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi10ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi10ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi10ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi10ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi12ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi12ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi12ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi12ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi16ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi16ELi2ELi4ELi2EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 128, .dynamic = 16384, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense317lanes_rot2_kernelILi16ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense317lanes_rot2_kernelILi16ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .threads = 256, .dynamic = 32768, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense319lanes_linear_kernelILi4ELi2ELi4ELi3EEEvN11dsv41_x3seg8LinTableEii", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense319lanes_linear_kernelILi4ELi2ELi4ELi3EEEvN11dsv41_x3seg8LinTableEii", .threads = 128, .dynamic = 24576, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 167, .static = 16, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense319lanes_linear_kernelILi4ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense319lanes_linear_kernelILi4ELi2ELi4ELi4EEEvN11dsv41_x3seg8LinTableEii", .threads = 128, .dynamic = 24576, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 16, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_dense3 _ZN12dsv41_dense319lanes_linear_kernelILi4ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEii", .image = "dsv41_dense3", .symbol = "_ZN12dsv41_dense319lanes_linear_kernelILi4ELi2ELi8ELi1EEEvN11dsv41_x3seg8LinTableEii", .threads = 256, .dynamic = 49152, .cluster = 1, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 193, .static = 16, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/cuda/exl3_block_rot.zig b/zig/src/cuda/exl3_block_rot.zig
+index 6d1cc2105e8282245862950bc2333679683f3c85..bb13307cc289af5999e22757eaff80608814f7aa 100644
+--- a/zig/src/cuda/exl3_block_rot.zig
++++ b/zig/src/cuda/exl3_block_rot.zig
+@@ -23,15 +23,31 @@ fn rotSymbol(comptime k2: u32, comptime wk: u32, comptime mb: u32) [:0]const u8
+
+ /// The fold's instances in the dense3 image (resolved only with the knob: an older dense3 fatbin still loads).
+ pub const Rot = struct {
+-    lanes: [dense3_k2s.len][rot_cfgs.len]cuda.Function,
++    const Table = [dense3_k2s.len][rot_cfgs.len]cuda.Function;
++    lanes: Table,
++    paired: ?Table = null,
+
+-    pub fn resolve(dense3: cuda.Module) !Rot {
+-        var r: Rot = undefined;
++    pub fn resolve(dense3: cuda.Module, paired: bool) !Rot {
++        var r: Rot = .{ .lanes = undefined };
++        var pairs: Table = undefined;
+         inline for (dense3_k2s, 0..) |k2, i| inline for (rot_cfgs, 0..) |c, j| {
+             r.lanes[i][j] = try dense3.function(rotSymbol(k2, c[0], c[1]));
++            if (paired) {
++                const mb = if (c[0] == 4) 2 else 1;
++                const name = std.fmt.comptimePrint("_ZN12dsv41_dense317lanes_rot2_kernelILi{d}ELi2ELi{d}ELi{d}EEEvN11dsv41_x3seg8LinTableEiiNS_6RotOutE", .{ k2, c[0], mb });
++                pairs[i][j] = try dense3.function(name);
++            }
+         };
++        if (paired) r.paired = pairs;
+         return r;
+     }
++
++    fn select(r: *const Rot, ki: usize, ci: usize, rows: usize) cuda.Function {
++        if (@import("exl3_block_lin2.zig").multiTile(rows)) {
++            if (r.paired) |*pair| return pair[ki][ci];
++        }
++        return r.lanes[ki][ci];
++    }
+ };
+
+ /// TF_DSV41_ROT_FOLD's mask: unset / empty / 0 none, 1-7 (bit 0 wo_a -> wo_b, bits 1-2 later stages); else refused
+@@ -75,9 +91,9 @@ pub fn admits(tab: dense.LinTable, ro: RotOut, k2: u32, wk: usize, minb: u32) bo
+     return true;
+ }
+
+-/// dense3's lanes program plus the rotated rows `ro` (never lin2's variants: the fold has only this program).
++/// Folded outputs share the same scratch layout and 16-row counter stride in both variants.
+ pub fn lanesRotLinear(o: dense.Ops, tab: dense.LinTable, ro: RotOut, y_dtype: dense.DType, M: usize, programs: usize, k2: u32, wk: usize, minb: u32, pdl: bool) !void {
+-    const f = o.f.rot orelse return error.RotFoldNotLoaded;
++    const f = if (o.f.rot) |*rot| rot else return error.RotFoldNotLoaded;
+     if (!admits(tab, ro, k2, wk, minb)) return error.Unsupported;
+     if (M < 1 or M > dense.rows_max) return error.Shape;
+     for (tab.s[0..@intCast(tab.n)]) |s| {
+@@ -92,7 +108,7 @@ pub fn lanesRotLinear(o: dense.Ops, tab: dense.LinTable, ro: RotOut, y_dtype: de
+     a.add(@as(c_int, @intCast(M)));
+     a.add(ro);
+     const shared = wk * @min(M, 8) * 128 * 4;
+-    try cuda.launch.launch(f.lanes[ki][ci], .{ .grid = .{ .x = @intCast(programs), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wk * 32) }, .shared = @intCast(shared), .pdl = pdl }, o.s, &a);
++    try cuda.launch.launch(f.select(ki, ci, M), .{ .grid = .{ .x = @intCast(programs), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wk * 32) }, .shared = @intCast(shared), .pdl = pdl }, o.s, &a);
+ }
+
+ test "TF_DSV41_ROT_FOLD mask: unset / empty / 0 none, 1-7 a mask, anything else refused" {
+@@ -132,3 +148,49 @@ test "rot tables: each segment's rows and suh at its output column; misaligned s
+     unset.suh[1] = 0;
+     try t.expect(!admits(tab, unset, 10, 4, 3));
+ }
++
++test "LIN2_ROT dispatch keeps small and large passes on the original folded kernel" {
++    const t = std.testing;
++    const Mock = struct {
++        const Params = ?[*]?*anyopaque;
++        var tag: usize = 0;
++        var smem: u32 = 0;
++
++        fn launch(f: cuda.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, shared: c_uint, _: cuda.abi.Stream, _: Params, _: Params) callconv(.c) cuda.abi.Result {
++            tag = @intFromPtr(f.?);
++            smem = shared;
++            return 0;
++        }
++    };
++    var drv: cuda.Driver = undefined;
++    drv.api.cuLaunchKernel = Mock.launch;
++    var fns: dense.Functions = undefined;
++    var original: Rot.Table = undefined;
++    var paired: Rot.Table = undefined;
++    for (&original, &paired, 0..) |*a, *b, ki| for (a, b, 0..) |*one, *two, ci| {
++        one.* = .{ .d = &drv, .handle = @ptrFromInt(100 + ki * 10 + ci) };
++        two.* = .{ .d = &drv, .handle = @ptrFromInt(200 + ki * 10 + ci) };
++    };
++    const ops: dense.Ops = .{ .f = &fns, .s = .{ .d = &drv, .handle = null } };
++    const ro = try rotOut(&.{0}, 0x10000, 0x20000, 1024);
++    var tab = std.mem.zeroes(dense.LinTable);
++    tab.n = 1;
++    tab.s[0].K = 4096;
++    tab.s[0].N = 1024;
++    tab.s[0].SK = 8;
++    for ([_]bool{ false, true }) |enabled| {
++        fns.rot = .{ .lanes = original, .paired = if (enabled) paired else null };
++        for (rot_cfgs, 0..) |cfg, ci| {
++            tab.s[0].wk = @intCast(cfg[0]);
++            for (dense3_k2s, 0..) |k2, ki| for (1..dense.rows_max + 1) |m| {
++                try ops.lanesRotLinear(tab, ro, .bf16, m, 64, k2, cfg[0], cfg[1], false);
++                const base: usize = if (enabled and m >= 17 and m <= 64) 200 else 100;
++                try t.expectEqual(base + ki * 10 + ci, Mock.tag);
++                try t.expectEqual(cfg[0] * @min(m, 8) * 128 * 4, Mock.smem);
++            };
++        }
++        for ([_]usize{ 0, dense.rows_max + 1 }) |m| {
++            try t.expectError(error.Shape, ops.lanesRotLinear(tab, ro, .bf16, m, 64, 10, 8, 1, false));
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index e74ab1e8539f3b0c6800a3b9970ca6503329099c..f7f81466a00e3f6314fa60652e85b3a618167c05 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -103,7 +103,7 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").experts(try dk.exl3.Functions.resolve(m[0], m[1], m[2], m[3], m[19], m[24], m[26], m[28], optin));
+     @import("catalog_geometry.zig").dense(try dk.dense.Functions.resolve(m[4], m[5], m[6]));
+     @import("catalog_geometry.zig").denseM8(try dk.dense.M8.resolve(m[6]));
+-    @import("catalog_geometry.zig").rot(try dk.dense.Rot.resolve(m[6]));
++    @import("catalog_geometry.zig").rot(try dk.dense.Rot.resolve(m[6], true));
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true }));
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
+     @import("catalog_geometry.zig").attnRot(try dk.attn_rot.Rot.resolve(m[7], 262144));
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 584a367de1f0a327dafc98992aa57de7be2cb988..9b536b0bb8eb1ec9e46e8a821d7a334d08da1411 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -130,9 +130,10 @@ pub fn denseM8(f: dk.dense.M8) void {
+     for (f.lanes) |fun| note(fun, dk.dense.m8_threads, dk.dense.m8_max_smem, 1);
+ }
+ pub fn rot(f: dk.dense.Rot) void {
+-    for (f.lanes) |row| for (row, 0..) |fun, i| {
++    for (f.lanes, 0..) |row, ki| for (row, 0..) |fun, i| {
+         const wk = dk.dense.rot_cfgs[i][0];
+         note(fun, wk * 32, wk * 4096, 1);
++        if (f.paired) |pair| note(pair[ki][i], wk * 32, wk * 4096, 1);
+     };
+ }
+ pub fn attnRot(f: dk.attn_rot.Rot) void {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 2ecd5f65570333f8ffbff52624109603ef021074..055b1bb4b1c669e45fee082a869554be407dec7d 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 144, 73, 39, 60 }, counts);
++    try t.expectEqual([4]usize{ 145, 73, 39, 60 }, counts);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_PF_PHASE_PROFILE").kind);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_ENGRAM_OWN_PF").kind);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 91680d06d17addf4efc4fcdc5fbc798f9273d41f..9d01d2f09ab29b84d512eb46418fff87a8a510c7 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -169,7 +169,10 @@ pub const Kernels = struct {
+         };
+         // TF_DSV41_ROT_FOLD: each bit's instances resolved only when set (an older image still loads)
+         const fold = try dense.rotFoldMask(env("TF_DSV41_ROT_FOLD"));
+-        if (fold & 1 != 0) k.dense.rot = try dense.Rot.resolve(k.mods[6]); // bit 0: dense3's rotated-output linears
++        if (fold & 1 != 0) {
++            const paired = try @import("sys").environment.read(bool, "TF_DSV41_LIN2_ROT", false);
++            k.dense.rot = try dense.Rot.resolve(k.mods[6], paired);
++        }
+         if (fold & 2 != 0) k.ops.attn_rot = try attn_rot.Rot.resolve(k.mods[7], optin); // bit 1: the folded merge
+         if (try @import("sys").environment.value(bool, "TF_DSV41_DENSE3_MINB4", env("TF_DSV41_DENSE3_MINB4"), false))
+             k.dense.lanes_m8 = try dense.M8.resolve(k.mods[6]);
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index e606d2b2abd1e1f1ca939182c2c74f511eb0124d..5f7b38887e59828cbc373d8c253e4f45f339945f 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -42,6 +42,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_LIN2", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "1", "on", "lanes", "linear" }, .word_values = &.{ 0, 0, 1, 1, 2, 3 }, .fold = true, .trim = " \t\r\n", .forms = "0 or off or 1 or on or lanes or linear" },
+             .{ .name = "TF_DSV41_LIN2_PF", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_LIN2_CLUSTER", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
++            .{ .name = "TF_DSV41_LIN2_ROT", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1 (default 0)" },
+             .{ .name = "TF_DSV41_LIN2_WK", .scope = .dsv41, .kind = .u32, .only = &.{ 4, 8 }, .trim = " \t\r\n", .forms = "a whole count 4 / 8 (default both)" },
+             .{ .name = "TF_DSV41_L2PF", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "none", "false", "1", "on", "true", "bulk" }, .word_values = &.{ 0, 0, 0, 0, 1, 1, 1, 1 }, .fold = true, .trim = " \t", .forms = "0 or off or none or false or 1 or on or true or bulk" },
+             .{ .name = "TF_DSV41_L2PF_ROWS", .scope = .dsv41, .kind = .u32, .trim = " \t", .forms = "a whole count 0..4294967295 (default 16)" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index b5a89c91639f37ef8458fb80f0e75cfc9ab306ca..4bb5c4c2e4407a4a3696c4d979f4aefa1af784a8 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -61,6 +61,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_LIN2", "0" },
+         .{ "TF_DSV41_LIN2_PF", "1" },
+         .{ "TF_DSV41_LIN2_CLUSTER", "1" },
++        .{ "TF_DSV41_LIN2_ROT", "1" },
+         .{ "TF_DSV41_LIN2_WK", "4" },
+         .{ "TF_DSV41_L2PF", "0" },
+         .{ "TF_DSV41_L2PF_ROWS", "1" },
+diff --git a/zig/tests/cuda/deepseek_v41/rot_fold_check.zig b/zig/tests/cuda/deepseek_v41/rot_fold_check.zig
+index a1e6c81a2c7ffec9c122b69a221c570d28e896c3..b07c122dd2ef8cd0644a7814e3ea9fc23505a7e0 100644
+--- a/zig/tests/cuda/deepseek_v41/rot_fold_check.zig
++++ b/zig/tests/cuda/deepseek_v41/rot_fold_check.zig
+@@ -50,6 +50,7 @@ const Case = struct { k: usize, ns: []const usize, k2s: []const u32, hot: bool =
+
+ const cases = [_]Case{
+     .{ .k = 4096, .ns = &.{ 1024, 1024, 1024, 1024 }, .k2s = &.{ 10, 10, 12, 8 } }, // the served wo_a: SK 8, WK 4
++    .{ .k = 4096, .ns = &.{ 1024, 1024 }, .k2s = &.{ 16, 16 } },
+     .{ .k = 4096, .ns = &.{ 1024, 1024, 1024, 1024 }, .k2s = &.{ 10, 10, 12, 8 }, .hot = true },
+     .{ .k = 512, .ns = &.{ 256, 384, 128 }, .k2s = &.{ 6, 4, 6 } }, // SK 1, WK 4
+     .{ .k = 1024, .ns = &.{ 8192, 1024 }, .k2s = &.{ 10, 10 } }, // an 8-warp launch with a 4-warp split segment
+@@ -146,7 +147,7 @@ fn runCase(gpu: Gpu, o: dense.Ops, stream: cuda.Stream, rng: *Rng, c: Case, rows
+
+ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8) !void {
+     var rows_buf: [32]usize = undefined;
+-    var rows: []const usize = &.{ 1, 3, 8, 9, 16, 17, 32, 33, 64 };
++    var rows: []const usize = &.{ 1, 3, 8, 9, 16, 17, 20, 31, 32, 33, 40, 48, 49, 63, 64 };
+     if (rows_arg) |r| {
+         var it = std.mem.tokenizeScalar(u8, r, ',');
+         var n: usize = 0;
+@@ -162,10 +163,12 @@ pub fn run(gpu: Gpu, k: *const dsv41.Kernels, rows_arg: ?[]const u8) !void {
+     // H's launches never take lin2's variants here; the fold's instances from the same dense3 image
+     var f = k.dense;
+     f.lin2 = null;
+-    f.rot = try dense.Rot.resolve(k.mods[6]);
+     const o: dense.Ops = .{ .f = &f, .s = stream };
+-    var rng: Rng = .{ .s = 0x9e3779b97f4a7c15 };
+     var total: usize = 0;
+-    for (cases) |c| total += try runCase(gpu, o, stream, &rng, c, rows);
++    for ([_]bool{ false, true }) |paired| {
++        f.rot = try dense.Rot.resolve(k.mods[6], paired);
++        var rng: Rng = .{ .s = 0x9e3779b97f4a7c15 };
++        for (cases) |c| total += try runCase(gpu, o, stream, &rng, c, rows);
++    }
+     check.pass("rot-fold: {d} launches' L.oa and L.wo_b.xh equal to lanes_linear + seg_rot_in byte for byte", .{total});
+ }

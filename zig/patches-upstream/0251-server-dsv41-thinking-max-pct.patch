@@ -1,0 +1,352 @@
+From 35497dee487d90ad8dd8c983febc6707459fef72 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sat, 26 Dec 2026 07:35:12 -0500
+Subject: [PATCH] server: cap default DeepSeek thinking by effective reply
+ length
+
+Read TF_DSV41_THINKING_MAX_PCT only for deepseek_v41 and keep zero
+disabled. Use wide integer arithmetic after tool limits and context
+clamping. Preserve integer client overrides, the existing close
+sequence and the lane room guard. Disclose the opt-in at startup.
+---
+ docs/api.md                                   | 10 +++-
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ .../deepseek_v41/env_validate_test.zig        |  2 +-
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ zig/src/server/chat.zig                       | 22 ++++----
+ zig/src/server/cli.zig                        |  2 +-
+ zig/src/server/cli_capabilities.zig           |  2 +-
+ zig/src/server/serve.zig                      |  6 ++
+ zig/src/server/server_config.zig              |  1 +
+ zig/src/server/thinking_pct.zig               | 56 +++++++++++++++++++
+ zig/src/server/thinking_request_test.zig      | 32 ++++++++++-
+ zig/src/server/witness_parts.zig              |  4 ++
+ 13 files changed, 124 insertions(+), 16 deletions(-)
+ create mode 100644 zig/src/server/thinking_pct.zig
+
+diff --git a/docs/api.md b/docs/api.md
+index 61e6cb35fb104ed8b817fb4c05e5f3a5dc62a45b..b0522c278a77955f861c516cd975f89ccf77ffd2 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1260,7 +1260,15 @@ count, so serial and drafted decoding use the same cut. The MLX engine forces th
+ the engine at the cut and decodes on from the reply, as for a required tool call. Flash Next forces it inside its
+ GPU-side rounds, on one Mac and in speed-up mode.
+
+-With both the native request field and `--thinking-budget` absent or 0, no budget cut occurs. `max_tokens` still caps
++DeepSeek V4.1 servers can set `TF_DSV41_THINKING_MAX_PCT` to 1..95. This changes generated replies.
++With thinking enabled and `thinking_budget` absent or null, the server limits the budget to
++`floor(effective_max_tokens * percent / 100)`, preserving tighter effort, global or tool limits.
++It uses the context-clamped reply quota including any thinking reserve. A zero result forces the first
++token to start the close, except that a single-token reply has no interior cut. An integer client budget
++bypasses the percentage, including zero, which keeps the usual effort or global default. Zero or unset
++on the server disables this policy.
++
++Without any configured or requested budget, no budget cut occurs. `max_tokens` still caps
+ the whole reply, including forced close tokens: a native budget equal to it can emit only the first close token in the
+ last slot before finishing `length`, while a larger native budget does not cut before the same length finish. Thus an
+ equal or larger budget does not reserve answer tokens. The Anthropic `thinking.budget_tokens` field instead must be
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 5e1b28554d8649918a5a140ed7d3a6d5381f9d5f..00785173c5d2c0c20d194e723212db68b5deafe0 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -663,6 +663,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_STREAM_RB` | tool, test | other |
+ | `TF_DSV41_SYNC_EACH` | tool, test | other |
+ | `TF_DSV41_TAIL_JOIN` | tool, test | other |
++| `TF_DSV41_THINKING_MAX_PCT` | release, tool, test | other |
+ | `TF_DSV41_TOKEN_CACHE` | release, tool, test | other |
+ | `TF_DSV41_TOOL_GRAMMAR` | release, tool, test | other |
+ | `TF_DSV41_TRACE_TOKENS` | tool, test | writes-content |
+diff --git a/docs/environment.md b/docs/environment.md
+index c9a260c009fc01a7a81e9584e1ccfff6ea16d37c..87dbd1600e74468a6c1fe858abe62b325944f150 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -892,6 +892,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_STREAM_LAZY` | 0 or 1 |
+ | `TF_DSV41_SYNC_EACH` | 0 or 1 |
+ | `TF_DSV41_TAIL_JOIN` | 0 or 1 |
++| `TF_DSV41_THINKING_MAX_PCT` | 0..95 (default 0, disabled). A thinking request without an integer thinking_budget gets at most this percentage of its effective reply quota before forced close. Tighter effort and tool limits still apply. This can change the reply. |
+ | `TF_DSV41_TOOL_GRAMMAR` | 0 or 1 (ignored while TENSORFOLD_TOOL_GRAMMAR is set) |
+ | `TF_DSV41_VISION_ADDR` | IPv4 or localhost host:port of the DeepSeek-V4.1 vision encoder sidecar |
+ | `TF_DSV41_VISION_MAX_IMAGES` | 1..100 max images per request (default 50, or --vision-max-images) |
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 055b1bb4b1c669e45fee082a869554be407dec7d..bb7d9e1c49f30a2e73960c39d43bc54bab8209a5 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 145, 73, 39, 60 }, counts);
++    try t.expectEqual([4]usize{ 145, 74, 39, 60 }, counts);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_PF_PHASE_PROFILE").kind);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_ENGRAM_OWN_PF").kind);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index f0f4019bf27de71aa4dd77aabd1f590ac21a51ff..aefc05ce5b1d1734bae2dced5fee2a14d9baa538 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -98,6 +98,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_SCHEMA_PROMPT", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SEARCH_FIRST", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (new keys first on the side stream, the query on the main one; needs TF_DSV41_BRANCHES=1; default 0)" },
+     .{ .name = "TF_DSV41_TOKEN_CACHE", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_THINKING_MAX_PCT", .scope = .dsv41, .kind = .u32, .max = 95, .trim = " \t", .forms = "a whole percent 0..95 (default 0 disables the cap)" },
+     .{ .name = "TF_DSV41_TOOL_GRAMMAR", .scope = .dsv41, .kind = .flag, .trim = " ", .alias_of = "TENSORFOLD_TOOL_GRAMMAR", .forms = "0 or 1 (ignored while TENSORFOLD_TOOL_GRAMMAR is set)" },
+     .{ .name = "TF_DSV41_PIECE_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SHORT_JOIN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1: a round's short prompts of several chats are read in one program, each row by the kernels it gets alone)" },
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index a1733e184e0d9a46eefb59c420db42f77ef755a5..b066fc171ce42bf92a752a08458ef6fdf2b4497f 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -331,10 +331,7 @@ pub const Prepared = struct {
+     deadline_ns: ?i96 = null, // "deadline_s": the server ends the reply there itself (finish_reason "deadline")
+ };
+
+-/// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
+-/// The reasoning budget of a request without an explicit thinking_budget: its requested effort's
+-/// (--thinking-budget-low/-medium), else --thinking-budget. An explicit thinking_budget (including 0)
+-/// takes precedence and is not overridden by per-effort defaults.
++/// Positive explicit budgets win. Zero inherits the effort or global default.
+ fn resolveThinkingBudget(config: anytype, budget_field: ?Value, requested_effort: ?[]const u8) error{InvalidBudget}!u32 {
+     if (budget_field) |bf| {
+         if (bf != .null) {
+@@ -388,6 +385,7 @@ test "effortBudget and resolveThinkingBudget: zero inherits effort/global defaul
+     try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, tf.raw_effort));
+ }
+
++/// Render the input and run every check that can refuse it before reaching the client or engine.
+ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Prepared {
+     const a = cx.a;
+     var input = initial;
+@@ -527,18 +525,20 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+         const requested_effort = input.requested_effort orelse asked orelse srv.config.reasoning_effort;
+         const budget: u32 = resolveThinkingBudget(srv.config, budget_field, requested_effort) catch
+             return cx.refuse("thinking_budget must be an integer from 0 to 4294967295, or null");
+-        if (budget > 0 and !srv.info.capability(.thinking_budget))
+-            return cx.refuse("thinking_budget is not supported by this native engine");
++        request.think_budget = budget;
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+         request.loop_stop = request.loop_guard and srv.config.loop_stop;
+-        if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
+-            if (budget > 0) request.think_budget = budget;
+-            request.think_close = srv.think_close;
+-            request.think_end = srv.think_close_end;
+-        }
+         @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
+         // The answer quota is separate only on engines that enforce it.
+         if (srv.info.capability(.answer_limit)) @import("thinking_reserve.zig").apply(&request, srv.config.thinking_reserve, if (window > 0) window - n else std.math.maxInt(u32), srv.think_close_end);
++        const cut = @import("thinking_pct.zig").budget(request.think_budget, srv.config.thinking_max_pct, thinking, budget_field, request.max_tokens);
++        if ((budget > 0 or cut > 0) and !srv.info.capability(.thinking_budget))
++            return cx.refuse("thinking_budget is not supported by this native engine");
++        request.think_budget = if (srv.think_close.len > 0) cut else 0;
++        if (request.think_budget > 0 or request.loop_guard) {
++            request.think_close = srv.think_close;
++            request.think_end = srv.think_close_end;
++        }
+     }
+     request.logprobs = input.logprobs;
+     request.prompt_logprobs = input.promptRows();
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index 4156dfedcfda721366f4a4a50d2c7d465eb45162..582de12c6e96b6646b110bfe777eead4827deb0e 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -192,7 +192,7 @@ pub const flags = [_]Flag{
+ } ++ @import("cli_gpu_flags.zig").flags ++ @import("cli_remote.zig").flags(Flag, served("--mcdma-produce"));
+
+ /// The variables this binary honours as the Python engine does, then the CUDA build's or the Metal build's.
+-pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_BETWEEN", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_CACHE_WHY", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_RANK_SECRET_FILE", "TF_LOOP_ADAPTER", "TF_HC_CASCADE_ADAPTER", "TF_HC_CASCADE_PHASE_GATED", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_EDIT_CACHE", "TF_SUFFIX_VOTE", "TF_INDEXED_SUFFIX", "TF_ADAPTIVE_DEPTH", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_VULKAN_FINITE_LOGITS_SG", "TF_VULKAN_PLE_SHUFFLE", "TF_QWEN4_DFLASH_SHARED_2", "TF_QWEN4_PREFILL_INVARIANT", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX" } ++
++pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_BETWEEN", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_CACHE_WHY", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_DSV41_THINKING_MAX_PCT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_RANK_SECRET_FILE", "TF_LOOP_ADAPTER", "TF_HC_CASCADE_ADAPTER", "TF_HC_CASCADE_PHASE_GATED", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_EDIT_CACHE", "TF_SUFFIX_VOTE", "TF_INDEXED_SUFFIX", "TF_ADAPTIVE_DEPTH", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_VULKAN_FINITE_LOGITS_SG", "TF_VULKAN_PLE_SHUFFLE", "TF_QWEN4_DFLASH_SHARED_2", "TF_QWEN4_PREFILL_INVARIANT", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX" } ++
+     (if (cuda_build) [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", "TENSORFOLD_P2P_DIAGNOSTICS", "TENSORFOLD_P2P_PROBE", "TF_QWEN4_PROFILE" } else [_][]const u8{}) ++
+     (if (builtin.os.tag == .macos) [_][]const u8{ "TF_Q27_PROFILE", "TF_QWEN4_PROFILE", "TF_QWEN4_METAL_PROJECTION" } else [_][]const u8{});
+ pub const Args = @import("cli_args.zig").Args;
+diff --git a/zig/src/server/cli_capabilities.zig b/zig/src/server/cli_capabilities.zig
+index b5d7f0d5237e32abdd1241c31db970d8f3f972ad..49ff3812e033e694781ce3e47b0c7cb2e25010ea 100644
+--- a/zig/src/server/cli_capabilities.zig
++++ b/zig/src/server/cli_capabilities.zig
+@@ -113,7 +113,7 @@ test "capability audit: environment declares every variable serve reads" {
+         if (r.scope != .common) continue;
+         try std.testing.expect(declaredEnv(r.name));
+     }
+-    const direct = [_][]const u8{ "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK" };
++    const direct = [_][]const u8{ "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_DSV41_THINKING_MAX_PCT", "TF_SLIDE_TAKE_OUT_CHECK" };
+     for (direct) |name| try std.testing.expect(declaredEnv(name));
+ }
+
+diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
+index ac935ae5bccd6db9985fe70c4b1fd6396ab3af31..ead5e7805d08e45e0e1ffd340b5f73cc0a133fc7 100644
+--- a/zig/src/server/serve.zig
++++ b/zig/src/server/serve.zig
+@@ -220,6 +220,10 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+         .thinking_budget = args.thinking_budget,
+         .thinking_budget_low = args.thinking_budget_low,
+         .thinking_budget_medium = args.thinking_budget_medium,
++        .thinking_max_pct = @import("thinking_pct.zig").setting(s.model_type, env(s, "TF_DSV41_THINKING_MAX_PCT")) catch {
++            log.line("TF_DSV41_THINKING_MAX_PCT must be a whole percent from 0 to 95", .{});
++            return 1;
++        },
+         .thinking_reserve = args.thinking_reserve,
+         .loop_guard = args.loop_guard or args.loop_guard_stop,
+         .loop_stop = args.loop_guard_stop,
+@@ -353,6 +357,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+     }
+     log.line("{f}", .{@import("request_limits.zig").Limits.of(srv.info, srv.config.default_max_tokens)}); // /v1/models
+     const reserved = args.thinking_reserve > 0 and srv.info.capability(.answer_limit);
++    if (config.thinking_max_pct > 0)
++        log.line("DeepSeek thinking cap: {d}% of the effective reply limit unless thinking_budget is supplied", .{config.thinking_max_pct});
+     if (args.thinking_reserve > 0 and !srv.info.capability(.answer_limit)) log.line("--thinking-reserve is not applied: this engine cannot limit the answer apart from the reasoning", .{});
+     if (args.thinking and srv.info.capability(.reasoning) and std.mem.indexOf(u8, s.text.templateSource(), "enable_thinking") != null)
+         log.line("thinking on (the chat template's default): replies reason in reasoning_content before the answer in content, and max_tokens {s}. --no-thinking turns it off; a request can send chat_template_kwargs {{\"enable_thinking\": false}}", .{if (reserved) "limits the answer, the reasoning taking up to --thinking-reserve tokens more" else "counts both"});
+diff --git a/zig/src/server/server_config.zig b/zig/src/server/server_config.zig
+index 8bdd97c43280f7238c3d85250dfb12c022fc3ecd..2d40834206feddb1c6491c9ba4f7b563a901ad46 100644
+--- a/zig/src/server/server_config.zig
++++ b/zig/src/server/server_config.zig
+@@ -33,6 +33,7 @@ pub const Config = struct {
+     thinking_budget: i64 = 0,
+     thinking_budget_low: i64 = 0, // --thinking-budget-low: minimal/low effort without thinking_budget
+     thinking_budget_medium: i64 = 0, // --thinking-budget-medium: medium effort without thinking_budget
++    thinking_max_pct: u32 = 0, // DeepSeek V4.1 only, disabled at zero
+     /// With thinking on, reply tokens the reasoning may use beyond the request's max_tokens (0: none).
+     thinking_reserve: i64 = 0,
+     loop_guard: bool = false,
+diff --git a/zig/src/server/thinking_pct.zig b/zig/src/server/thinking_pct.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f1a98885fdacf8dfa1272ee79463875ea5bc693
+--- /dev/null
++++ b/zig/src/server/thinking_pct.zig
+@@ -0,0 +1,56 @@
++//! Optional DeepSeek V4.1 reasoning limit, applied after the server has computed the actual reply quota.
++const std = @import("std");
++const Value = @import("json").Value;
++
++pub fn setting(model_type: []const u8, raw: ?[]const u8) !u32 {
++    if (!std.mem.eql(u8, model_type, "deepseek_v41")) return 0;
++    return @import("sys").environment.value(u32, "TF_DSV41_THINKING_MAX_PCT", raw, 0);
++}
++
++pub fn budget(current: u32, pct: u32, thinking: bool, field: ?Value, max_tokens: u32) u32 {
++    if (pct == 0 or !thinking) return current;
++    // Explicit zero inherits the existing effort/global setting. Omitted and null have no override.
++    if (field) |v| if (v != .null) return current;
++    if (max_tokens <= 1) return 0;
++    // Zero disables the lane budget. A cut at position one replaces the first token, allowing zero reasoning.
++    const limit: u32 = @intCast(@max(1, @as(u64, max_tokens) * pct / 100));
++    return if (current == 0) limit else @min(current, limit);
++}
++
++test "thinking percentage is opt-in, family scoped and bounded" {
++    const t = std.testing;
++    try t.expectEqual(@as(u32, 0), try setting("deepseek_v41", null));
++    try t.expectEqual(@as(u32, 0), try setting("deepseek_v41", "0"));
++    try t.expectEqual(@as(u32, 0), try setting("deepseek_v4", "50"));
++    try t.expectEqual(@as(u32, 95), try setting("deepseek_v41", "95"));
++    for ([_][]const u8{ "96", "100", "-1", "3.5", "4294967296" }) |raw| {
++        try t.expectError(error.InvalidEnvironment, setting("deepseek_v41", raw));
++    }
++}
++
++test "thinking percentage tightens defaults only for thinking requests without a client budget" {
++    const t = std.testing;
++    try t.expectEqual(@as(u32, 0), budget(0, 0, true, null, 16384));
++    try t.expectEqual(@as(u32, 9000), budget(9000, 0, true, null, 16384));
++    try t.expectEqual(@as(u32, 8192), budget(0, 50, true, null, 16384));
++    try t.expectEqual(@as(u32, 131072), budget(0, 50, true, null, 262144));
++    try t.expectEqual(@as(u32, 8192), budget(20000, 50, true, .null, 16385));
++    try t.expectEqual(@as(u32, 4096), budget(4096, 50, true, null, 16384));
++    try t.expectEqual(@as(u32, 12000), budget(12000, 50, true, .{ .int = "12000" }, 16384));
++    try t.expectEqual(@as(u32, 8), budget(8, 50, true, .{ .int = "8" }, 16384));
++    try t.expectEqual(@as(u32, 12000), budget(12000, 50, true, .{ .int = "0" }, 16384));
++    try t.expectEqual(@as(u32, 0), budget(0, 50, false, null, 16384));
++    try t.expectEqual(@as(u32, 12000), budget(12000, 50, false, null, 16384));
++}
++
++test "the percentage cut stays inside tiny replies and uses wide arithmetic" {
++    const t = std.testing;
++    try t.expectEqual(@as(u32, 0), budget(100, 95, true, null, 1));
++    try t.expectEqual(@as(u32, 1), budget(0, 1, true, null, 2));
++    try t.expectEqual(@as(u32, 4080218930), budget(0, 95, true, null, std.math.maxInt(u32)));
++    for (1..96) |pct| for (2..129) |m| {
++        const n = budget(0, @intCast(pct), true, null, @intCast(m));
++        try t.expect(n > 0 and n < m);
++        try t.expectEqual(@max(1, m * pct / 100), n);
++    };
++}
+diff --git a/zig/src/server/thinking_request_test.zig b/zig/src/server/thinking_request_test.zig
+index 5f3886efbfa301d1cfbee369a3f02b797fd747ff..935fd3399ac2ff1d90a5f49096201157134f1cc0 100644
+--- a/zig/src/server/thinking_request_test.zig
++++ b/zig/src/server/thinking_request_test.zig
+@@ -13,6 +13,8 @@ const Allocator = std.mem.Allocator;
+ const Script = struct {
+     seen: bool = false,
+     budget: u32 = 0,
++    limit: u32 = 0,
++    close_len: usize = 0,
+     prompt: [4096]u32 = undefined,
+     count: usize = 0,
+     emit: []const u32 = &.{2},
+@@ -28,6 +30,8 @@ const Script = struct {
+         const s: *Script = @ptrCast(@alignCast(ctx));
+         s.seen = true;
+         s.budget = request.think_budget;
++        s.limit = request.max_tokens;
++        s.close_len = request.think_close.len;
+         s.count = request.prompt.len;
+         @memcpy(s.prompt[0..s.count], request.prompt);
+         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+@@ -298,7 +302,11 @@ fn checkpoint(source: []const u8, config: []const u8, kind: []const u8, expected
+
+ /// One chat request with `extra` fields through `openai.run`, answered by the script: the whole JSON reply.
+ fn post(srv: *Server, a: Allocator, script: *Script, extra: []const u8) !json.Value {
+-    const body = (try json.parse(a, try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"H\"}}],\"max_tokens\":2,\"return_token_ids\":true{s}}}", .{extra}))).ok;
++    return postWithLimit(srv, a, script, extra, 2);
++}
++
++fn postWithLimit(srv: *Server, a: Allocator, script: *Script, extra: []const u8, max_tokens: u32) !json.Value {
++    const body = (try json.parse(a, try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"H\"}}],\"max_tokens\":{d},\"return_token_ids\":true{s}}}", .{ max_tokens, extra }))).ok;
+     var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
+     var response: Reply = .{ .a = a };
+     script.seen = false;
+@@ -539,6 +547,28 @@ test "thinking request: numeric DeepSeek effort reaches chat, Responses and Mess
+     try t.expectEqual(@as(u32, 96), script.budget);
+     try t.expectEqualSlices(u32, ids, script.prompt[0..script.count]);
+     const chat = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"H\"}],\"max_tokens\":2,";
++    srv.config.thinking_max_pct = 50;
++    srv.config.thinking_budget = 0;
++    const high = ",\"reasoning_effort\":37";
++    _ = try postWithLimit(srv, a, &script, high, 16384);
++    try t.expectEqual(@as(u32, 8192), script.budget);
++    try t.expect(script.close_len != 0);
++    _ = try postWithLimit(srv, a, &script, high ++ ",\"thinking_budget\":12000", 16384);
++    try t.expectEqual(@as(u32, 12000), script.budget);
++    _ = try postWithLimit(srv, a, &script, high ++ ",\"thinking_budget\":0", 16384);
++    try t.expectEqual(@as(u32, 0), script.budget);
++    _ = try postWithLimit(srv, a, &script, off, 16384);
++    try t.expectEqual(@as(u32, 0), script.budget);
++    srv.config.thinking_budget = 256;
++    _ = try postWithLimit(srv, a, &script, high, 16384);
++    try t.expectEqual(@as(u32, 256), script.budget);
++    srv.config.thinking_budget = 0;
++    srv.config.clamp_max_tokens = true;
++    _ = try postWithLimit(srv, a, &script, high, 262144);
++    try t.expect(script.limit < 262144 and script.limit > 16384);
++    try t.expectEqual(script.limit / 2, script.budget);
++    srv.config.thinking_max_pct = 0;
++    srv.config.clamp_max_tokens = false;
+     for ([_][]const u8{ "0", "-1", "101", "37.5", "37.0", "true", "false", "\"0\"", "\"101\"", "\"037\"", "\"+37\"", "\" 37\"", "\"3_7\"", "\"ultra\"" }) |bad| {
+         const routes = [_]struct { []const u8, []const u8, []const u8 }{
+             .{ "/v1/chat/completions", chat ++ "\"reasoning_effort\":", "}" },
+diff --git a/zig/src/server/witness_parts.zig b/zig/src/server/witness_parts.zig
+index cbe9de9962fa37c61557e33f2fa47f88d0c3850d..eb8bf3951ec6fed22bd69634cd5b5cacbf7ac2f4 100644
+--- a/zig/src/server/witness_parts.zig
++++ b/zig/src/server/witness_parts.zig
+@@ -144,6 +144,10 @@ pub fn preparation(a: Allocator, config: Config, text: model_text.Text) ![32]u8
+         field(&h, "thinking_budget_low");
+         field(&h, try std.fmt.bufPrint(&buf, "{d}", .{config.thinking_budget_low}));
+     }
++    if (config.thinking_max_pct > 0) {
++        field(&h, "thinking_max_pct");
++        field(&h, try std.fmt.bufPrint(&buf, "{d}", .{config.thinking_max_pct}));
++    }
+     if (config.thinking_budget_medium > 0) {
+         field(&h, "thinking_budget_medium");
+         field(&h, try std.fmt.bufPrint(&buf, "{d}", .{config.thinking_budget_medium}));

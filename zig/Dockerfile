@@ -123,13 +123,23 @@ EOF
 
 # Keep both Zig caches outside the image and serialize writers on a shared builder.
 ARG SM=121
+ARG TOOLKIT_STAGE
+ARG TF_CUDA_SM121A_MXFP8=0
 RUN --mount=type=cache,id=dsv41-global-${ZIG_VERSION}-sm${SM}${CUDA_TOOLKIT_TAG},target=/root/.cache/zig,sharing=locked \
     --mount=type=cache,id=dsv41-local-${ZIG_VERSION}-sm${SM}${CUDA_TOOLKIT_TAG},target=/tensorfold/.zig-cache,sharing=locked <<'EOF'
     set -eu
     mkdir -p /opt/tensorfold/share/doc/tensorfold /opt/tensorfold/lib
     /usr/local/cuda/bin/nvcc -fatbin -O3 -std=c++17 "-gencode=arch=compute_${SM},code=sm_${SM}" \
         -o /opt/tensorfold/share/tp_mailbox.fatbin zig/src/fabric/tp/mailbox.cu
-    /opt/zig/zig build dsv41-serve \
+    set --
+    case "$TF_CUDA_SM121A_MXFP8" in
+        0) ;;
+        1) test "$TOOLKIT_STAGE" = cuda135
+           test "$SM" = 121
+           set -- -Ddsv41-mxfp8=true ;;
+        *) echo "TF_CUDA_SM121A_MXFP8 must be 0 or 1" >&2; exit 1 ;;
+    esac
+    /opt/zig/zig build dsv41-serve "$@" \
         -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc \
         -Dtp-fatbin=/opt/tensorfold/share/tp_mailbox.fatbin "-Dsm=${SM}" \
         -Doptimize=ReleaseFast --prefix /opt/tensorfold -j4

@@ -58,6 +58,35 @@ class Profiles(unittest.TestCase):
         return self.bash("-euc", 'source scripts/config.sh; check_session_fairness; check_prefill_rows; '
                          'dsv41_engine_env args; printf "%s\n" "${args[@]}"', **env).splitlines()
 
+    def test_v140_runtime_opt_ins(self):
+        defaults = dict(DS_HEAD2_MAX_ROWS="16", LIN2_ROT="0", THINKING_MAX_PCT="0")
+        for profile in ("turbo", "quality", "rb-quality", "balanced", "strict", "sprint"):
+            args = self.engine(PROFILE=profile)
+            for key, value in defaults.items():
+                prefix = f"TF_DSV41_{key}="
+                self.assertEqual([a for a in args if a.startswith(prefix)], [prefix + value], profile)
+        for prefix in ("", "TF_DSV41_"):
+            for rows, pct in (("20", "1"), ("40", "50"), ("64", "95")):
+                overrides = dict(DS_HEAD2_MAX_ROWS=rows, LIN2_ROT="1", THINKING_MAX_PCT=pct)
+                args = self.engine(**{prefix + k: v for k, v in overrides.items()})
+                for key, value in overrides.items():
+                    self.assertEqual(args.count(f"TF_DSV41_{key}={value}"), 1)
+            for key, bad in {"DS_HEAD2_MAX_ROWS": ("0", "15", "65", "x"),
+                             "LIN2_ROT": ("-1", "2", "yes"),
+                             "THINKING_MAX_PCT": ("-1", "96", "50.5", "abc", "4294967296")}.items():
+                for value in bad:
+                    with self.subTest(key=key, value=value), self.assertRaises(subprocess.CalledProcessError):
+                        self.engine(**{prefix + key: value})
+
+    def test_switch_resets_v140_runtime_overrides_and_keeps_build(self):
+        local = self.root / "scripts/local.sh"
+        build = "CUDA_135=1\nTF_CUDA_SM121A_MXFP8=1\n"
+        runtime = ("DS_HEAD2_MAX_ROWS", "LIN2_ROT", "THINKING_MAX_PCT")
+        local.write_text("PROFILE=sprint\n" + build +
+                         "".join(f"{k}=old\nexport TF_DSV41_{k}=old\n" for k in runtime))
+        self.bash("scripts/switch.sh", "quality", "--no-restart")
+        self.assertEqual(local.read_text(), "PROFILE=quality\n" + build)
+
     def test_quickwins_defaults_and_limits(self):
         defaults = self.engine()
         self.assertIn("TF_DSV41_PF_8K=1", defaults)
@@ -262,13 +291,39 @@ class Profiles(unittest.TestCase):
         selected = self.bash("-euc", cmd, CUDA_135="1")
         self.assertEqual(selected.splitlines()[0], "13.5.79")
         self.assertNotEqual(default.splitlines()[1], selected.splitlines()[1])
-        for bad in (dict(CUDA_135="2"), dict(CUDA_135="1", CUDA_TOOLKIT_TAG="latest")):
+        self.assertEqual(selected, self.bash("-euc", cmd, CUDA_135="1", TF_CUDA_SM121A_MXFP8="0"))
+        mx = dict(CUDA_135="1", TF_CUDA_SM121A_MXFP8="1")
+        built = self.bash("-euc", cmd, **mx)
+        self.assertEqual(built.splitlines()[0], "13.5.79")
+        self.assertNotIn(built.splitlines()[1], (default.splitlines()[1], selected.splitlines()[1]))
+        self.assertFalse(any("MXFP8" in arg for arg in self.engine(**mx)))
+        for bad in (dict(CUDA_135="2"), dict(CUDA_135="1", CUDA_TOOLKIT_TAG="latest"),
+                    dict(TF_CUDA_SM121A_MXFP8="1"), dict(CUDA_135="1", TF_CUDA_SM121A_MXFP8="2")):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.bash("-euc", cmd, **bad)
         self.bash("-euc", "source scripts/config.sh; cuda_driver_ok 595.91.07; cuda_driver_ok 596.1.0")
         for version in ("595.91.06", "594.99.99", "unknown", ""):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.bash("-euc", 'source scripts/config.sh; cuda_driver_ok "$1"', "driver", version)
+
+    def test_mxfp8_build_args(self):
+        prepare = (ROOT / "scripts/prepare.sh").read_text()
+        self.assertIn("toolkit_args+=(--build-arg TF_CUDA_SM121A_MXFP8=1)", prepare)
+        recipe = (ROOT / "zig/Dockerfile").read_text()
+        self.assertIn("ARG TF_CUDA_SM121A_MXFP8=0", recipe)
+        # Exercise only the argument selection, without invoking a builder or a compiler.
+        match = re.search(r'(    set --\n    case "\$TF_CUDA_SM121A_MXFP8" in\n.*?    esac\n)'
+                          r'    /opt/zig/zig build dsv41-serve "\$@"', recipe, re.S)
+        self.assertIsNotNone(match)
+        cmd = match[1] + 'echo "$# $*"'
+        for stage in ("base", "cuda135"):
+            self.assertEqual(self.bash("-euc", cmd, TF_CUDA_SM121A_MXFP8="0", TOOLKIT_STAGE=stage,
+                                       SM="121").strip(), "0")
+        self.assertEqual(self.bash("-euc", cmd, TF_CUDA_SM121A_MXFP8="1", TOOLKIT_STAGE="cuda135",
+                                   SM="121").strip(), "1 -Ddsv41-mxfp8=true")
+        for stage, sm in (("base", "121"), ("cuda135", "120")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.bash("-euc", cmd, TF_CUDA_SM121A_MXFP8="1", TOOLKIT_STAGE=stage, SM=sm)
 
     def test_switch_clears_all_preset_keys(self):
         config = (self.root / "scripts/config.sh").read_text().split('case "$PROFILE" in')[1].split("esac")[0]
