@@ -59,8 +59,15 @@ class Profiles(unittest.TestCase):
                          'dsv41_engine_env args; printf "%s\n" "${args[@]}"', **env).splitlines()
 
     def test_v140_runtime_opt_ins(self):
-        defaults = dict(DS_HEAD2_MAX_ROWS="16", LIN2_ROT="0", THINKING_MAX_PCT="0", GRAPHS_PRIME="0")
-        for profile in ("turbo", "quality", "rb-quality", "balanced", "strict", "sprint"):
+        expected_by_profile = {
+            "turbo": dict(DS_HEAD2_MAX_ROWS="16", LIN2_ROT="1", THINKING_MAX_PCT="0", GRAPHS_PRIME="1"),
+            "quality": dict(DS_HEAD2_MAX_ROWS="40", LIN2_ROT="1", THINKING_MAX_PCT="0", GRAPHS_PRIME="1"),
+            "rb-quality": dict(DS_HEAD2_MAX_ROWS="40", LIN2_ROT="1", THINKING_MAX_PCT="0", GRAPHS_PRIME="1"),
+            "sprint": dict(DS_HEAD2_MAX_ROWS="16", LIN2_ROT="1", THINKING_MAX_PCT="0", GRAPHS_PRIME="0"),
+            "balanced": dict(DS_HEAD2_MAX_ROWS="16", LIN2_ROT="0", THINKING_MAX_PCT="0", GRAPHS_PRIME="0"),
+            "strict": dict(DS_HEAD2_MAX_ROWS="16", LIN2_ROT="0", THINKING_MAX_PCT="0", GRAPHS_PRIME="0"),
+        }
+        for profile, defaults in expected_by_profile.items():
             args = self.engine(PROFILE=profile)
             for key, value in defaults.items():
                 prefix = f"TF_DSV41_{key}="
@@ -82,22 +89,32 @@ class Profiles(unittest.TestCase):
     def test_wave2_defaults_and_precedence(self):
         keys = ("HYBRID_FULL_HISTORY", "ENC_CQSP64", "ENC_CQSP64_START")
         flags = tuple(f"TF_DSV41_{key}=" for key in keys)
-        for profile in ("turbo", "quality", "rb-quality", "balanced", "strict", "sprint"):
+        expected_by_profile = {
+            "turbo": ["TF_DSV41_HYBRID_FULL_HISTORY=1", "TF_DSV41_ENC_CQSP64=2"],
+            "quality": ["TF_DSV41_HYBRID_FULL_HISTORY=1", "TF_DSV41_ENC_CQSP64=2", "TF_DSV41_ENC_CQSP64_START=4"],
+            "rb-quality": ["TF_DSV41_ENC_CQSP64=2", "TF_DSV41_ENC_CQSP64_START=4"],
+            "sprint": ["TF_DSV41_ENC_CQSP64=2"],
+            "balanced": [],
+            "strict": [],
+        }
+        for profile, expected in expected_by_profile.items():
             args = self.engine(PROFILE=profile)
-            self.assertFalse(any(arg.startswith(flags) for arg in args), profile)
-        self.assertEqual(self.engine(), self.engine(HYBRID_FULL_HISTORY="0", TF_DSV41_HYBRID_FULL_HISTORY="1",
-                                                   ENC_CQSP64="0", TF_DSV41_ENC_CQSP64="2", ENC_CQSP64_START="4"))
+            self.assertCountEqual([arg for arg in args if arg.startswith(flags)], expected, profile)
+        self.assertEqual(self.engine(PROFILE="balanced"),
+                         self.engine(PROFILE="balanced", HYBRID_FULL_HISTORY="0", TF_DSV41_HYBRID_FULL_HISTORY="1",
+                                     ENC_CQSP64="0", TF_DSV41_ENC_CQSP64="2", ENC_CQSP64_START="4"))
         for prefix in ("", "TF_DSV41_"):
             for mode, start in (("1", "0"), ("2", "4"), ("2", "19")):
                 overrides = dict(HYBRID_FULL_HISTORY="1", ENC_CQSP64=mode, ENC_CQSP64_START=start)
-                args = self.engine(**{prefix + k: v for k, v in overrides.items()})
+                args = self.engine(PROFILE="balanced", **{prefix + k: v for k, v in overrides.items()})
                 expected = [f"TF_DSV41_{k}={v}" for k, v in overrides.items() if v != "0"]
                 self.assertCountEqual([arg for arg in args if arg.startswith(flags)], expected)
 
     def test_compact_tiles_default_precedence_and_opt_in(self):
         flag = "TF_DSV41_X3LD_COMPACT_TILES"
         for profile in ("turbo", "quality", "rb-quality", "balanced", "strict", "sprint"):
-            for overrides, expected in (({}, "0"), ({flag: "1"}, "1"), ({"X3LD_COMPACT_TILES": "1"}, "1"),
+            base_default = "1" if profile in ("turbo", "quality", "rb-quality", "sprint") else "0"
+            for overrides, expected in (({}, base_default), ({flag: "1"}, "1"), ({"X3LD_COMPACT_TILES": "1"}, "1"),
                                         ({"X3LD_COMPACT_TILES": "0", flag: "1"}, "0")):
                 args = self.engine(PROFILE=profile, **overrides)
                 self.assertEqual([v for v in args if v.startswith(flag + "=")], [flag + "=" + expected], profile)
@@ -164,14 +181,22 @@ class Profiles(unittest.TestCase):
         coalesce = {"sprint": "3", "turbo": "3", "quality": "3", "rb-quality": "15"}
         for profile in ("quality", "rb-quality", "turbo", "sprint"):
             fast = profile in ("turbo", "sprint")
+            is_sprint = profile == "sprint"
             args = self.engine(PROFILE=profile)
             expected = dict(SESSION_MIN="512", ADMIT_COALESCE_MS=coalesce[profile], L2PF_ROWS="32",
                             GRAPHS_MAX=graphs[profile], PF_WS_FLOOR_GIB="3.2" if fast else "1.4",
-                            MHC_PF_FP8_COMM="1" if fast else "0", PF_8K="1", PREFILL_ROWS="8064")
+                            MHC_PF_FP8_COMM="1" if fast else "0",
+                            PREFILL_ROWS="16256" if is_sprint else "8064")
+            if is_sprint:
+                expected["PF_16K"] = "1"
+                expected["PF_16K_MEMORY_OK"] = "1"
+            else:
+                expected["PF_8K"] = "1"
             for key, value in expected.items():
                 name = "TF_DSV41_" + key + "="
                 self.assertEqual([a for a in args if a.startswith(name)], [name + value], profile)
-            self.assertNotIn("TF_DSV41_PF_16K=1", args)
+            if not is_sprint:
+                self.assertNotIn("TF_DSV41_PF_16K=1", args)
             self.assertEqual([a for a in args if a.startswith("TF_DSV41_EXPERT_TOPP=")],
                              ["TF_DSV41_EXPERT_TOPP=0.85"] if fast else [])
             for prefix in ("", "TF_DSV41_"):
