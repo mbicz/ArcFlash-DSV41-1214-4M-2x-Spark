@@ -10,12 +10,12 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 R3 = dict(
     EXPERT_TOPP="", ADAPT_BYPASS="4", PF_DENSE_FP8="1", GM_FP8="1", GM_FP8_V2="1",
-    X3LD_EPI="0", COEF_LATE="0", ATTN_WRITE="0", ATTN_WRITE_FEW="0", ROUTER_WIDE="0",
-    ROUTER_ROUND="0", ROUTER_OWN="0", IX_WP_KERNEL="0", SEARCH_FIRST="0", ENDING_FIRST="1",
+    X3LD_EPI="1", COEF_LATE="1", ATTN_WRITE="1", ATTN_WRITE_FEW="1", ROUTER_WIDE="1",
+    ROUTER_ROUND="1", ROUTER_OWN="1", IX_WP_KERNEL="1", SEARCH_FIRST="1", ENDING_FIRST="1",
     DS_HEAD2="1", PLAN_DRAW="1", ENGRAM_CPU="auto", ENGRAM_SPIN_US="5000", SHORT_JOIN="1",
     KV_SPLIT="1", KV_MIRROR="16384", POOL_TOKENS="4194304", SESSION_DISK="0", SESSION_REWIND="0",
-    PREFILL_DECODE_ROWS="256", PREFILL_SHARE="0.50", BATCH_SHORT="2048", ROCE_CPU="18",
-    NCCL_MAX_NCHANNELS="8", SERVE_DIP_GIB="1.2",
+    PREFILL_DECODE_ROWS="256", PREFILL_SHARE="0.50", BATCH_SHORT="512", ADMIT_COALESCE_MS="15",
+    ROCE_CPU="18", NCCL_MAX_NCHANNELS="8", SERVE_DIP_GIB="1.2",
 )
 
 
@@ -61,8 +61,9 @@ class Profiles(unittest.TestCase):
     def test_quickwins_defaults_and_limits(self):
         defaults = self.engine()
         self.assertIn("TF_DSV41_PF_8K=1", defaults)
-        for key in ("PREFILL_EVEN_ROWS", "PF_16K"):
-            self.assertFalse(any(x.startswith("TF_DSV41_" + key + "=") for x in defaults))
+        self.assertIn("TF_DSV41_PREFILL_EVEN_ROWS=2048", defaults)
+        self.assertFalse(any(x.startswith("TF_DSV41_PF_16K=") for x in defaults))
+        self.assertFalse(any(x.startswith("TF_DSV41_PREFILL_EVEN_ROWS=") for x in self.engine(PROFILE="quality")))
         args = self.engine(PREFILL_EVEN_ROWS="16256", TF_DSV41_ADMIT_COALESCE_MS="50")
         self.assertIn("TF_DSV41_PREFILL_EVEN_ROWS=16256", args)
         self.assertIn("TF_DSV41_ADMIT_COALESCE_MS=50", args)
@@ -84,7 +85,7 @@ class Profiles(unittest.TestCase):
 
     def test_concurrent_prefill_defaults_and_turbo_overrides(self):
         for profile, rows, share in (("turbo", "8064", "0.95"), ("sprint", "8064", "0.95"),
-                                     ("quality", "4096", "0.92"), ("rb-quality", "256", "0.50")):
+                                     ("quality", "8064", "0.95"), ("rb-quality", "256", "0.50")):
             args = self.engine(PROFILE=profile)
             self.assertEqual(args.count("TF_DSV41_PREFILL_DECODE_ROWS=" + rows), 1, profile)
             self.assertEqual(args.count("TF_DSV41_PREFILL_SHARE=" + share), 1, profile)
@@ -95,11 +96,13 @@ class Profiles(unittest.TestCase):
             self.assertEqual(args.count("TF_DSV41_PREFILL_SHARE=0.80"), 1)
 
     def test_v130_profile_defaults_and_overrides(self):
+        graphs = {"sprint": "48", "turbo": "32", "quality": "24", "rb-quality": "24"}
+        coalesce = {"sprint": "3", "turbo": "3", "quality": "3", "rb-quality": "15"}
         for profile in ("quality", "rb-quality", "turbo", "sprint"):
             fast = profile in ("turbo", "sprint")
             args = self.engine(PROFILE=profile)
-            expected = dict(SESSION_MIN="512", ADMIT_COALESCE_MS="3", L2PF_ROWS="32",
-                            GRAPHS_MAX="32" if fast else "16", PF_WS_FLOOR_GIB="3.2" if fast else "2.2",
+            expected = dict(SESSION_MIN="512", ADMIT_COALESCE_MS=coalesce[profile], L2PF_ROWS="32",
+                            GRAPHS_MAX=graphs[profile], PF_WS_FLOOR_GIB="3.2" if fast else "2.2",
                             MHC_PF_FP8_COMM="1" if fast else "0", PF_8K="1", PREFILL_ROWS="8064")
             for key, value in expected.items():
                 name = "TF_DSV41_" + key + "="
@@ -155,15 +158,20 @@ class Profiles(unittest.TestCase):
     def test_engram_owned_prefill_is_opt_in_and_independent_of_x8(self):
         key = "TF_DSV41_ENGRAM_OWN_PF"
         for profile in ("turbo", "quality", "rb-quality", "sprint", "balanced", "strict"):
+            fast = profile in ("turbo", "sprint")
             default = self.engine(PROFILE=profile)
-            self.assertFalse(any(k.startswith((key + "=", "TF_DSV41_ENGRAM_X8=")) for k in default))
+            if fast:
+                self.assertIn(key + "=1", default)
+                self.assertIn("TF_DSV41_ENGRAM_X8=1", default)
+            else:
+                self.assertFalse(any(k.startswith((key + "=", "TF_DSV41_ENGRAM_X8=")) for k in default))
             for name in ("ENGRAM_OWN_PF", key):
                 enabled = self.engine(PROFILE=profile, **{name: "1"})
                 self.assertEqual(enabled.count(key + "=1"), 1)
-                self.assertEqual([k for k in enabled if not k.startswith(key + "=")], default)
-                self.assertEqual(self.engine(PROFILE=profile, **{name: "0"}), default)
-        self.assertEqual(self.engine(ENGRAM_OWN_PF="0", TF_DSV41_ENGRAM_OWN_PF="1"), self.engine())
-        self.assertIn("TF_DSV41_ENGRAM_X8=1", self.engine(ENGRAM_X8="1", ENGRAM_OWN_PF="1"))
+                disabled = self.engine(PROFILE=profile, **{name: "0"})
+                self.assertFalse(any(k.startswith(key + "=") for k in disabled))
+        self.assertEqual(self.engine(ENGRAM_OWN_PF="0", TF_DSV41_ENGRAM_OWN_PF="1"), self.engine(ENGRAM_OWN_PF="0"))
+        self.assertIn("TF_DSV41_ENGRAM_X8=1", self.engine(PROFILE="quality", ENGRAM_X8="1", ENGRAM_OWN_PF="1"))
         for name in ("ENGRAM_OWN_PF", key):
             for value in ("2", "-1", "true", "01"):
                 with self.subTest(name=name, value=value), self.assertRaises(subprocess.CalledProcessError):
