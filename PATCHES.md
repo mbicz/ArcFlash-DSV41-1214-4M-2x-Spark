@@ -1,6 +1,6 @@
-# Patch Inventory (`zig/patches-upstream/0001..0233`)
+# Patch Inventory (`zig/patches-upstream/0001..0235`)
 
-All **233 patches** apply cleanly in order (`git apply --index`) onto [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) at commit **`1ce28b9630b8`** (`zig/Dockerfile`). Includes `0001..0147` (`jayleaton` Wave 14.2), `0148..0165` (Mia `v1.5.2` overlay), `0166..0173` (custom 4M Turbo), `0174..0179` (verified upstream/community), `0180..0181` + `0191` (BeastLlama 8-bit `k2=16` full `.lanes`), `0182..0189` (Mia `v1.6.0`/`v1.6.1` non-superseded engine wins), `0190` (Linux `mmap(MAP_POPULATE)` + `MADV_DONTFORK` + `cuMemHostRegister_v2`), `0192..0196` (`v1.0.0` 4M Turbo wins), `0197..0202` (`v1.1.0` L2 prefetch, bit-exact `engram.wkv` x8, parallel `O_DIRECT` boot, and short-conversation mark safety), `0203..0220` (`v1.2.0` 1M fused-`wo_a` split fix, `ATTN_WRITE`/`ATTN_WRITE_FEW` + `ROT_FOLD` kernels, `ROUTER_WIDE`/`ROUTER_ROUND`/`ROUTER_OWN` with vision, `SEARCH_FIRST`, `PLAN_DRAW`, `ENGRAM_CPU`/`SPIN_US`, `X3LD_EPI` read-ahead/fill, `k4Leave` + `ENDING_FIRST` + `DEBT_BOUND`, `FATE_THREADS`, `CALIB=measure` + `CALIB_FILE`, 4-bit `PF_DENSE_FP8`, `SHORT_JOIN`, stream-ordered clears, `DS_HEAD2` two-step draft head, `IX_WP_KERNEL` custom `attn.ix_wp` kernel, and single-pass `replySpans`), and `0221` (`v1.3.0` `SESSION_REWIND` mid-chat/forked-prompt KV resume), followed by `0222..0224` (snapshot threshold, router threshold, single-slot mirror stores) and `0225..0227` (prefill balancing, idle admission and the 16K workspace), plus `0228` (numeric DeepSeek reasoning effort) and `0229..0230` (workspace fallback and encoder phase timing), then `0231..0233` (short-segment binding, draft pricing and opt-in prefill pruning).
+All **235 patches** apply cleanly in order (`git apply --index`) onto [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) at commit **`1ce28b9630b8`** (`zig/Dockerfile`). Includes `0001..0147` (`jayleaton` Wave 14.2), `0148..0165` (Mia `v1.5.2` overlay), `0166..0173` (custom 4M Turbo), `0174..0179` (verified upstream/community), `0180..0181` + `0191` (BeastLlama 8-bit `k2=16` full `.lanes`), `0182..0189` (Mia `v1.6.0`/`v1.6.1` non-superseded engine wins), `0190` (Linux `mmap(MAP_POPULATE)` + `MADV_DONTFORK` + `cuMemHostRegister_v2`), `0192..0196` (`v1.0.0` 4M Turbo wins), `0197..0202` (`v1.1.0` L2 prefetch, bit-exact `engram.wkv` x8, parallel `O_DIRECT` boot, and short-conversation mark safety), `0203..0220` (`v1.2.0` 1M fused-`wo_a` split fix, `ATTN_WRITE`/`ATTN_WRITE_FEW` + `ROT_FOLD` kernels, `ROUTER_WIDE`/`ROUTER_ROUND`/`ROUTER_OWN` with vision, `SEARCH_FIRST`, `PLAN_DRAW`, `ENGRAM_CPU`/`SPIN_US`, `X3LD_EPI` read-ahead/fill, `k4Leave` + `ENDING_FIRST` + `DEBT_BOUND`, `FATE_THREADS`, `CALIB=measure` + `CALIB_FILE`, 4-bit `PF_DENSE_FP8`, `SHORT_JOIN`, stream-ordered clears, `DS_HEAD2` two-step draft head, `IX_WP_KERNEL` custom `attn.ix_wp` kernel, and single-pass `replySpans`), and `0221` (`v1.3.0` `SESSION_REWIND` mid-chat/forked-prompt KV resume), followed by `0222..0224` (snapshot threshold, router threshold, single-slot mirror stores) and `0225..0227` (prefill balancing, idle admission and the 16K workspace), plus `0228` (numeric DeepSeek reasoning effort) and `0229..0230` (workspace fallback and encoder phase timing), then `0231..0233` (short-segment binding, draft pricing and opt-in prefill pruning), plus `0234..0235` (down-projection synchronization and opt-in written attention above 32 rows).
 
 ---
 
@@ -130,6 +130,8 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 | `0231-dsv41-pf16k-materialized-index.patch` | **wojo** | `v1.3.0` | Seed short materialized index programs before sizing and sharing the workspace. Covers the 3,952-row first segment at a 64 MiB index budget. |
 | `0232-dsv41-forespark-blend-and-host-ms.patch` | **wojo** | `v1.3.0` | Sweep `FORESPARK_BLEND` (default 0.35) and `FORESPARK_HOST_MS` (default 0) without rebuilding. |
 | `0233-dsv41-prefill-expert-topp.patch` | **wojo** | `v1.3.0` | `PF_EXPERT_TOPP` is off by default. A value in (0.5, 1] prunes EXL3 prefill independently of decode, retaining at least three routed experts. Invalid slots map to the masked bucket and carry zero weight. |
+| `0234-cuda-x3ld-down-acq-rel.patch` | **wojo** | `v1.3.0` | Publish x3ld down slots with the wide gate/up GPU acquire-release atomic between CTA barriers. The last arrival resets the ticket. Slot counting and FMA order stay unchanged. |
+| `0235-dsv41-attn-wr-33-48-rows.patch` | **wojo** | `v1.3.0` | With `ATTN_WRITE=1`, set `ATTN_WR_MAX_ROWS=48` or `TF_DSV41_ATTN_WR_MAX_ROWS=48` to test longer written rounds. Range 32..64, default 32. Only P=1 is eligible above 32. The same 256-thread kernel uses 90,240 bytes of shared memory per block. |
 
 The `prefill-phase-profile` line reports main-stream milliseconds, including waits for overlapping work. For two ranks, `removable_cqsp64_est` divides half the replicated projection time through RMS2 plus the attention swap time by the number of measured layers. This estimate excludes head-sharded projections, core attention, mHC computation and any new communication cost. It is not a measured speedup.
 
@@ -145,10 +147,13 @@ The `prefill-phase-profile` line reports main-stream milliseconds, including wai
 
 All four measured profiles use `SESSION_MIN=512`, `ADMIT_COALESCE_MS=3`, `L2PF_ROWS=32` and `PF_8K=1`. The 16K tier still requires explicit memory consent. Prefill expert pruning stays off pending live NLL and 24/24 needle qualification.
 
-| Profiles | Pack | Graph cap | Workspace floor | Split mHC communication |
-|---|---|---:|---:|---|
-| quality, rb-quality | BeastLlama 3.00 bpw | 16 | 2.2 GiB | BF16 |
-| turbo, sprint | Plus-Ten 2.8 bpw | 32 | 3.2 GiB | FP8 |
+| Profile | Pack | Graph cap | Workspace floor | Split mHC communication | `PREFILL_DECODE_ROWS` | `PREFILL_SHARE` |
+|---|---|---:|---:|---|---:|---:|
+| quality | BeastLlama 3.00 bpw | 16 | 2.2 GiB | BF16 | 4096 | 0.92 |
+| rb-quality | BeastLlama 3.00 bpw | 16 | 2.2 GiB | BF16 | 256 | 0.50 |
+| turbo, sprint | Plus-Ten 2.8 bpw | 32 | 3.2 GiB | FP8 | 8064 | 0.95 |
+
+Turbo now uses sprint’s C4 prefill settings. Larger chunks during active decode may lengthen gaps between streamed tokens. Set `PREFILL_DECODE_ROWS=4096 PREFILL_SHARE=0.92` to restore the previous turbo schedule.
 
 Explicit settings override these defaults. The derived workspace floor respects a higher hard floor. Switching profiles clears both short and engine-prefixed overrides for these settings.
 

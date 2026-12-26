@@ -82,6 +82,18 @@ class Profiles(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(subprocess.CalledProcessError):
                     self.engine(**{key: value})
 
+    def test_concurrent_prefill_defaults_and_turbo_overrides(self):
+        for profile, rows, share in (("turbo", "8064", "0.95"), ("sprint", "8064", "0.95"),
+                                     ("quality", "4096", "0.92"), ("rb-quality", "256", "0.50")):
+            args = self.engine(PROFILE=profile)
+            self.assertEqual(args.count("TF_DSV41_PREFILL_DECODE_ROWS=" + rows), 1, profile)
+            self.assertEqual(args.count("TF_DSV41_PREFILL_SHARE=" + share), 1, profile)
+        for prefix in ("", "TF_DSV41_"):
+            args = self.engine(PROFILE="turbo", **{prefix + "PREFILL_DECODE_ROWS": "2048",
+                                                   prefix + "PREFILL_SHARE": "0.80"})
+            self.assertEqual(args.count("TF_DSV41_PREFILL_DECODE_ROWS=2048"), 1)
+            self.assertEqual(args.count("TF_DSV41_PREFILL_SHARE=0.80"), 1)
+
     def test_v130_profile_defaults_and_overrides(self):
         for profile in ("quality", "rb-quality", "turbo", "sprint"):
             fast = profile in ("turbo", "sprint")
@@ -110,7 +122,8 @@ class Profiles(unittest.TestCase):
     def test_switch_clears_v130_settings(self):
         local = self.root / "scripts/local.sh"
         keys = ("SESSION_MIN", "ADMIT_COALESCE_MS", "L2PF_ROWS", "GRAPHS_MAX", "PF_WS_FLOOR_GIB",
-                "MHC_PF_FP8_COMM", "PF_EXPERT_TOPP", "FORESPARK_BLEND", "FORESPARK_HOST_MS", "ATTN_WR_MAX_ROWS")
+                "MHC_PF_FP8_COMM", "PF_EXPERT_TOPP", "FORESPARK_BLEND", "FORESPARK_HOST_MS", "ATTN_WR_MAX_ROWS",
+                "PREFILL_DECODE_ROWS", "PREFILL_SHARE")
         local.write_text("PROFILE=sprint\nPORT=9000\n" + "".join(
             f"{key}=1\nexport TF_DSV41_{key}=1\n" for key in keys))
         self.bash("scripts/switch.sh", "quality", "--no-restart")

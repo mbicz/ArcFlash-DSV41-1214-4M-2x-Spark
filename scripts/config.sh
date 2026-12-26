@@ -110,7 +110,7 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 
 # ---------------------------------------------------------------- serving
 # Preset profiles (override any individual knob in scripts/local.sh or the environment):
-#   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
+#   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
 #   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=4  (4.0M KV_SPLIT=1, unpruned 6/6 experts)
 #   PROFILE=rb-quality        : ReceiptBench v0.8 r3 server settings. Select BeastLlama 3.00bpw separately and run the client with --top-p 0.95.
 #   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 4.0M KV_SPLIT=1)
@@ -124,6 +124,8 @@ case "$PROFILE" in
     GM_FP8="${GM_FP8:-1}"
     GM_FP8_V2="${GM_FP8_V2:-1}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-0}"
+    PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-8064}}"
+    PREFILL_SHARE="${PREFILL_SHARE:-${TF_DSV41_PREFILL_SHARE:-0.95}}"
     ;;
   quality)
     EXPERT_TOPP="${EXPERT_TOPP-}"
