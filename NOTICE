@@ -1,4 +1,4 @@
-ArcFlash-DSV41-1214-4M-2x-Spark (v1.1.0)
+ArcFlash-DSV41-1214-4M-2x-Spark (v1.3.0)
 Modifications Copyright 2026 Robert Wojciechowski (@wojo)
 Derived from DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks with TensorFold (Copyright 2026 MiaAI-Lab)
 
@@ -7,45 +7,38 @@ LICENSE). If you redistribute this project or a modified version of it, keep thi
 licenses/NOTICE.jayleaton) and state what you changed (Apache-2.0, section 4).
 
 ==============================================================================
-Project Modifications (wojo/ArcFlash-DSV41-1214-4M-2x-Spark v1.1.0, 2026-12)
+Project Modifications (wojo/ArcFlash-DSV41-1214-4M-2x-Spark v1.0.0..v1.3.0, 2026-12)
 ==============================================================================
 
-Built from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (v1.5.2..v1.6.1+, f8a3630..1035d447 & PRs #324/#325/#327),
+Built from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (v1.5.2..v1.6.1+, f8a3630..1035d447 & PRs #324/#325/#327/#331/#334/#338/#339/#340/#341/#342/#344),
 updating the TensorFold engine base to ashhart/TensorFold @ 1ce28b9630b8 and combining
-jayleaton's PF_8K kernel patch series (0001..0147) with ported MiaAI-Lab & community patches
-(0148..0165, 0174..0179, 0182..0189, 0197..0200) and custom 4M Turbo / BeastLlama k2=16 patches
-(0166..0173, 0180..0181, 0190..0196, 0201..0202) — 202 patches total. Summary of changes:
+jayleaton's PF_8K kernel patch series (0001..0147) with ported MiaAI-Lab, PLI Labs, and
+TensorFold upstream patches (0148..0165, 0174..0179, 0182..0189, 0197..0200, 0204..0220,
+0236..0247, 0259..0260) and ArcFlash patches (0166..0173, 0180..0181, 0190..0196, 0201..0203,
+0221..0235, 0248..0258) -- 260 patches total. Summary of changes:
 
   - Updated zig/Dockerfile (with BuildKit support) to build ashhart/TensorFold @ 1ce28b9630b8
-    and apply zig/patches-upstream/0001..0202 + zig/pfdense-table.json.
+    and apply zig/patches-upstream/0001..0260 + zig/pfdense-table.json.
   - Included verbatim patches 0001..0147 from jayleaton/deepseek-v41-tensorfold-spark @ 5e5598003aba
     (verbatim upstream NOTICE preserved in licenses/NOTICE.jayleaton).
-  - Ported MiaAI-Lab v1.5.2..v1.6.1+ overlay patches onto 1ce28b9630b8 (0148..0165, 0176..0177,
-    0182..0189, 0197..0200), preserving original PR authors (hackenschere, m4rcde, krunkosaurus,
-    NiloLemos, lxman, olivierzach, alessio-ds, NguyenPhan2810, npushkarev, ProprietaryLegal,
-    MiaAI-Lab, wojo).
-  - Backported verified upstream TensorFold patches (0174, 0175, 0178, 0179: ashhart, hackenschere).
-  - Added custom 4M Turbo & BeastLlama k2=16 patches (0166..0173, 0180..0181, 0190..0196, 0201..0202, wojo):
-      * 0166: KV_SPLIT=1 + ATTN_PF_CUDA / fused wo_a / longpf prefill
-      * 0167: L20 split-KV history reuse (-61.5% split-KV prefill RoCE bytes)
-      * 0168: local KV_MIRROR prefill reads + batched emitMulti under KV_SPLIT=1
-      * 0169: Mirror.fill() skip past KV_MIRROR
-      * 0170: k4Acquire redundant 3.2 GiB memset removal
-      * 0171: adaptive DRAFT_PLAIN_STREAMS (HeldMismatch fix + TF_DSV41_PLAIN_CONF_MAX)
-      * 0172: native cache_salt isolation in dsv41-cuda prefix KV store
-      * 0173: native prompt_logprobs and /v1/completions echo=true CUDA kernel (TP=1..4)
-      * 0180-0181, 0191: BeastLlama v1.0 8-bit (k2=16) shared expert, .strips fallback, and full .lanes
-      * 0190: Linux mmap(MAP_POPULATE) + MADV_DONTFORK + cuMemHostRegister_v2 host pinned memory
-      * 0192: column-parallel TP=2 sharding of BF16 engram.wkv (-315 MiB cluster UMA)
-      * 0193: kv/marks.zig 16-token end-gap cut for near-100% prefix replay reuse
-      * 0194: wire TF_DSV41_PREFILL_DECODE_ROWS (default 2048) for concurrent prefill yield
-      * 0195: wire TF_DSV41_DRAFT_ATTN_SPLIT_ROWS (default 5) for DSpark draft attention
-      * 0196: unify RG_TC / PF_DENSE_FP8 / GM_FP8 / mhc_split thresholds at >= 1024 rows
-      * 0201: TF_DSV41_GM_FP8_AHEAD L2 weight prefetch in x3gm_fp8 v2 routed-MoE prefill kernels
-      * 0202: require n >= rewind_min (4096) for extra mid-prompt system session marks
-  - Added scripts/switch.sh, unencrypted direct CX7 fabric sync (UNENCRYPTED_FABRIC_SYNC=1),
-    aot-needs.stamp caching, shared family ASSETS_DIR / RUNTIME_CACHE_DIR, tools/vision/vision_proxy.py,
-    HOME=/cache digest persistence, and v1.1.0 batch-invariant defaults in scripts/config.sh.
+  - Ported MiaAI-Lab v1.5.2..v1.6.1+ overlay and community PRs onto 1ce28b9630b8 (0148..0165,
+    0176..0177, 0182..0189, 0197..0200, 0220, 0236..0244, 0259..0260, plus start.sh PR #340
+    and scripts/session_cache.py PR #342), preserving original PR authors (@volfco, @Xza85hrf,
+    hackenschere, m4rcde, krunkosaurus, NiloLemos, lxman, olivierzach, alessio-ds,
+    NguyenPhan2810, npushkarev, ProprietaryLegal, MiaAI-Lab, wojo).
+  - Adapted PLI Labs (ProprietaryLegal) kernel and runtime optimizations (0204..0219) and
+    upstream TensorFold patches (0174, 0175, 0178, 0179, 0211, 0245, 0246, 0247: ashhart,
+    hackenschere, ajbmachon, npushkarev, Joshua Warren).
+  - Added ArcFlash 4M, BeastLlama k2=16, and v1.3.0 optimization patches (0166..0173, 0180..0181,
+    0190..0196, 0201..0203, 0221..0235, 0248..0258, wojo), including CQSP-64 Stage A+B row-owned
+    encoder attention (0256/0257, inspired by ds41-fast MIT), PF_16K workspace fallback (0229/0231),
+    register-resident attn_pf softmax (0254), two-tile ROT_FOLD LIN2_ROT (0250), compact live
+    x3ld tiles (0258), HYBRID_FULL_HISTORY 1M suffix index (0255), numeric reasoning_effort
+    1..100 (0228), GRAPHS_PRIME (0253), DS_HEAD2_MAX_ROWS (0249), ENGRAM_OWN_PF (0248),
+    PTX acq_rel down-projection synchronization (0234), and session rewind/fairness/profiling.
+  - Added 6 built-in presets (turbo/quality/rb-quality/sprint/balanced/strict), scripts/switch.sh,
+    scripts/session_cache.py, unencrypted direct CX7 fabric sync, aot-needs.stamp caching,
+    tools/vision/vision_proxy.py, and tools/capability_supplement.py.
 
 ==============================================================================
 Upstream & Third-Party Notices
@@ -53,10 +46,9 @@ Upstream & Third-Party Notices
 
 TensorFold
   https://github.com/ashhart/TensorFold (commit 1ce28b9630b8)
-  Copyright 2026 TensorFold contributors (including ashhart and hackenschere). Apache License, Version 2.0.
-  TensorFold's NOTICE reads:
-  "TensorFold / Copyright 2026 TensorFold contributors / https://github.com/ashhart/TensorFold".
-  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001..0202
+  Copyright 2026 TensorFold contributors (including ashhart, hackenschere, ajbmachon, npushkarev, Joshua Warren).
+  Apache License, Version 2.0.
+  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001..0260
   (Apache-2.0; code modified and quoted as diff context stays under its authors' license).
 
 jayleaton/deepseek-v41-tensorfold-spark (patches 0001..0147 & zig/pfdense-table.json)
@@ -66,15 +58,25 @@ jayleaton/deepseek-v41-tensorfold-spark (patches 0001..0147 & zig/pfdense-table.
   Apache License, Version 2.0. Full upstream NOTICE preserved verbatim at:
   licenses/NOTICE.jayleaton
 
-MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (recipe scripts, vision sidecar, patches 0148..0165, 0176..0177, 0182..0189, 0197..0200)
-  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (v1.5.2..v1.6.1+, f8a3630..1035d447 & PRs #324/#325/#327)
-  Copyright 2026 MiaAI-Lab and contributors (including hackenschere, m4rcde, krunkosaurus,
-  NiloLemos, lxman, olivierzach, alessio-ds, NguyenPhan2810, npushkarev, ProprietaryLegal, wojo).
+MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (recipe scripts, vision sidecar, patches 0148..0165, 0176..0177, 0182..0189, 0197..0200, 0220, 0236..0244, 0259..0260)
+  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+  Copyright 2026 MiaAI-Lab and contributors (including @volfco, @Xza85hrf, hackenschere, m4rcde,
+  krunkosaurus, NiloLemos, lxman, olivierzach, alessio-ds, NguyenPhan2810, npushkarev,
+  ProprietaryLegal, wojo). Apache License, Version 2.0.
+
+PLI Labs (ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2)
+  https://github.com/ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2
   Apache License, Version 2.0.
+
+ds41-fast (CQSP-64 row-owned encoder attention architectural inspiration)
+  MIT License.
 
 BeastLlama (optional EXL3 3.00 bpw checkpoint)
   https://huggingface.co/randomllama/DeepSeek-V4.1-Flash-1214-BeastLlama
   Copyright 2026 Random Llama Software, LLC. MIT License.
+
+Plus-Ten (optional EXL3 2.8 bpw checkpoint)
+  https://huggingface.co/Plus-Ten/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw
 
 DeepSeek-V4.1-Flash (model, Engram tables, and reference vision/encoding code)
   https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214

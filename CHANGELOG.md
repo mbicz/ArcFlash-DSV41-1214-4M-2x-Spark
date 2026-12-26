@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-12-26 (`ArcFlash v1.3.0`)
+
+**`#1 OVERALL` on BOTH ReceiptBench v0.8 boards (`87.79` Full / `86.69` Shared at full `4.0M` pure FP8 KV, `mean_kl = 0.0`, `11.12/12` Smoothness) and `#1` SparkModelBench v2 Ranked Protocol 5 + First Full Features `6/6 + 4/4` (`77.72` Everyday `4.0M` Turbo / `77.70` Sprint / `75.12` BeastLlama Quality `4.0M` `12/12`).** `+40` stacked patches (`0221..0260`, `260` total) on one unified Docker image (`tensorfold-dsv41:dsv41-mul1-tp2-stage3-e6f14bbb838e`).
+
+### Engine, Kernel & Quality-of-Life Highlights (`0221..0260`)
+- **`0256` + `0257` CQSP-64 Stage A+B Row-Owned Encoder Attention (inspired by `ds41-fast` MIT):** Rank-symmetric peer-weight admission (`L0..19` Plus-Ten, `L4..19` BeastLlama `4.0M`) with modulus-16 segment coverage (`99.2%` at 128K), cutting cross-rank swaps with **100% SHA-256 bit-exactness** on BeastLlama (`+5.0%` Quality, `+9.7%` Turbo, `+12.3%` Sprint at 128K).
+- **`0229` + `0231` `PF_16K=1` 16,256-Row Prefill Tier:** Unanimous `16,256 -> 8,064 -> 2,048` fallback with materialized index-scratch sizing (`6,333 tok/s` 128K and `6,197 tok/s` 256K on `sprint`).
+- **`0254` + `0250` + `0258` + `0249` + `0245` + `0248` Bit-Exact CUDA Wins:** Register-resident `attn_pf` online softmax (`0254`), two-tile `ROT_FOLD` `LIN2_ROT=1` (`0250`), compact live `x3ld` tiles (`0258`, `-50%` to `-75%` static CUDA-graph grids), `DS_HEAD2_MAX_ROWS=40` on BeastLlama (`0249`), paired router rotations (`0245`, `npushkarev`), and owned-row Engram prefill `ENGRAM_OWN_PF=1` (`0248`).
+- **`0228` Full Numeric `reasoning_effort` (`1..100`):** First TP=2 1214 build passing all `6/6` SparkModelBench capabilities + `4/4` reasoning supplement probes (`--numeric-effort 37`, `reasoning: reported`).
+- **`0255` Full-History Suffix Copy Index (`HYBRID_FULL_HISTORY=1`):** Bounded 1M-token ring with 3/5-gram hash chains (`+11.9%` on 21K code-edit replays, 100% bit-exact, enabled on `quality` and `turbo`).
+- **`0259` + `0260` Async NVMe Session Parks & `SESSION_DISK_KEEP` (`@volfco`, Mia PRs `#344` & `#342`):** Background NVMe session writes with foreground restore priority (`SESSION_ASYNC=1` when `SESSION_DISK=1`) and safe opt-in startup retention (`SESSION_DISK_KEEP=all` default via `scripts/session_cache.py`).
+- **`0236`..`0244`, `0246`..`0247`, `0253`, `start.sh`:** Ported Mia PRs `#331`, `#334`, `#338`, `#339`, `#340` (`@Xza85hrf`), `#341` (`@volfco`), plus `ashhart` `0246`, `Joshua Warren` `0247`, `0234`/`0242` strict PTX `acq_rel` synchronization, `0253` startup graph priming (`GRAPHS_PRIME=1`), profile-isolated calibration hashes, and `PROFILE=rb-quality` preset.
+
+### Verified Benchmark Receipts (`e6f14bbb838e`, `1d9666698719`)
+- **ReceiptBench `0.4.1` / ReceiptIndex `v0.8` (`spark-2x`, `level: valid`, `run_id` `67616eef`):**
+  - `BeastLlama 3.00bpw` `PROFILE=rb-quality` (`4.0M` `KV_SPLIT=1`, unpruned `6/6` exact routing): **`87.79` Full (`#1 OVERALL`, `+1.50` vs BeastLlama v1.3 `#24` `86.29`, `+0.66` vs `#23`)** and **`86.69` Shared (`#1 OVERALL`, `+0.14` vs `#24`)**, **`11.12/12` Smoothness (`+1.89` vs `#24`)**, `231.5 ms` staggered `4x16K`, `106.5` C4, `134.5` C8 (`+8.7%` vs `#24`), `3,888 tok/s` cold `32K` (`+6.8%` vs `#23`), `100.00%` batch parity (`273/273`, `mean_kl = 0.0`), `3/3` vision, `1,048,576` native context.
+- **SparkModelBench v2 (`TP=2`, Ranked Protocol 5, `6/6` capabilities + `4/4` supplement with numeric `reasoning_effort 1..100` on all 3 runs):**
+  - `Plus-Ten 2.8bpw` `turbo` (`4.0M` + async disk): **`77.72`** (`#1` Protocol 5 & `#1` `4.0M`, `+0.72` vs `v1.2.0` Turbo), **`24.89 s` C4**, **`6,221 tok/s` 128K**, **`191.9` C=8**.
+  - `Plus-Ten 2.8bpw` `sprint` (`1.89M`, `PF_16K=1` + `CQSP-64`): **`77.70`** (`34.5/55` `#1` serving pillars), **`24.80 s` C4**, **`6,333 tok/s` 128K / `6,197 tok/s` 256K** (`876K` warm), `187.4` C=8.
+  - `BeastLlama 3.00bpw` `quality` (`4.0M` unpruned `6/6` + async disk): **`75.12`** (`+0.95` vs `v1.2.0` `74.17`), **`12/12` task checks (`16.0/16.0`)**, **`5,146 tok/s` 128K / `5,051 tok/s` 256K**, **`6.9` decode (`+0.6`)**, `163.6` C=8.
+
 ## 2026-12-25 (`ArcFlash v1.2.0`)
 
 **Double `#1 OVERALL` on BOTH SparkModelBench v2 (`TP=2`, `77.85`) and ReceiptBench v0.8 (`spark-2x`, `87.13` Full / `86.49` Shared at full `4.0M` pure FP8 KV).** `+18` stacked patches (`0203..0220`, `220` total) on one unified Docker image (`tensorfold-dsv41:dsv41-mul1-tp2-stage3-ceec6a3fe710`) supporting `BeastLlama 3.00bpw`, `Plus-Ten 2.8bpw`, and `Mia 2.92bpw` with zero 4-bit KV, zero Coal4/Coal6, and active GPU vision.
