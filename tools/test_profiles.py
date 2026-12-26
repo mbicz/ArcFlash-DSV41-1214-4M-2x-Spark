@@ -14,7 +14,7 @@ R3 = dict(
     ROUTER_ROUND="0", ROUTER_OWN="0", IX_WP_KERNEL="0", SEARCH_FIRST="0", ENDING_FIRST="1",
     DS_HEAD2="1", PLAN_DRAW="1", ENGRAM_CPU="auto", ENGRAM_SPIN_US="5000", SHORT_JOIN="1",
     KV_SPLIT="1", KV_MIRROR="16384", POOL_TOKENS="4194304", SESSION_DISK="0", SESSION_REWIND="0",
-    PREFILL_DECODE_ROWS="192", PREFILL_SHARE="0.50", BATCH_SHORT="256", ADMIT_COALESCE_MS="15",
+    PREFILL_DECODE_ROWS="192", PREFILL_SHARE="0.50", BATCH_SHORT="2048", ADMIT_COALESCE_MS="15",
     ROCE_CPU="18", NCCL_MAX_NCHANNELS="8", SERVE_DIP_GIB="1.2",
 )
 
@@ -85,7 +85,7 @@ class Profiles(unittest.TestCase):
 
     def test_concurrent_prefill_defaults_and_turbo_overrides(self):
         for profile, rows, share in (("turbo", "8064", "0.95"), ("sprint", "8064", "0.95"),
-                                     ("quality", "8064", "0.95"), ("rb-quality", "192", "0.50")):
+                                     ("quality", "4096", "0.92"), ("rb-quality", "192", "0.50")):
             args = self.engine(PROFILE=profile)
             self.assertEqual(args.count("TF_DSV41_PREFILL_DECODE_ROWS=" + rows), 1, profile)
             self.assertEqual(args.count("TF_DSV41_PREFILL_SHARE=" + share), 1, profile)
@@ -96,7 +96,7 @@ class Profiles(unittest.TestCase):
             self.assertEqual(args.count("TF_DSV41_PREFILL_SHARE=0.80"), 1)
 
     def test_v130_profile_defaults_and_overrides(self):
-        graphs = {"sprint": "48", "turbo": "32", "quality": "16", "rb-quality": "48"}
+        graphs = {"sprint": "48", "turbo": "32", "quality": "32", "rb-quality": "48"}
         coalesce = {"sprint": "3", "turbo": "3", "quality": "3", "rb-quality": "15"}
         for profile in ("quality", "rb-quality", "turbo", "sprint"):
             fast = profile in ("turbo", "sprint")
