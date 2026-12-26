@@ -111,8 +111,8 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 # ---------------------------------------------------------------- serving
 # Preset profiles (override any individual knob in scripts/local.sh or the environment):
 #   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, PREFILL_EVEN_ROWS=2048, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
-#   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, GRAPHS_MAX=24, PF_WS_FLOOR_GIB=2.2  (4.0M KV_SPLIT=1, unpruned 6/6 experts, MHC_PF_FP8_COMM=0)
-#   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, 256/0.50, BATCH_SHORT=512, ADMIT_COALESCE_MS=15, GRAPHS_MAX=24, post-0242 bit-exact fast kernels). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
+#   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, GRAPHS_MAX=16, PF_WS_FLOOR_GIB=1.4  (4.0M KV_SPLIT=1, unpruned 6/6 experts, MHC_PF_FP8_COMM=0)
+#   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, exact r3 target kernels, 192/0.50, BATCH_SHORT=256, ADMIT_COALESCE_MS=15, GRAPHS_MAX=16, PF_WS_FLOOR_GIB=1.4). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
 #   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 4.0M KV_SPLIT=1)
 #   PROFILE=strict            : EXPERT_TOPP="",   PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4  (unpruned 6/6 experts + pure BF16/FP16 prefill)
 #   PROFILE=sprint            : benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, PREFILL_EVEN_ROWS=2048, GRAPHS_MAX=48, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, BATCH_SHORT=2048, GM_GU2=1, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
@@ -145,15 +145,15 @@ case "$PROFILE" in
     GM_FP8="${GM_FP8:-1}"
     GM_FP8_V2="${GM_FP8_V2:-1}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-4}"
-    X3LD_EPI="${X3LD_EPI:-1}"
-    COEF_LATE="${COEF_LATE:-1}"
-    ATTN_WRITE="${ATTN_WRITE:-1}"
-    ATTN_WRITE_FEW="${ATTN_WRITE_FEW:-1}"
-    ROUTER_WIDE="${ROUTER_WIDE:-1}"
-    ROUTER_ROUND="${ROUTER_ROUND:-1}"
-    ROUTER_OWN="${ROUTER_OWN:-1}"
-    IX_WP_KERNEL="${IX_WP_KERNEL:-1}"
-    SEARCH_FIRST="${SEARCH_FIRST:-1}"
+    X3LD_EPI="${X3LD_EPI:-0}"
+    COEF_LATE="${COEF_LATE:-0}"
+    ATTN_WRITE="${ATTN_WRITE:-0}"
+    ATTN_WRITE_FEW="${ATTN_WRITE_FEW:-0}"
+    ROUTER_WIDE="${ROUTER_WIDE:-0}"
+    ROUTER_ROUND="${ROUTER_ROUND:-0}"
+    ROUTER_OWN="${ROUTER_OWN:-0}"
+    IX_WP_KERNEL="${IX_WP_KERNEL:-0}"
+    SEARCH_FIRST="${SEARCH_FIRST:-0}"
     ENDING_FIRST="${ENDING_FIRST:-1}"
     DS_HEAD2="${DS_HEAD2:-1}"
     PLAN_DRAW="${PLAN_DRAW:-1}"
@@ -164,9 +164,9 @@ case "$PROFILE" in
     POOL_TOKENS="${POOL_TOKENS:-4194304}"
     SESSION_DISK="${SESSION_DISK:-0}"
     SESSION_REWIND="${SESSION_REWIND:-0}"
-    PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-256}"
+    PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-192}"
     PREFILL_SHARE="${PREFILL_SHARE:-0.50}"
-    BATCH_SHORT="${BATCH_SHORT:-512}"
+    BATCH_SHORT="${BATCH_SHORT:-256}"
     ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-15}}"
     ENGRAM_SPIN_US="${ENGRAM_SPIN_US:-5000}"
     SERVE_DIP_GIB="${SERVE_DIP_GIB:-1.2}"
@@ -242,8 +242,9 @@ case "$PROFILE" in
     MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-1}}"
     ;;
   quality|rb-quality)
-    GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-24}}"
+    GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-16}}"
     MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-0}}"
+    FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-1.4}"
     ;;
   *)
     GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-16}}"
@@ -658,7 +659,7 @@ check_nonneg_int_range() {
 # floors down onto MEMGUARD_GIB, while preserving explicit overrides (including higher hard/workspace floors).
 resolve_runtime_floors() {
   local hard=2.0 ws default_ws=3.2
-  case "$PROFILE" in quality|rb-quality) default_ws=2.2 ;; esac
+  case "$PROFILE" in quality|rb-quality) default_ws=1.4 ;; esac
   if [[ "$FLOOR_HARD_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && LC_ALL=C awk -v v="$FLOOR_HARD_GIB" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0) }'; then
     hard=$FLOOR_HARD_GIB
   fi
