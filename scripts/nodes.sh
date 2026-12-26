@@ -542,3 +542,21 @@ with socket.create_connection((host, int(port)), timeout=2) as s:
         raise ValueError("unexpected pong")
 PY
 }
+
+# Run only on a fresh launch, once each rank can identify its active cache by the engine's directory lock.
+session_cache_enabled() {
+  [[ "${DRY:-${DRY_RUN:-0}}" == 0 && "$SESSIONS" == 1 && "$SESSION_DISK" == 1 && "$SESSION_DISK_KEEP" != all ]]
+}
+
+session_cache_check() {
+  session_cache_enabled || return 0
+  local rank _worker_probe_timeout=60 DOCKER_TIMEOUT_S=60
+  local -a run
+  for rank in 0 1; do
+    if (( rank == 0 )); then run=(_docker_bounded); else run=(worker 1 docker); fi
+    # Both containers already mount the correct per-model directory. Send the same helper over stdin.
+    "${run[@]}" exec -i "$CONTAINER_NAME" python3 -I -S - "$rank" "$SESSION_DISK_KEEP" \
+      "$SESSION_DISK_GIB" "${SESSION_DISK_FLOOR_GIB:-8}" < "$_cfg_root/scripts/session_cache.py" ||
+      warn "could not finish session cache cleanup on rank $rank"
+  done
+}

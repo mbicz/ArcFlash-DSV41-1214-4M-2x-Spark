@@ -25,6 +25,7 @@ DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 [[ "$VISION" =~ ^[01]$ ]] || die "VISION must be 0 or 1"
 [[ "$SESSION_DISK" =~ ^[01]$ ]] || die "SESSION_DISK must be 0 or 1, not $SESSION_DISK"
 check_session_fairness
+check_session_disk_knobs
 [[ "$ENGINE_MALLOC_TUNING" =~ ^[01]$ ]] || die "ENGINE_MALLOC_TUNING must be 0 or 1"
 [[ "$ENGINE_NCCL_TRIM" =~ ^[01]$ ]] || die "ENGINE_NCCL_TRIM must be 0 or 1"
 [[ "$VISION_CONTAINER" != "$CONTAINER_NAME" ]] || die "VISION_CONTAINER must differ from CONTAINER_NAME"
@@ -517,20 +518,20 @@ foreground() {
   if [[ -z "$tmpdir" || ! -d "$tmpdir" ]]; then
     tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/dsv41-fg.XXXXXX") || die "could not create foreground state directory"
   fi
-  local watch_pid="" logs_pid="" wait_pid="" code=1 wait_rc=0
+  local watch_pid="" logs_pid="" wait_pid="" trim_pid="" code=1 wait_rc=0
   local worker_dead_flag="$tmpdir/worker-dead"
   local code_file="$tmpdir/exit-code"
   local probe_file="$tmpdir/worker-state"
 
   _fg_cleanup_helpers() {
     local p
-    for p in "$watch_pid" "$logs_pid" "$wait_pid"; do
+    for p in "$watch_pid" "$logs_pid" "$wait_pid" "$trim_pid"; do
       [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
     done
-    for p in "$watch_pid" "$logs_pid" "$wait_pid"; do
+    for p in "$watch_pid" "$logs_pid" "$wait_pid" "$trim_pid"; do
       [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
     done
-    watch_pid=""; logs_pid=""; wait_pid=""
+    watch_pid=""; logs_pid=""; wait_pid=""; trim_pid=""
   }
   _fg_on_signal() {
     trap '' INT TERM
@@ -540,6 +541,20 @@ foreground() {
     exit 130
   }
   trap _fg_on_signal INT TERM
+
+  # Foreground starts enter their watchdog before the normal readiness loop below.
+  if session_cache_enabled; then
+    ( exec 8>&-
+      deadline=$((SECONDS + WAIT_TIMEOUT))
+      while (( SECONDS < deadline )); do
+        if curl -sf --max-time 5 "${AUTH[@]}" "$URL/v1/models" >/dev/null 2>&1; then
+          session_cache_check
+          break
+        fi
+        sleep 5
+      done ) &
+    trim_pid=$!
+  fi
 
   # Worker watchdog: single-SSH tri-state probe (backgrounded so SIGTERM interrupts active SSH);
   # stays alive until the parent terminates it, and retries stopping rank 0 if a stop fails transiently.
@@ -889,6 +904,7 @@ until curl -sf --max-time 5 "${AUTH[@]}" "$URL/v1/models" >/dev/null 2>&1; do
 done
 kill $LOGS_PID 2>/dev/null || true
 log "Server answered after $((SECONDS - start))s"
+session_cache_check
 
 # ---------------------------------------------------------------- 5. smoke test
 step 5 "Smoke test: one chat completion through both ranks"

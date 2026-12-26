@@ -1,0 +1,390 @@
+From 6fcee058088edc6cb93fc2ab606c513114ec5908 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sat, 26 Dec 2026 11:16:31 -0500
+Subject: [PATCH] sessions: wait only for parks needed by the current admission
+
+Adapt 0158 from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks#344
+by volfco at 82e7949d9bf4a8b1e1f696646ec72793b64b9bee.
+
+Settle in submission order until enough pages are available, keeping
+later parks queued so independent restores can run first. Exercise
+zero, partial and complete drains. Treat a closed peer as a fatal
+transport failure in rank agreement.
+
+Align existing host fixtures with the 1024-row FP8 threshold, 0215
+dense widths and workspace growth. Pin decode calls, rank files and
+plans to measurements from the unmodified 0258 tree, including 0192
+Engram splitting. Stage 4 KiB prepared payloads on hosts with wider
+direct reads and check the documented Linux-only boot requirement.
+---
+ .../deepseek_v41/block_prefill_attn.zig       |  3 +-
+ .../families/deepseek_v41/emit_pins_test.zig  |  4 +--
+ zig/src/families/deepseek_v41/gm2pf.zig       | 19 ++++++------
+ zig/src/families/deepseek_v41/lockstep.zig    |  2 +-
+ zig/src/families/deepseek_v41/pf4k_test.zig   | 13 ++++----
+ .../deepseek_v41/prepared_only_test.zig       |  4 +++
+ .../families/deepseek_v41/prepared_read.zig   |  9 +++---
+ .../deepseek_v41/request_admission_test.zig   |  4 +--
+ .../families/deepseek_v41/sessions_gpu.zig    |  4 +--
+ zig/src/families/deepseek_v41/world3_test.zig |  8 ++---
+ .../deepseek_v41/world4_plan_test.zig         |  8 ++---
+ zig/src/sessions/store.zig                    | 30 +++++++++++--------
+ zig/src/sessions/store_test.zig               | 22 ++++++++++++++
+ 13 files changed, 83 insertions(+), 47 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index d644c28d7..d76201088 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -643,7 +643,8 @@ test "prefill attention fuses wo_a.0..3 rot_quant_e4m3 into attn_pf only when el
+         .{ .n = 1024, .world = 2, .ov = 0, .multi = true, .fp8 = true, .pf = true, .k2_2 = 10, .want = false },
+         .{ .n = 1024, .world = 2, .ov = 0, .multi = false, .fp8 = false, .pf = true, .k2_2 = 10, .want = false },
+         .{ .n = 1024, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 0, .want = false },
+-        .{ .n = 1024, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 8, .want = false },
++        .{ .n = 1024, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 8, .want = true },
++        .{ .n = 1024, .world = 2, .ov = 0, .multi = false, .fp8 = true, .pf = true, .k2_2 = 16, .want = false },
+     };
+     for (cases) |tc| {
+         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+diff --git a/zig/src/families/deepseek_v41/emit_pins_test.zig b/zig/src/families/deepseek_v41/emit_pins_test.zig
+index 877848e62..caf0044c0 100644
+--- a/zig/src/families/deepseek_v41/emit_pins_test.zig
++++ b/zig/src/families/deepseek_v41/emit_pins_test.zig
+@@ -23,7 +23,7 @@ fn expectDigest(want: []const u8, h: *Sha256) !void {
+     try t.expectEqualStrings(want, &hex);
+ }
+
+-test "worlds one, two and four: decode calls keep their main fingerprint" {
++test "worlds one, two and four: decode calls keep their ArcFlash 0258 fingerprint" {
+     const cfg: Config = .{};
+     var h = Sha256.init(.{});
+     for (even_worlds) |world| for (0..world) |rank| for ([_]i64{ 1, 17, 64 }) |rows| {
+@@ -35,7 +35,7 @@ test "worlds one, two and four: decode calls keep their main fingerprint" {
+         try add(&h, a, try block.emit(a, &cfg, &w, o, &.{ 0, 2, 20, 24 }, rows, 2048, true));
+         try add(&h, a, try block.emit(a, &cfg, &w, o, &.{40}, rows, 2048, false));
+     };
+-    try expectDigest("c9cc0a2816cff8e6804757b05fc6bd2f6c9a1c66bcc328fd8145ee0e32c2762c", &h);
++    try expectDigest("57820481ba2e6202589a52a9d5c50fc1eefcc53199a6fec561a4e0c3c3a9bd51", &h);
+ }
+
+ test "worlds one, two and four: DSpark calls keep their ArcFlash 0258 fingerprint" {
+diff --git a/zig/src/families/deepseek_v41/gm2pf.zig b/zig/src/families/deepseek_v41/gm2pf.zig
+index d2b0a68fc..574922f0a 100644
+--- a/zig/src/families/deepseek_v41/gm2pf.zig
++++ b/zig/src/families/deepseek_v41/gm2pf.zig
+@@ -288,11 +288,11 @@ test "C7a: L.sh.y is BF16 only when FP8 dense sh.w2 feeds combine_add_bf16 on no
+     const D: i64 = c.hidden;
+     const pfd_cfg: PfDense = .{};
+     const cases = [_]struct { o: block.Options, n: i64, want_bf16: bool, ca_bf16: bool }{
+-        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, .n = 256, .want_bf16 = true, .ca_bf16 = true },
+-        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = false, .pfd = &pfd_cfg }, .n = 256, .want_bf16 = false, .ca_bf16 = true },
+-        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = false, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, .n = 256, .want_bf16 = false, .ca_bf16 = false },
+-        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = null }, .n = 256, .want_bf16 = false, .ca_bf16 = true },
+-        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, .n = 64, .want_bf16 = false, .ca_bf16 = false },
++        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, .n = 1024, .want_bf16 = true, .ca_bf16 = true },
++        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = false, .pfd = &pfd_cfg }, .n = 1024, .want_bf16 = false, .ca_bf16 = true },
++        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = false, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, .n = 1024, .want_bf16 = false, .ca_bf16 = false },
++        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = null }, .n = 1024, .want_bf16 = false, .ca_bf16 = true },
++        .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, .n = 256, .want_bf16 = false, .ca_bf16 = false },
+         .{ .o = .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = &pfd_cfg, .branches = true, .pf_overlap = 2, .world = 2 }, .n = 1024, .want_bf16 = false, .ca_bf16 = true },
+     };
+     for (cases) |tc| {
+@@ -310,12 +310,13 @@ test "C7a: L.sh.y is BF16 only when FP8 dense sh.w2 feeds combine_add_bf16 on no
+         try plan.add(cs);
+         try t.expectEqual(@as(u64, @intCast(tc.n * D * @as(i64, if (tc.want_bf16) 2 else 4))), plan.sizes.get("L.sh.y").?);
+     }
+-    for ([_]u32{ 8, 16 }) |k2_bad| {
+-        try w.dense.put(a, "L2.moe.shared.0.w2", k2_bad);
+-        const cs_fb = try pf.emitPrefill(a, &c, &w, .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, &.{2}, 256, 0, true);
++    // Patch 0215 enables k2=8 for FP8 dense prefill. k2=16 still needs the fallback.
++    for ([_]u32{ 8, 16 }) |k2| {
++        try w.dense.put(a, "L2.moe.shared.0.w2", k2);
++        const cs_fb = try pf.emitPrefill(a, &c, &w, .{ .gm_v2 = .one, .gm_fp8 = true, .pf_dense_fp8 = true, .pfd = &pfd_cfg }, &.{2}, 1024, 0, true);
+         var seen: usize = 0;
+         for (cs_fb) |call| if (std.mem.eql(u8, call.name, "tf_dsv41_x3gm_v1.combine_add_bf16")) {
+-            try t.expectEqual(calls.Dt.f32, call.args[2].arg.t.dt);
++            try t.expectEqual(if (k2 == 8) calls.Dt.bf16 else calls.Dt.f32, call.args[2].arg.t.dt);
+             seen += 1;
+         };
+         try t.expectEqual(@as(usize, 1), seen);
+diff --git a/zig/src/families/deepseek_v41/lockstep.zig b/zig/src/families/deepseek_v41/lockstep.zig
+index e5289c0b3..367443cfc 100644
+--- a/zig/src/families/deepseek_v41/lockstep.zig
++++ b/zig/src/families/deepseek_v41/lockstep.zig
+@@ -12,7 +12,7 @@ pub const Agree = struct {
+ };
+
+ /// Faults no request recovers from: the transport (tp.collective.Error), the device (cuda's driver errors), memory.
+-const fatal = [_][]const u8{ "Aborted", "PeerFailed", "Timeout", "BackendFailed", "CudaFailed", "CudaContextLost", "OutOfDeviceMemory", "DriverUnavailable", "MissingSymbol", "OutOfMemory" };
++const fatal = [_][]const u8{ "Aborted", "PeerFailed", "PeerClosed", "Timeout", "BackendFailed", "CudaFailed", "CudaContextLost", "OutOfDeviceMemory", "DriverUnavailable", "MissingSymbol", "OutOfMemory" };
+
+ pub fn isFatal(err: anyerror) bool {
+     for (fatal) |name| if (std.mem.eql(u8, @errorName(err), name)) return true;
+diff --git a/zig/src/families/deepseek_v41/pf4k_test.zig b/zig/src/families/deepseek_v41/pf4k_test.zig
+index e6489035c..494fe6715 100644
+--- a/zig/src/families/deepseek_v41/pf4k_test.zig
++++ b/zig/src/families/deepseek_v41/pf4k_test.zig
+@@ -470,7 +470,7 @@ test "BIAS_VL + GM_FP8 + PF_DENSE_FP8: mixed <128-row VL splits stay bound and w
+     const pfd_cfg: PfDense = .{};
+     var w_mix = try widths(aa);
+     for (layers) |L| try w_mix.gm.put(aa, L, .{ (1 << 3) | (1 << 5), (1 << 4) | (1 << 10) });
+-    // All-FP8 dense pack: every encoder dense weight is K2=10 so s.pf.xh is omitted at n >= 128.
++    // All-FP8 dense pack: every encoder dense weight is K2=10 so s.pf.xh is omitted at the FP8 threshold.
+     var w_all_fp8 = try widths(aa);
+     var vit = w_all_fp8.dense.valueIterator();
+     while (vit.next()) |v| v.* = 10;
+@@ -516,12 +516,13 @@ test "BIAS_VL + GM_FP8 + PF_DENSE_FP8: mixed <128-row VL splits stay bound and w
+         try testing.expect(orig_wp.sizes.get("L.k4~ix_w64").? >= tc.cap * row_bytes);
+
+         if (tc.ov == 0) {
+-            // Measure exact k4~ workspace byte delta vs pre-fix (image_rows = -1 endpoints only).
++            // Compare the same materialized and streaming seeds without the mixed image splits.
+             var pre_wp: buffers.Plan = .{ .a = aa };
+             const o4 = ws.k4OptionsRows(@import("image_opts.zig").planOptions(&f), tc.cap);
+             const top4 = try fp.lastStartWith(&f, o4, enc, tc.cap, .encoder);
+-            for ([_]i64{ 0, top4 }) |start| {
+-                const cs = try bp.emitReplay(aa, &cfg, tc.w, o4, enc, tc.cap, start, .encoder);
++            for ([_]i64{ 0, top4, 0 }, 0..) |start, i| {
++                const n = if (i == 2) 2049 else tc.cap;
++                const cs = try bp.emitReplay(aa, &cfg, tc.w, o4, enc, n, start, .encoder);
+                 try pre_wp.add(try bp.ownCalls(aa, cs, fp.K4.tag));
+             }
+             try @import("index_scratch.zig").plan(&pre_wp, tc.cap, o4, &cfg, fp.K4.tag);
+@@ -531,7 +532,9 @@ test "BIAS_VL + GM_FP8 + PF_DENSE_FP8: mixed <128-row VL splits stay bound and w
+             const below: u64 = ws.fp8Below(base)[0];
+             const sh_act_bytes: u64 = std.mem.alignForward(u64, below * iw * 4, 256);
+             const ex_xg_bytes: u64 = std.mem.alignForward(u64, below * @as(u64, cfg.topk) * iw * 2, 256);
+-            const pf_xh_bytes: u64 = if (pre_wp.sizes.contains("s.k4~pf.xh")) 0 else std.mem.alignForward(u64, below * @as(u64, cfg.hidden) * 2, 256);
++            // A mixed-width pack can already reserve a smaller xh buffer. Only its growth costs extra.
++            const prior_xh = std.mem.alignForward(u64, pre_wp.sizes.get("s.k4~pf.xh") orelse 0, 256);
++            const pf_xh_bytes = std.mem.alignForward(u64, below * @as(u64, cfg.hidden) * 2, 256) -| prior_xh;
+             try testing.expectEqual(sh_act_bytes + pf_xh_bytes, delta_unshared_alias);
+             try testing.expectEqual(sh_act_bytes + ex_xg_bytes + pf_xh_bytes, delta_unshared_raw);
+             // Under PF_WS_SHARE=1 (k4Trim), all <min_rows fallback roles share the forward's 2K plan: 0 extra k4~ bytes.
+diff --git a/zig/src/families/deepseek_v41/prepared_only_test.zig b/zig/src/families/deepseek_v41/prepared_only_test.zig
+index 9bb46a26b..7d340f808 100644
+--- a/zig/src/families/deepseek_v41/prepared_only_test.zig
++++ b/zig/src/families/deepseek_v41/prepared_only_test.zig
+@@ -287,6 +287,10 @@ test "prepared-only: actual write and boot environment works after source deleti
+     try tmp.dir.deleteTree(io, "checkpoint");
+     try env.set("TF_DSV41_PREPARED_ONLY", "1");
+     try env.set("TF_DSV41_PREPARED_KEY", hex);
++    if (@import("builtin").os.tag != .linux) {
++        try t.expectError(error.PreparedPlatformUnsupported, only.fromEnv(a, io, 0, 1, false));
++        return;
++    }
+     var boot = (try only.fromEnv(a, io, 0, 1, false)).?;
+     defer boot.deinit();
+     try t.expectEqualSlices(u8, &cache.pack_digest, &try packIdentity(io, &boot.pack, &boot.cache));
+diff --git a/zig/src/families/deepseek_v41/prepared_read.zig b/zig/src/families/deepseek_v41/prepared_read.zig
+index 99f5cb109..f77bc169a 100644
+--- a/zig/src/families/deepseek_v41/prepared_read.zig
++++ b/zig/src/families/deepseek_v41/prepared_read.zig
+@@ -36,7 +36,7 @@ const Piece = struct {
+
+     /// The drive writes it where it belongs; any other piece fits `staged_bytes`.
+     fn straight(p: Piece) bool {
+-        return std.mem.isAligned(@intFromPtr(p.into.ptr), direct_io.alignment) and p.into.len % direct_io.alignment == 0;
++        return p.offset % direct_io.alignment == 0 and std.mem.isAligned(@intFromPtr(p.into.ptr), direct_io.alignment) and p.into.len % direct_io.alignment == 0;
+     }
+ };
+
+@@ -44,15 +44,16 @@ fn cut(gpa: Allocator, payloads: []const Payload) !std.ArrayList(Piece) {
+     var pieces: std.ArrayList(Piece) = .empty;
+     errdefer pieces.deinit(gpa);
+     for (payloads) |p| {
+-        if (p.offset % direct_io.alignment != 0) return error.BadEntry;
+-        const whole = std.mem.isAligned(@intFromPtr(p.into.ptr), direct_io.alignment);
++        // The file format uses 4 KiB pages. A wider OS page needs room for the leading bytes in stage.
++        if (p.offset % 4096 != 0) return error.BadEntry;
++        const whole = p.offset % direct_io.alignment == 0 and std.mem.isAligned(@intFromPtr(p.into.ptr), direct_io.alignment);
+         var at: usize = 0;
+         while (at < p.into.len) {
+             const left = p.into.len - at;
+             const n = if (whole and left >= direct_io.alignment)
+                 @min(piece_bytes, std.mem.alignBackward(usize, left, direct_io.alignment))
+             else
+-                @min(staged_bytes, left);
++                @min(staged_bytes - (p.offset + at) % direct_io.alignment, left);
+             try pieces.append(gpa, .{ .into = p.into[at..][0..n], .offset = p.offset + at });
+             at += n;
+         }
+diff --git a/zig/src/families/deepseek_v41/request_admission_test.zig b/zig/src/families/deepseek_v41/request_admission_test.zig
+index 6ab5b1fa7..bc7ef8218 100644
+--- a/zig/src/families/deepseek_v41/request_admission_test.zig
++++ b/zig/src/families/deepseek_v41/request_admission_test.zig
+@@ -45,7 +45,7 @@ const Host = struct {
+         h.sent += 1;
+         if (h.fail) |err| return err;
+         for (spills) |id| _ = try h.store.evict(id);
+-        try h.store.settleAll();
++        try h.store.settleFor(need);
+         h.spills += spills.len;
+         h.kx.slot.reserve(need);
+         if (hit) |entry| {
+@@ -239,7 +239,7 @@ test "a resume from an entry on its way to NVMe is admitted with pages of its ow
+     try t.expectEqual(plan.need, plan.want);
+     try t.expectEqualSlices(u32, &.{second}, spills.items); // the write in flight frees none: the second turn holds its pages
+     for (spills.items) |id| _ = try store.evict(id);
+-    try store.settleAll();
++    try store.settleFor(plan.need);
+     try t.expect(!store.entry(first).ram);
+     slot.reserve(plan.need);
+     var got = (try store.settle(try store.beginRestore(hit.id, slot))).?;
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index da2ffada5..d3483ab30 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -618,8 +618,8 @@ pub const Sessions = struct {
+
+     fn applyAdmit(s: *Sessions, need: u32, spills: []const u32) !void {
+         for (spills) |id| _ = try s.store.evict(id);
+-        // planSpill counted the pages of every entry on its way out: free only once those parks settled
+-        if (spills.len > 0 or s.store.pool.available() < need) try s.store.settleAll();
++        // Wait only for the pages this admission needs. Later parks keep running.
++        try s.store.settleFor(need);
+         s.stats.spills += spills.len;
+         s.kx.slot.reserve(need);
+     }
+diff --git a/zig/src/families/deepseek_v41/world3_test.zig b/zig/src/families/deepseek_v41/world3_test.zig
+index 68155d0ae..ade33798f 100644
+--- a/zig/src/families/deepseek_v41/world3_test.zig
++++ b/zig/src/families/deepseek_v41/world3_test.zig
+@@ -1,4 +1,4 @@
+-//! Rank files on a synthetic pack: the even worlds pinned to main, three ranks checked against the stored bytes.
++//! Rank files on a synthetic pack: the even worlds pinned to ArcFlash 0258, three ranks checked against the stored bytes.
+
+ const std = @import("std");
+ const testing = std.testing;
+@@ -122,7 +122,7 @@ const Fixture = struct {
+     }
+ };
+
+-test "worlds one, two and four: rank files keep their main bytes" {
++test "worlds one, two and four: rank files keep their ArcFlash 0258 bytes" {
+     const a = testing.allocator;
+     const io = testing.io;
+     var f: Fixture = undefined;
+@@ -130,8 +130,8 @@ test "worlds one, two and four: rank files keep their main bytes" {
+     defer f.deinit(a);
+     const pins = [_]struct { world: u32, hex: []const u8 }{
+         .{ .world = 1, .hex = "93c42adbc0adb4e50036c743613c41cc7be72d17b38f1061e2912ec787ac85c6" },
+-        .{ .world = 2, .hex = "54a3f8703840a210c409b673e96f4acfb665abba13c344aa62cb197b98376442" },
+-        .{ .world = 4, .hex = "272a15e624d30215336f243f6789a62b6fdb2029680e78f701b63d9cbde74bcb" },
++        .{ .world = 2, .hex = "47033bcf431ac6eb94f4131052debd172f2d27ff04c5fab053df4126c4249b4e" },
++        .{ .world = 4, .hex = "4d2007d0b84b71d2f2170be87b82faef68129887c8bf9805bad586fe11db8962" },
+     };
+     for (pins) |pin| {
+         const hex = try rankFiles(a, io, f.root, &f.pack, &f.c, pin.world);
+diff --git a/zig/src/families/deepseek_v41/world4_plan_test.zig b/zig/src/families/deepseek_v41/world4_plan_test.zig
+index 9fc4a7aff..f95b1255b 100644
+--- a/zig/src/families/deepseek_v41/world4_plan_test.zig
++++ b/zig/src/families/deepseek_v41/world4_plan_test.zig
+@@ -74,12 +74,12 @@ fn plansDigest(worlds: []const u32) ![64]u8 {
+     return std.fmt.bytesToHex(digest, .lower);
+ }
+
+-test "world four: world one and two plans retain their main fingerprint" {
++test "world four: world one and two plans retain their ArcFlash 0258 fingerprint" {
+     const hex = try plansDigest(&.{ 1, 2 });
+-    try std.testing.expectEqualStrings("0b2e082e4d244eec2d631a0da6f4495a5ccf73259f9384faea2167507169b5f5", &hex);
++    try std.testing.expectEqualStrings("cb0b964d7289f39f3631e34e4f9ee226f72f942ad64635f71883d95d87e0571b", &hex);
+ }
+
+-test "world four: its own plans retain their main fingerprint" {
++test "world four: its own plans retain their ArcFlash 0258 fingerprint" {
+     const hex = try plansDigest(&.{4});
+-    try std.testing.expectEqualStrings("0e980dd2b1df61f26511b6c993e2e581bd88c38da2882dbaf71585a1ec981b7d", &hex);
++    try std.testing.expectEqualStrings("75d3492adb11bc398e6269c973fd4b069af2b79ab81131b8d9ae608528474b36", &hex);
+ }
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 5fcb7f6b9..abb2ba4b4 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -457,28 +457,32 @@ pub const Store = struct {
+         try s.trimDiskTo(@min(d.opts.budget, d.used -| room));
+     }
+
++    fn settleOldest(s: *Store) !void {
++        if (try s.settle(s.pending.items[0])) |r| {
++            var rr = r;
++            rr.deinit(s.gpa);
++        }
++    }
++
+     /// Settles every pending job in submission order (one rank, or the plan's "settle all").
+     pub fn settleAll(s: *Store) !void {
+-        while (s.pending.items.len > 0) {
+-            if (try s.settle(s.pending.items[0])) |r| {
+-                var rr = r;
+-                rr.deinit(s.gpa);
+-            }
+-        }
++        while (s.pending.items.len > 0) try s.settleOldest();
++    }
++
++    /// Ranks have the same pages and pending jobs. Stop at the same job once the reservation fits.
++    pub fn settleFor(s: *Store, need: u32) !void {
++        while (s.pending.items.len > 0 and s.pool.available() < need) try s.settleOldest();
+     }
+
+     /// Settle ready jobs in order. Above the bound wait for the oldest, otherwise agree on readiness first.
+     pub fn settleReady(s: *Store, most: usize) !void {
+         while (s.pending.items.len > 0) {
+-            const j = s.pending.items[0];
+             if (s.pending.items.len <= most) {
+-                const ready = if (s.agree) |a| try a.all(a.ctx, j.done()) else j.done();
++                const done = s.pending.items[0].done();
++                const ready = if (s.agree) |a| try a.all(a.ctx, done) else done;
+                 if (!ready) return;
+             }
+-            if (try s.settle(j)) |r| {
+-                var rr = r;
+-                rr.deinit(s.gpa);
+-            }
++            try s.settleOldest();
+         }
+     }
+
+@@ -669,7 +673,7 @@ pub const Store = struct {
+     }
+
+     /// RAM entries to let go of (coldest first, never keep) so need pages are free: [] if they are, null if impossible.
+-    /// Pages of parks in flight count as free: the caller settles them (`settleAll`) before it takes the pages.
++    /// Pages of parks in flight count as free: the caller settles them (`settleFor`) before it takes the pages.
+     pub fn planSpill(s: *Store, need: u32, keep: []const u32, out: *std.ArrayList(u32)) !bool {
+         out.clearRetainingCapacity();
+         var avail = s.pool.available();
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 897310061..7fb1c6f88 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -682,6 +682,28 @@ test "background writes: a queued restore jumps ahead of queued parks on the sin
+     try testing.expectEqual(@as(u32, 96 - 4), r.pool.available());
+ }
+
++test "background writes: an admission waits for the writes whose pages it needs, and for no other" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "background-need");
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{ .ram_bytes = 3000, .async_io = true });
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    for (1..5) |chat| _ = try put(gpa, &r, s, @intCast(chat), 10);
++    try testing.expectEqual(@as(usize, 3), r.store.pending.items.len);
++    const free = r.pool.available();
++    try r.store.settleFor(free); // enough pages already: no write is waited for
++    try testing.expectEqual(@as(usize, 3), r.store.pending.items.len);
++    try r.store.settleFor(free + 11); // the oldest frees 10, the next one the rest
++    try testing.expectEqual(@as(usize, 1), r.store.pending.items.len);
++    try testing.expectEqual(free + 20, r.pool.available());
++    try r.store.settleFor(free + 1000); // more than there is: every write settles, then it ends
++    try testing.expectEqual(@as(usize, 0), r.store.pending.items.len);
++}
++
+ /// One rank of the trim scenario: chats of 3, 5 and 7 pages through a small tier (odd counts: the ranks' files differ).
+ fn trimScenario(gpa: std.mem.Allocator, root: []const u8, world: u32, rank: u32, trace: *std.ArrayList(u64)) !void {
+     var r: Rank = undefined;

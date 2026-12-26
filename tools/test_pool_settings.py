@@ -36,6 +36,16 @@ detect_links() {
             path.write_text("#!/bin/sh\nexit 1\n")
             path.chmod(0o700)
 
+        if not shutil.which("flock"):
+            # macOS has the same advisory lock in the standard library, without the Linux CLI.
+            lock = self.root / "flock"
+            lock.write_text("""#!/usr/bin/env python3
+import fcntl, sys
+assert sys.argv[1:] == ["-n", "8"]
+fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+""")
+            lock.chmod(0o700)
+
     def launch(self, **settings):
         env = dict(PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
                    DRY_RUN="1", IMAGE="mock", PREPARE="0", VISION="0", SPARK_ATTIC="0", **settings)
@@ -59,6 +69,31 @@ detect_links() {
                     if rank == 0:
                         self.assertEqual(cmd[cmd.index("--context") + 1], str(context))
                         self.assertEqual(cmd[cmd.index("--parallel") + 1], str(slots))
+
+    def test_session_controls_on_both_ranks(self):
+        for disk, value in (("1", "1"), ("1", "0"), ("0", "1")):
+            with self.subTest(disk=disk, value=value):
+                result = self.launch(WORKER="test-peer", SESSION_DISK=disk, SESSION_ASYNC=value,
+                                     SESSION_DISK_KEEP="1")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
+                self.assertEqual(len(commands), 2)
+                for cmd in commands:
+                    emitted = [x for x in cmd if x.startswith("TF_DSV41_SESSION_ASYNC=")]
+                    self.assertEqual(emitted, ["TF_DSV41_SESSION_ASYNC=" + value] if disk == "1" else [])
+                    self.assertFalse(any("SESSION_DISK_KEEP" in x for x in cmd))
+                    self.assertEqual(any(x.endswith(":/sessions") for x in cmd), disk == "1")
+
+    def test_session_checks_precede_worker_setup(self):
+        for key, values in {"SESSION_DISK_KEEP": ("0", "-1", "01", "1.0", "1000", " 1", "2+2", "9" * 80),
+                            "SESSION_DISK_GIB": ("-1", "80G", "nan", "17179869184"),
+                            "SESSION_ASYNC": ("2", "yes")}.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    result = self.launch(**{key: value})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(key + " must be", result.stderr)
+                    self.assertNotIn("WORKER is not set", result.stderr)
 
     def test_bounds_before_worker_setup(self):
         for key, upper in [("CONTEXT", 1048576), ("PARALLEL", 16)]:

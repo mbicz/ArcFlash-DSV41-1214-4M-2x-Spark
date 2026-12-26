@@ -54,6 +54,11 @@ FABRIC_PEER=10.0.0.2
 
 # Optional: RAM-only sessions (no NVMe /sessions writes) or disable mid-chat rewind (0221)
 # SESSION_DISK=0
+# SESSION_ASYNC=1             # With disk sessions, write evictions in the background. Set 0 for synchronous writes.
+# SESSION_DISK_GIB=64         # GiB per session identity, per rank
+# SESSION_DISK_FLOOR_GIB=8    # Free space reserved on each filesystem
+# SESSION_DISK_KEEP=all       # Default keeps every cache. Opt in with 1..999 to trim old identities at startup.
+# With a count, cleanup protects locked and newest identities. Low space can trim more to fit the cap plus floor.
 # SESSION_REWIND=0
 
 # Optional: automatic vision sidecar placement by free RAM (0=head, 1=worker default, auto=freer node)

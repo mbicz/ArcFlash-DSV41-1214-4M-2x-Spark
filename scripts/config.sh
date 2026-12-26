@@ -413,6 +413,14 @@ SESSION_REWIND="${SESSION_REWIND:-${TF_DSV41_SESSION_REWIND:-1}}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
 SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
+# 0259/0260: the tier thread only exists for NVMe sessions.
+if [[ "$SESSION_DISK" == 1 ]]; then
+  SESSION_ASYNC="${SESSION_ASYNC:-${TF_DSV41_SESSION_ASYNC:-1}}"
+else
+  SESSION_ASYNC=0
+fi
+# Host-side retention is opt-in. Never prune a cache merely because a new image was installed.
+SESSION_DISK_KEEP="${SESSION_DISK_KEEP:-all}"
 # 0241: leave the engine's 8 GiB reserve in effect unless explicitly overridden.
 SESSION_DISK_FLOOR_GIB="${SESSION_DISK_FLOOR_GIB:-${TF_DSV41_SESSION_DISK_FLOOR_GIB:-}}"
 # NVMe session write-amp reducers (default 1: skip covered turns & write deltas)
@@ -768,6 +776,13 @@ check_runtime_memory_knobs() {
   fi
 }
 
+check_session_disk_knobs() {
+  [[ "$SESSION_ASYNC" =~ ^[01]$ ]] || die "SESSION_ASYNC must be 0 or 1"
+  [[ "$SESSION_DISK_KEEP" == all || "$SESSION_DISK_KEEP" =~ ^[1-9][0-9]{0,2}$ ]] ||
+    die "SESSION_DISK_KEEP must be all or an integer from 1 to 999"
+  check_nonneg_finite_gib SESSION_DISK_GIB "$SESSION_DISK_GIB"
+}
+
 check_session_fairness() {
   check_nonneg_finite_gib SESSION_DISK_FLOOR_GIB "$SESSION_DISK_FLOOR_GIB"
   [[ "$PREFILL_OWE_ALONE" =~ ^[01]$ ]] || die "PREFILL_OWE_ALONE must be 0 or 1"
@@ -963,6 +978,7 @@ dsv41_engine_env() {
   if [[ "$SESSION_DISK" == 1 ]]; then
     _out+=(
       "TF_DSV41_SESSION_DISK=/sessions"
+      "TF_DSV41_SESSION_ASYNC=$SESSION_ASYNC"
       "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
       "TF_DSV41_SESSION_DISK_MIN=1024"
     )
@@ -1080,7 +1096,10 @@ dsv41_engine_env() {
   [[ -z "${CALIB_FILE:-}" ]] || _out+=("TF_DSV41_CALIB_FILE=$CALIB_FILE")
   if [[ -n "${EXTRA_TF_ENV:-}" ]]; then
     local _kv
-    for _kv in $EXTRA_TF_ENV; do _out+=("$_kv"); done
+    for _kv in $EXTRA_TF_ENV; do
+      [[ "$SESSION_DISK" == 1 || "$_kv" != TF_DSV41_SESSION_ASYNC=* ]] || continue
+      _out+=("$_kv")
+    done
   fi
   [[ "$VISION" != "1" ]] || _out+=(
     "TF_DSV41_VISION_ADDR=${VISION_ADDR:-127.0.0.1:$VISION_PORT}"

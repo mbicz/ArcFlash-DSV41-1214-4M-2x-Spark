@@ -55,7 +55,7 @@ class Profiles(unittest.TestCase):
             self.assertEqual([arg for arg in args if arg.startswith(setting)], expected, key)
 
     def engine(self, **env):
-        return self.bash("-euc", 'source scripts/config.sh; check_session_fairness; check_prefill_rows; '
+        return self.bash("-euc", 'source scripts/config.sh; check_session_fairness; check_session_disk_knobs; check_prefill_rows; '
                          'dsv41_engine_env args; printf "%s\n" "${args[@]}"', **env).splitlines()
 
     def test_v140_runtime_opt_ins(self):
@@ -211,6 +211,30 @@ class Profiles(unittest.TestCase):
             for key in ("SESSION_MIN", "ADMIT_COALESCE_MS", "L2PF_ROWS"):
                 self.assertFalse(any(a.startswith("TF_DSV41_" + key + "=") for a in args))
 
+    def test_async_parks_follow_the_disk_tier(self):
+        key = "TF_DSV41_SESSION_ASYNC"
+        for profile in ("turbo", "quality", "balanced", "strict", "rb-quality", "sprint"):
+            with self.subTest(profile=profile):
+                disk = profile not in ("rb-quality", "sprint")
+                args = self.engine(PROFILE=profile)
+                self.assertEqual([v for v in args if v.startswith(key + "=")], [key + "=1"] if disk else [])
+                self.assertEqual("TF_DSV41_SESSION_DISK=/sessions" in args, disk)
+                self.assertFalse(any("SESSION_DISK_KEEP" in v for v in args))
+                if not disk:
+                    self.assertEqual(args, self.engine(PROFILE=profile, SESSION_ASYNC="1"))
+                    self.assertEqual(args, self.engine(PROFILE=profile, TF_DSV41_SESSION_ASYNC="1"))
+                    self.assertEqual(args, self.engine(PROFILE=profile, EXTRA_TF_ENV=key + "=1"))
+                    self.assertIn(key + "=1", self.engine(PROFILE=profile, SESSION_DISK="1"))
+        for name in ("SESSION_ASYNC", key):
+            for value in ("0", "1"):
+                args = self.engine(SESSION_DISK="1", **{name: value})
+                self.assertEqual([v for v in args if v.startswith(key + "=")], [key + "=" + value])
+                self.assertFalse(any(v.startswith(key + "=") for v in self.engine(SESSION_DISK="0", **{name: value})))
+            for bad in ("true", "01", "-1", "2"):
+                with self.subTest(name=name, bad=bad), self.assertRaises(subprocess.CalledProcessError):
+                    self.engine(**{name: bad})
+        self.assertEqual(self.engine(SESSION_ASYNC="0", TF_DSV41_SESSION_ASYNC="1"), self.engine(SESSION_ASYNC="0"))
+
     def test_session_reserve_and_solo_prefill(self):
         floor = "TF_DSV41_SESSION_DISK_FLOOR_GIB"
         owe = "TF_DSV41_PREFILL_OWE_ALONE"
@@ -233,16 +257,16 @@ class Profiles(unittest.TestCase):
                     with self.subTest(key=key, value=bad), self.assertRaises(subprocess.CalledProcessError):
                         self.engine(**{prefix + key: bad})
 
-    def test_switch_clears_v130_settings(self):
+    def test_switch_clears_preset_settings_but_preserves_cache_retention(self):
         local = self.root / "scripts/local.sh"
         keys = ("SESSION_MIN", "ADMIT_COALESCE_MS", "L2PF_ROWS", "GRAPHS_MAX", "PF_WS_FLOOR_GIB",
                 "MHC_PF_FP8_COMM", "PF_EXPERT_TOPP", "FORESPARK_BLEND", "FORESPARK_HOST_MS", "ATTN_WR_MAX_ROWS",
                 "PREFILL_DECODE_ROWS", "PREFILL_SHARE", "PREFILL_OWE_ALONE", "SESSION_DISK_FLOOR_GIB",
-                "ENGRAM_OWN_PF")
-        local.write_text("PROFILE=sprint\nPORT=9000\n" + "".join(
+                "ENGRAM_OWN_PF", "SESSION_ASYNC")
+        local.write_text("PROFILE=sprint\nPORT=9000\nSESSION_DISK_KEEP=3\n" + "".join(
             f"{key}=1\nexport TF_DSV41_{key}=1\n" for key in keys))
         self.bash("scripts/switch.sh", "quality", "--no-restart")
-        self.assertEqual(local.read_text(), "PROFILE=quality\nPORT=9000\n")
+        self.assertEqual(local.read_text(), "PROFILE=quality\nPORT=9000\nSESSION_DISK_KEEP=3\n")
 
     def test_engram_owned_prefill_is_opt_in_and_independent_of_x8(self):
         key = "TF_DSV41_ENGRAM_OWN_PF"
