@@ -256,6 +256,8 @@ KV_SPLIT_UNION_MIB="${KV_SPLIT_UNION_MIB:-256}"
 # and PREFILL_CHUNK/PREFILL_ROWS <= 2048 is requested, PF_8K auto-defaults to 0 so serve_knobs
 # and kv/sched stay in sync.
 PF_4K="${PF_4K:-0}"
+# Independent of decode pruning. Keep off until prefill quality is qualified.
+PF_EXPERT_TOPP="${PF_EXPERT_TOPP:-${TF_DSV41_PF_EXPERT_TOPP:-0}}"
 PF_PHASE_PROFILE="${PF_PHASE_PROFILE:-${TF_DSV41_PF_PHASE_PROFILE:-0}}"
 PF_16K="${PF_16K:-${TF_DSV41_PF_16K:-0}}"
 PF_16K_MEMORY_OK="${PF_16K_MEMORY_OK:-${TF_DSV41_PF_16K_MEMORY_OK:-0}}"
@@ -674,6 +676,9 @@ check_prefill_rows() {
     die "PREFILL_EVEN_ROWS must be 0..16256 in multiples of 16"
   [[ "$ADMIT_COALESCE_MS" =~ ^[0-9]{1,2}$ ]] && (( 10#$ADMIT_COALESCE_MS <= 50 )) ||
     die "ADMIT_COALESCE_MS must be 0..50"
+  [[ "$PF_EXPERT_TOPP" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]] &&
+    LC_ALL=C awk -v p="$PF_EXPERT_TOPP" 'BEGIN { exit !(p+0 == 0 || (p+0 > 0.5 && p+0 <= 1)) }' ||
+    die "PF_EXPERT_TOPP must be 0 (off) or in (0.5, 1]"
   [[ "$PF_PHASE_PROFILE" =~ ^[01]$ ]] || die "PF_PHASE_PROFILE must be 0 or 1"
   [[ "$PF_16K" =~ ^[01]$ && "$PF_16K_MEMORY_OK" =~ ^[01]$ ]] || die "PF_16K and PF_16K_MEMORY_OK must be 0 or 1"
   if [[ "$PF_16K" == 1 ]]; then
@@ -898,6 +903,7 @@ dsv41_engine_env() {
   [[ -z "${PROGRAMS_MAX:-}" ]] || _out+=("TF_DSV41_PROGRAMS_MAX=$PROGRAMS_MAX")
   [[ -z "${DRAFT_GRAPHS_MAX:-}" ]] || _out+=("TF_DSV41_DRAFT_GRAPHS_MAX=$DRAFT_GRAPHS_MAX")
   [[ -z "${LOOKUP_MAX_ROWS:-}" ]] || _out+=("TF_DSV41_MAX_ROWS=$LOOKUP_MAX_ROWS")
+  [[ "$PF_EXPERT_TOPP" == 0 ]] || _out+=("TF_DSV41_PF_EXPERT_TOPP=$PF_EXPERT_TOPP")
   [[ -z "${EXPERT_TOPP:-}" ]] || _out+=("TF_DSV41_EXPERT_TOPP=$EXPERT_TOPP")
   [[ -z "${NUCLEUS:-}" ]] || _out+=("TF_DSV41_NUCLEUS=$NUCLEUS")
   [[ "${ROCE_CHUNKED_KB:-0}" == 0 ]] || _out+=("TF_TP_ROCE_CHUNKED_KB=$ROCE_CHUNKED_KB")

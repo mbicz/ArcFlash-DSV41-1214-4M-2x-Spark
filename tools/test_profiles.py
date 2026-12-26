@@ -72,6 +72,21 @@ class Profiles(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(subprocess.CalledProcessError):
                     self.engine(**{key: value})
 
+    def test_prefill_pruning_requires_separate_opt_in(self):
+        name = "TF_DSV41_PF_EXPERT_TOPP"
+        for profile in ("quality", "rb-quality", "turbo", "sprint"):
+            defaults = self.engine(PROFILE=profile)
+            self.assertFalse(any(arg.startswith(name + "=") for arg in defaults))
+            on = self.engine(PROFILE=profile, PF_EXPERT_TOPP="0.85")
+            self.assertEqual(on.count(name + "=0.85"), 1)
+            self.assertEqual([arg for arg in on if not arg.startswith(name + "=")], defaults)
+        for key in ("PF_EXPERT_TOPP", name):
+            for value in ("0.0", ".85", "1"):
+                self.assertIn(name + "=" + value, self.engine(**{key: value}))
+            for bad in ("-1", "0.1", "0.5", "1.01", "NaN", "inf", "auto"):
+                with self.subTest(key=key, value=bad), self.assertRaises(subprocess.CalledProcessError):
+                    self.engine(**{key: bad})
+
     def test_forespark_pricing(self):
         for prefix in ("", "TF_DSV41_"):
             args = self.engine(**{prefix + "FORESPARK_BLEND": "0.35", prefix + "FORESPARK_HOST_MS": "0.75"})
