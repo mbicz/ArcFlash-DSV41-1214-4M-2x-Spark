@@ -1,0 +1,75 @@
+From 11c9c09a5d1303f4e27d80dcff9e3102710150fa Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Fri, 25 Dec 2026 20:20:37 -0500
+Subject: [PATCH] dsv41: seed materialized index roles for shorter PF_16K
+ segments
+
+---
+ .../deepseek_v41/forward_prefill_k4.zig       |  8 +++--
+ .../deepseek_v41/index_scratch_test.zig       | 32 +++++++++++++++++++
+ 2 files changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index a8be35e5a..d74919a06 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -62,10 +62,14 @@ pub fn planTier(f: *Forward, wp: *buffers.Plan, rows: u32, layers: []const u32,
+         const enc = try encoderLayers(f, layers);
+         const o4 = k4OptionsRows(image_opts.planOptions(f), seg_rows);
+         const top4 = try lastStartWith(f, o4, enc, seg_rows, .encoder);
+-        for ([_]i64{ 0, top4 }) |start| {
++        // A full tier can stream even at start zero. Seed the first smaller
++        // materialised program before index_scratch sizes its roles and k4Trim shares them.
++        for ([_]i64{ 0, top4, 0 }, 0..) |start, i| {
++            if (i == 2 and seg_rows <= rows) continue;
++            const n = if (i == 2) rows + 1 else seg_rows;
+             var ka = std.heap.ArenaAllocator.init(f.gpa);
+             defer ka.deinit();
+-            const cs = try block_prefill.emitReplay(ka.allocator(), f.cfg, f.widths, o4, enc, seg_rows, start, .encoder);
++            const cs = try block_prefill.emitReplay(ka.allocator(), f.cfg, f.widths, o4, enc, n, start, .encoder);
+             try wp.add(try block_prefill.ownCalls(ka.allocator(), cs, K4.tag));
+         }
+         if (o4.image_rows < 0) {
+diff --git a/zig/src/families/deepseek_v41/index_scratch_test.zig b/zig/src/families/deepseek_v41/index_scratch_test.zig
+index 58f9eb91b..d04f64cf2 100644
+--- a/zig/src/families/deepseek_v41/index_scratch_test.zig
++++ b/zig/src/families/deepseek_v41/index_scratch_test.zig
+@@ -167,3 +167,35 @@ test "prefill plan: segments of 17..33 rows write the spare streams within the p
+         };
+     }
+ }
++
++test "PF_16K: short first segments bind every role before and after workspace sharing" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    var layers: [25]u32 = undefined;
++    for (&layers, 0..) |*l, i| l.* = @intCast(i);
++    const o: block.Options = .{ .gm_v2 = .one, .limit = 299008, .rope_rows = 315264, .index_budget = 64 << 20, .taps = true };
++    var f = @import("forward.zig").Forward.init(a, &cfg, &w, o, undefined, undefined);
++    f.layers = &layers;
++    var state: fp.State = .{ .mode = .replay, .k4 = true, .k4ws = .{ .seg_rows = 16256 } };
++    f.prefill_state = &state;
++    var p: buffers.Plan = .{ .a = a };
++    try fp.planPrograms(&f, &p, 2048, &layers);
++    var wp: buffers.Plan = .{ .a = a };
++    try ws.planWorkspace(&f, &wp, 2048, &layers);
++    var keep: bp.Keep = .empty;
++    for ([_]bool{ false, true }) |share| {
++        if (share) try fp.k4Trim(a, &wp, &p, &keep);
++        for ([_]i64{ 3952, 2049, 2064, 4096, 7024, 8064, 8191, 8192, 16256 }) |n| {
++            var tmp = std.heap.ArenaAllocator.init(t.allocator);
++            defer tmp.deinit();
++            const ta = tmp.allocator();
++            const plain = try bp.emitReplay(ta, &cfg, &w, ws.k4OptionsRows(o, 16256), layers[0..21], n, 0, .encoder);
++            try covered(ta, try bp.ownCallsKeep(ta, plain, fp.K4.tag, &keep), &p, &wp);
++        }
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+
