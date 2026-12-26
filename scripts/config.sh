@@ -323,6 +323,8 @@ ENGRAM_DEDUP="${ENGRAM_DEDUP:-1}"
 TOKEN_CACHE="${TOKEN_CACHE:-1}"
 BATCH_SHORT="${BATCH_SHORT:-${TF_DSV41_BATCH_SHORT:-512}}"
 PREFILL_SHARE="${PREFILL_SHARE:-0.92}"
+# 0244: charge prompt work only when a decoder was already active.
+PREFILL_OWE_ALONE="${PREFILL_OWE_ALONE:-${TF_DSV41_PREFILL_OWE_ALONE:-0}}"
 PREFILL_CONCURRENT="${PREFILL_CONCURRENT:-${TF_DSV41_PREFILL_CONCURRENT:-6}}"
 ROUTER_SK="${ROUTER_SK:-0}"
 BRANCHES="${BRANCHES:-1}"
@@ -346,6 +348,8 @@ SESSION_REWIND="${SESSION_REWIND:-${TF_DSV41_SESSION_REWIND:-1}}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
 SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
+# 0241: leave the engine's 8 GiB reserve in effect unless explicitly overridden.
+SESSION_DISK_FLOOR_GIB="${SESSION_DISK_FLOOR_GIB:-${TF_DSV41_SESSION_DISK_FLOOR_GIB:-}}"
 # NVMe session write-amp reducers (default 1: skip covered turns & write deltas)
 SESSION_SKIP_COVERED="${SESSION_SKIP_COVERED:-${TF_DSV41_SESSION_SKIP_COVERED:-1}}"
 SESSION_DELTA="${SESSION_DELTA:-${TF_DSV41_SESSION_DELTA:-1}}"
@@ -692,6 +696,11 @@ check_runtime_memory_knobs() {
   fi
 }
 
+check_session_fairness() {
+  check_nonneg_finite_gib SESSION_DISK_FLOOR_GIB "$SESSION_DISK_FLOOR_GIB"
+  [[ "$PREFILL_OWE_ALONE" =~ ^[01]$ ]] || die "PREFILL_OWE_ALONE must be 0 or 1"
+}
+
 check_prefill_rows() {
   local v name
   if [[ -n "$ATTN_WR_MAX_ROWS" ]]; then
@@ -870,6 +879,7 @@ dsv41_engine_env() {
       "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
       "TF_DSV41_SESSION_DISK_MIN=1024"
     )
+    [[ -z "$SESSION_DISK_FLOOR_GIB" ]] || _out+=("TF_DSV41_SESSION_DISK_FLOOR_GIB=$SESSION_DISK_FLOOR_GIB")
   fi
   [[ -z "$SESSION_SKIP_COVERED" ]] || _out+=("TF_DSV41_SESSION_SKIP_COVERED=$SESSION_SKIP_COVERED")
   [[ -z "$SESSION_DELTA" ]] || _out+=("TF_DSV41_SESSION_DELTA=$SESSION_DELTA")
@@ -918,6 +928,7 @@ dsv41_engine_env() {
   [[ -z "${BATCH_SHORT:-}" ]] || _out+=("TF_DSV41_BATCH_SHORT=$BATCH_SHORT")
   [[ -z "${PREFILL_CONCURRENT:-}" ]] || _out+=("TF_DSV41_PREFILL_CONCURRENT=$PREFILL_CONCURRENT")
   # Mia multi-agent fairness & memory knobs
+  _out+=("TF_DSV41_PREFILL_OWE_ALONE=$PREFILL_OWE_ALONE")
   [[ -z "${PREFILL_SHARE:-}" ]] || _out+=("TF_DSV41_PREFILL_SHARE=$PREFILL_SHARE")
   [[ -z "${PREFILL_OLDEST_PCT:-}" ]] || _out+=("TF_DSV41_PREFILL_OLDEST_PCT=$PREFILL_OLDEST_PCT")
   [[ -z "${SERVE_DIP_GIB:-}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=$SERVE_DIP_GIB")

@@ -55,7 +55,7 @@ class Profiles(unittest.TestCase):
             self.assertEqual([arg for arg in args if arg.startswith(setting)], expected, key)
 
     def engine(self, **env):
-        return self.bash("-euc", 'source scripts/config.sh; check_prefill_rows; '
+        return self.bash("-euc", 'source scripts/config.sh; check_session_fairness; check_prefill_rows; '
                          'dsv41_engine_env args; printf "%s\n" "${args[@]}"', **env).splitlines()
 
     def test_quickwins_defaults_and_limits(self):
@@ -119,11 +119,33 @@ class Profiles(unittest.TestCase):
             for key in ("SESSION_MIN", "ADMIT_COALESCE_MS", "L2PF_ROWS"):
                 self.assertFalse(any(a.startswith("TF_DSV41_" + key + "=") for a in args))
 
+    def test_session_reserve_and_solo_prefill(self):
+        floor = "TF_DSV41_SESSION_DISK_FLOOR_GIB"
+        owe = "TF_DSV41_PREFILL_OWE_ALONE"
+        for profile in ("quality", "rb-quality", "turbo", "sprint", "balanced", "strict"):
+            args = self.engine(PROFILE=profile)
+            self.assertEqual([x for x in args if x.startswith(owe + "=")], [owe + "=0"], profile)
+            self.assertFalse(any(x.startswith(floor + "=") for x in args))
+            self.assertEqual(args.count("TF_DSV41_LIN2=1"), 1)
+        for prefix in ("", "TF_DSV41_"):
+            for value in ("0", "12.5", "17179869183"):
+                overrides = {prefix + "SESSION_DISK_FLOOR_GIB": value, prefix + "PREFILL_OWE_ALONE": "1"}
+                args = self.engine(SESSION_DISK="1", **overrides)
+                self.assertEqual(args.count(f"{floor}={value}"), 1)
+                self.assertEqual(args.count(owe + "=1"), 1)
+                off = self.engine(SESSION_DISK="0", **overrides)
+                self.assertFalse(any(x.startswith(floor + "=") for x in off))
+            for key, values in {"SESSION_DISK_FLOOR_GIB": ("-1", "nan", "inf", "17179869184"),
+                                "PREFILL_OWE_ALONE": ("2", "true", "-1")}.items():
+                for bad in values:
+                    with self.subTest(key=key, value=bad), self.assertRaises(subprocess.CalledProcessError):
+                        self.engine(**{prefix + key: bad})
+
     def test_switch_clears_v130_settings(self):
         local = self.root / "scripts/local.sh"
         keys = ("SESSION_MIN", "ADMIT_COALESCE_MS", "L2PF_ROWS", "GRAPHS_MAX", "PF_WS_FLOOR_GIB",
                 "MHC_PF_FP8_COMM", "PF_EXPERT_TOPP", "FORESPARK_BLEND", "FORESPARK_HOST_MS", "ATTN_WR_MAX_ROWS",
-                "PREFILL_DECODE_ROWS", "PREFILL_SHARE")
+                "PREFILL_DECODE_ROWS", "PREFILL_SHARE", "PREFILL_OWE_ALONE", "SESSION_DISK_FLOOR_GIB")
         local.write_text("PROFILE=sprint\nPORT=9000\n" + "".join(
             f"{key}=1\nexport TF_DSV41_{key}=1\n" for key in keys))
         self.bash("scripts/switch.sh", "quality", "--no-restart")

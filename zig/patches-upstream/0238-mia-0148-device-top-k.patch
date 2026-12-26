@@ -1,0 +1,66 @@
+From a48142d891fe7c8a80cbba30a9b527e9f08fd8a9 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Fri, 25 Dec 2026 22:44:50 -0500
+Subject: [PATCH] dsv41: preserve device candidates for top_k before chain
+ sampling
+
+Adapt MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks #334. This branch samples after candidate reuse and has no pre-sampled full round. Cover slot identity and chain parameters.
+---
+ .../deepseek_v41/dspark_slots_device.zig      |  8 +++++++-
+ .../deepseek_v41/slot_drafts_test.zig         | 20 +++++++++++++++++++
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 108d67d09..d71b16e3e 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -206,7 +206,7 @@ pub fn takeDevice(x: *SlotPass, asks: []const iface.Ask) !bool {
+         const h: []const i64 = @alignCast(std.mem.bytesAsSlice(i64, x.hscr.?.bytes[0 .. 8 * scr_len]));
+         for (x.order[0..asks.len], 0..) |i, j| {
+             const a = asks[i];
+-            if (a.slot != dl.slots[j] or h[scr_acc + 3 * j + 1] != a.anchor or h[scr_acc + 3 * j + 2] != @as(i64, @intCast(a.start))) ok = false;
++            if (!matchesDevice(a, dl.slots[j], h[scr_acc + 3 * j + 1], h[scr_acc + 3 * j + 2])) ok = false;
+         }
+     }
+     if (!ok) {
+@@ -223,6 +223,12 @@ pub fn takeDevice(x: *SlotPass, asks: []const iface.Ask) !bool {
+     return true;
+ }
+
++/// The device pass only prepared candidates. launchChain samples them with this ask's params,
++/// including top_k, after takeDevice establishes the slot, anchor and position.
++pub fn matchesDevice(a: iface.Ask, slot: u32, anchor: i64, start: i64) bool {
++    return a.slot == slot and a.anchor == anchor and a.start == start;
++}
++
+ pub fn collect(p: *anyopaque, out: []iface.Proposal) anyerror!void {
+     const x = self(p);
+     const b = x.begun orelse return error.NoPassBegun;
+diff --git a/zig/src/families/deepseek_v41/slot_drafts_test.zig b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+index 2a47e13d1..0bc418de4 100644
+--- a/zig/src/families/deepseek_v41/slot_drafts_test.zig
++++ b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+@@ -396,3 +396,23 @@ test "32 live slots: a row window over every slot, its accept, the groups' messa
+     try testing.expectEqual(@as(usize, S), got.len);
+     try testing.expectEqual(@as(u32, 531), got[31].anchor);
+ }
++
++test "device candidates survive top_k and the chain draws with the requested value" {
++    const matches = @import("dspark_slots_device.zig").matchesDevice;
++    for ([_]u32{ 0, 1, 20, 64 }) |k| {
++        const ask: @import("draft/iface.zig").Ask = .{
++            .slot = 2,
++            .anchor = 31,
++            .start = 10,
++            .params = .{ .seed = 7, .pos0 = 11, .top_k = k, .sampled = true, .temperature = 0.7, .top_p = 0.95 },
++        };
++        try testing.expect(matches(ask, 2, 31, 10));
++        try testing.expect(!matches(ask, 1, 31, 10));
++        try testing.expect(!matches(ask, 2, 32, 10));
++        try testing.expect(!matches(ask, 2, 31, 11));
++        var host: [48]u8 align(8) = undefined;
++        const args = dsd.Chain.stageArgs(&host, 1, &.{ask.anchor}, &.{ask.params});
++        const ipar: []const i64 = @alignCast(std.mem.bytesAsSlice(i64, args.ipar));
++        try testing.expectEqualSlices(i64, &.{ 7, 11, k, 1 }, ipar);
++    }
++}

@@ -1,0 +1,34 @@
+From 6de2d83c1be5ff6b604ac38d523bbba580857d0f Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Fri, 25 Dec 2026 22:44:50 -0500
+Subject: [PATCH] server: cover single-pass reply spans on long chats
+
+Adapt MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks #331. 0220 already contains 0147 verbatim. Exercise the missing-opener case without changing numeric effort.
+---
+ zig/src/server/prompt.zig | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
+index 09f68e94b..6b35bd3aa 100644
+--- a/zig/src/server/prompt.zig
++++ b/zig/src/server/prompt.zig
+@@ -460,3 +460,19 @@ test "thinking request: a quoted close is not a template-authored closing suffix
+     try std.testing.expect(!templateClosed(quoted, "</think>"));
+     try std.testing.expect(!templateClosed(.{ .text = "</think> H" }, "</think>"));
+ }
++
++test "reply spans: long history with an absent thinking opener and an incomplete final turn" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const turns = 4096;
++    const prompt = try a.alloc(u32, turns * 4 + 2);
++    for (0..turns) |i| prompt[i * 4 ..][0..4].* = .{ 1, 2, 3, 4 };
++    prompt[turns * 4 ..][0..2].* = .{ 1, 2 };
++    const spans = try spansBetween(a, prompt, .{ &.{ 1, 2 }, &.{ 1, 5 } }, &.{4});
++    try std.testing.expectEqual(turns, spans.len);
++    for (spans, 0..) |span, i| {
++        try std.testing.expectEqual(i * 4 + 2, span[0]);
++        try std.testing.expectEqual(i * 4 + 4, span[1]);
++    }
++}

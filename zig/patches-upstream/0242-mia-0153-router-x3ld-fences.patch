@@ -1,0 +1,156 @@
+From 18a9db5566f2a78494327ae0551297649b46ca24 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Fri, 25 Dec 2026 22:44:51 -0500
+Subject: [PATCH] cuda: fence router and x3ld ticket publication and
+ consumption
+
+Adapt MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks #341. Reuse the 0234 atomic. Fence all writers before arrival and all winning readers before reset, including both gate/up paths.
+---
+ zig/kernels/cuda/deepseek_v41/router_gemv.cu | 27 +++++++++++++--
+ zig/kernels/cuda/exl3_block/x3ld_epi.cu      | 35 +++++++++++++++-----
+ 2 files changed, 50 insertions(+), 12 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index f41d8c018..dbf895075 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -244,17 +244,38 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
+             if (q % a.maxm >= cpl[q / a.maxm]) a.gmem[q] = -1;
+ }
+
++__device__ __forceinline__ void fence_acq_gpu() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    asm volatile("fence.acq_rel.gpu;" ::: "memory");
++#else
++    __threadfence();
++#endif
++}
++
++__device__ __forceinline__ int atomic_add_acq_rel_gpu(int* p, int v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    int old;
++    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
++    return old;
++#else
++    __threadfence();
++    const int old = atomicAdd(p, v);
++    __threadfence();
++    return old;
++#endif
++}
++
+ // Fused tail body with caller-supplied last-CTA flag storage (lets route_tc_kernel reuse its 48 KiB staged tile).
+ template <int NW, bool GROUP>
+ __device__ __forceinline__ void tail_body(const Args& a, int r0, int nr, int tid, int* sh, int& last_sh) {
+     int* psh = sh;
+     const int lane = tid & 31, warp = tid >> 5;
+-    __threadfence();                                 // this CTA's logits visible device-wide before its arrival
++    fence_acq_gpu();                                 // this CTA's logits visible device-wide before its arrival
+     __syncthreads();                                 // (also: every thread is past the main loop's shared memory)
+-    if (tid == 0) last_sh = atomicAdd(a.cnt + blockIdx.y, 1) == (int)gridDim.x - 1;
++    if (tid == 0) last_sh = atomic_add_acq_rel_gpu(a.cnt + blockIdx.y, 1) == (int)gridDim.x - 1;
+     __syncthreads();
+     if (!last_sh) return;
+-    __threadfence();
++    fence_acq_gpu();
+     for (int r = warp; r < nr; r += NW)
+         select_row(a.lg + (size_t)(r0 + r) * a.E, a.bias, a.E, a.K, a.slots, a.scale, a.eps, a.kit,
+                    a.pick + (size_t)(r0 + r) * a.slots, a.wts + (size_t)(r0 + r) * a.slots, psh + r * a.slots, lane,
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index 75e6614fa..48b8a28fb 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -54,7 +54,15 @@ __device__ __forceinline__ void fill_down(const Fill& f, const int* __restrict__
+ #endif
+ }
+
+-// The arrival of a gate/up CTA in the WIDE form: release (its Z) and acquire (the other CTAs') in one atomic.
++__device__ __forceinline__ void fence_acq_gpu() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    asm volatile("fence.acq_rel.gpu;" ::: "memory");
++#else
++    __threadfence();
++#endif
++}
++
++// Publish this CTA's stores and acquire the preceding arrivals on the same ticket.
+ __device__ __forceinline__ int atomic_add_acq_rel_gpu(int* p, int v) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+     int old;
+@@ -268,16 +276,18 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+             }
+             *reinterpret_cast<float4*>(Z + (((size_t)mat * SK + split) * P + r) * N + nt0 * 16 + col) = s;
+         }
++        int* tk = a.ticket + ((size_t)u * MT + mtile) * gridDim.x + blockIdx.x;
++        fence_acq_gpu();
+         __syncthreads();
+         if (threadIdx.x == 0) {
+-            int* tk = a.ticket + ((size_t)u * MT + mtile) * gridDim.x + blockIdx.x;
+             const int arrivals = gridDim.y / MT;
+             const int last = atomic_add_acq_rel_gpu(tk, 1) == arrivals - 1;
+-            if (last) *tk = 0;
+             last_sh[0] = last;
+         }
+         __syncthreads();
+         if (!last_sh[0]) return;
++        fence_acq_gpu();
++        if (threadIdx.x == 0) *tk = 0;
+         for (int row = warp; row < 16; row += W) {
+             const int p = rows_sh[row];
+             if (p < 0) continue;
+@@ -304,18 +314,18 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+             *reinterpret_cast<float4*>(Z + (((size_t)mat * SK + split) * P + r) * N + nt0 * 16 + col) = s;
+         }
+         // ---- the last of the mats x SK CTAs of (u, tile, block): gateup_epilogue for the tile's rows ----
+-        __threadfence();
++        int* tk = a.ticket + ((size_t)u * MT + mtile) * gridDim.x + blockIdx.x;
++        fence_acq_gpu();
+         __syncthreads();
+         if (threadIdx.x == 0) {
+-            int* tk = a.ticket + ((size_t)u * MT + mtile) * gridDim.x + blockIdx.x;
+             const int arrivals = gridDim.y / MT;                     // mats x SK
+-            const int last = atomicAdd(tk, 1) == arrivals - 1;
+-            if (last) *tk = 0;                                       // every arrival is in: back to zero
++            const int last = atomic_add_acq_rel_gpu(tk, 1) == arrivals - 1;
+             last_sh[0] = last;
+         }
+         __syncthreads();
+         if (!last_sh[0]) return;
+-        __threadfence();
++        fence_acq_gpu();
++        if (threadIdx.x == 0) *tk = 0;
+         for (int row = warp; row < 16; row += W) {
+             const int p = rows_sh[row];
+             if (p < 0) continue;
+@@ -350,6 +360,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         }
+         // ---- a ticket per (row, block): the arrival of the row's last live slot combines it ----
+         // Publish every warp's y before the ticket release. The second barrier shares the winner's acquire.
++        fence_acq_gpu();
+         __syncthreads();
+         if (threadIdx.x < 16) {
+             int last = 0;
+@@ -363,16 +374,22 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                 }
+                 int* tk = a.ticket + (size_t)r * gridDim.x + blockIdx.x;
+                 last = atomic_add_acq_rel_gpu(tk, 1) == live - 1;
+-                if (last) *tk = 0;
+             }
+             last_sh[threadIdx.x] = last;
+         }
+         __syncthreads();
+         OutT* out = reinterpret_cast<OutT*>(a.out);
++        bool fenced = false;
+         const int d = blockIdx.x * 128 + threadIdx.x;                // a column a thread
+         for (int i = 0; i < 16; ++i) {
+             if (!last_sh[i]) continue;                               // CTA-uniform
++            if (!fenced) {
++                fence_acq_gpu();
++                fenced = true;
++            }
+             const int r = rows_sh[i] / slots;
++            int* tk = a.ticket + (size_t)r * gridDim.x + blockIdx.x;
++            if (threadIdx.x == 0) *tk = 0;
+             float acc1 = 0.f;
+             for (int q = 0; q < slots; ++q)
+                 acc1 = fmaf(a.wts[r * slots + q], __ldcg(a.y + ((size_t)r * slots + q) * N + d), acc1);
