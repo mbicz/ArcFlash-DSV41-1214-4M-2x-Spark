@@ -1,0 +1,47 @@
+From b070475a561ae5c655e1a898f2b7d59cb2a6c481 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Fri, 25 Dec 2026 20:37:51 -0500
+Subject: [PATCH] cuda: publish x3ld down slots with the GPU acquire-release
+ ticket
+
+Keep both CTA barriers around the per-slot arrivals. The last RMW acquires the complete chain before the CTA reads y. Only the winner resets the ticket for the next ordered launch. Keep live counting and the slot-ordered FMA loop unchanged.
+---
+ zig/kernels/cuda/exl3_block/x3ld_epi.cu | 9 ++-------
+ 1 file changed, 2 insertions(+), 7 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index 823dd2959..75e6614fa 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -349,7 +349,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                 v[2] * HAD_SCALE * svd[2], v[3] * HAD_SCALE * svd[3]);
+         }
+         // ---- a ticket per (row, block): the arrival of the row's last live slot combines it ----
+-        __threadfence();
++        // Publish every warp's y before the ticket release. The second barrier shares the winner's acquire.
+         __syncthreads();
+         if (threadIdx.x < 16) {
+             int last = 0;
+@@ -362,21 +362,16 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                     live += eq >= 0 && eq < a.E;
+                 }
+                 int* tk = a.ticket + (size_t)r * gridDim.x + blockIdx.x;
+-                last = atomicAdd(tk, 1) == live - 1;
++                last = atomic_add_acq_rel_gpu(tk, 1) == live - 1;
+                 if (last) *tk = 0;
+             }
+             last_sh[threadIdx.x] = last;
+         }
+         __syncthreads();
+-        bool fenced = false;
+         OutT* out = reinterpret_cast<OutT*>(a.out);
+         const int d = blockIdx.x * 128 + threadIdx.x;                // a column a thread
+         for (int i = 0; i < 16; ++i) {
+             if (!last_sh[i]) continue;                               // CTA-uniform
+-            if (!fenced) {
+-                __threadfence();
+-                fenced = true;
+-            }
+             const int r = rows_sh[i] / slots;
+             float acc1 = 0.f;
+             for (int q = 0; q < slots; ++q)
