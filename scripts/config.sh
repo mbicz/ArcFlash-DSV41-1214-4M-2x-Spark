@@ -208,6 +208,30 @@ case "$PROFILE" in
     ;;
 esac
 
+# v1.3.0 measured presets. Keep balanced and strict on their previous defaults.
+case "$PROFILE" in
+  quality|rb-quality|turbo|sprint)
+    SESSION_MIN="${SESSION_MIN:-${TF_DSV41_SESSION_MIN:-512}}"
+    ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-3}}"
+    L2PF_ROWS="${L2PF_ROWS:-${TF_DSV41_L2PF_ROWS:-32}}"
+    ;;
+  *)
+    SESSION_MIN="${SESSION_MIN:-${TF_DSV41_SESSION_MIN:-}}"
+    ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-0}}"
+    L2PF_ROWS="${L2PF_ROWS:-${TF_DSV41_L2PF_ROWS:-}}"
+    ;;
+esac
+case "$PROFILE" in
+  turbo|sprint)
+    GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-32}}"
+    MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-1}}"
+    ;;
+  *)
+    GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-16}}"
+    MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-0}}"
+    ;;
+esac
+
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 CONTEXT="${CONTEXT:-1048576}"
@@ -236,7 +260,6 @@ DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
 # Runtime graph and host program caps (override via recipe names or TF_DSV41_*; 0 disables graphs / keeps all programs).
-GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-16}}"
 PROGRAMS_MAX="${PROGRAMS_MAX:-${TF_DSV41_PROGRAMS_MAX:-64}}"
 DRAFT_GRAPHS_MAX="${DRAFT_GRAPHS_MAX:-${TF_DSV41_DRAFT_GRAPHS_MAX:-}}"
 KV_SPLIT="${KV_SPLIT:-1}"
@@ -290,7 +313,6 @@ ATTN_PF_CUDA="${ATTN_PF_CUDA:-1}"
 STREAM_RB="${STREAM_RB:-4}"
 MHC_PF_FUSED="${MHC_PF_FUSED:-1}"
 MHC_PF_SPLIT="${MHC_PF_SPLIT:-1}"
-MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-0}"
 DENSE3_MINB4="${DENSE3_MINB4:-1}"
 CODE_ACCEPT="${CODE_ACCEPT:-${TF_DSV41_CODE_ACCEPT:-1}}"
 ATTN_SWA_DIRECT="${ATTN_SWA_DIRECT:-${TF_DSV41_ATTN_SWA_DIRECT:-1}}"
@@ -315,8 +337,6 @@ SESSION_RESIDENT_GIB="${SESSION_RESIDENT_GIB:-${TF_DSV41_SESSION_RESIDENT_GIB:-}
 SESSION_RAM_MIB="${SESSION_RAM_MIB:-64}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-1}"
-# 0222 (v1.3.0): minimum snapshot position (multiple of 16, default unset -> 64; set 512 for single-round short C8/RB prompts)
-SESSION_MIN="${SESSION_MIN:-${TF_DSV41_SESSION_MIN:-}}"
 # 0223 (v1.3.0): minimum prefill rows (16..1024) using router_tc.cuh instead of FP64 Triton _plain (default unset -> 1024; test 64)
 RG_TC_MIN_ROWS="${RG_TC_MIN_ROWS:-${TF_DSV41_RG_TC_MIN_ROWS:-}}"
 # 0221 (Mia PR #316 / 0138): resume edited, shortened or forked chats at the shared page boundary after 2,672 encoder rows (0 = off, 1 = on)
@@ -362,7 +382,6 @@ MHC_PROJ_MIN_ROWS="${MHC_PROJ_MIN_ROWS:-${TF_DSV41_MHC_PROJ_MIN_ROWS:-2}}"
 BRANCHES_PRIO="${BRANCHES_PRIO:-${TF_DSV41_BRANCHES_PRIO:-}}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_EVEN_ROWS="${PREFILL_EVEN_ROWS:-${TF_DSV41_PREFILL_EVEN_ROWS:-0}}"
-ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-0}}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-${TF_DSV41_PREFILL_DECODE_ROWS:-4096}}"
 # 0216: short prompts (33..511 rows) of concurrent requests read in one bit-exact program; replaces legacy PIECE_RUNS/REPLAY_RUNS
 if [[ -z "${SHORT_JOIN+x}" ]]; then
@@ -402,7 +421,6 @@ if [[ -n "${PREFILL_OLDEST_PCT:-}" && "${PREFILL_OLDEST_PCT}" != "0" ]]; then
 fi
 SSE_PACE="${SSE_PACE:-${TF_SSE_PACE:-1}}"
 GRAPH_BUCKET="${GRAPH_BUCKET:-${TF_DSV41_GRAPH_BUCKET:-}}"
-L2PF_ROWS="${L2PF_ROWS:-${TF_DSV41_L2PF_ROWS:-}}"
 PLAN_SPIN_US="${PLAN_SPIN_US:-${TF_TP_PLAN_SPIN_US:-}}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
@@ -612,13 +630,14 @@ check_nonneg_int_range() {
 # Derive safe runtime floors when unset so lowering FLOOR_HARD_GIB to 2.0 does not drag graph/workspace
 # floors down onto MEMGUARD_GIB, while preserving explicit overrides (including higher hard/workspace floors).
 resolve_runtime_floors() {
-  local hard=2.0 ws
+  local hard=2.0 ws default_ws=3.2
+  case "$PROFILE" in quality|rb-quality) default_ws=2.2 ;; esac
   if [[ "$FLOOR_HARD_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && LC_ALL=C awk -v v="$FLOOR_HARD_GIB" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0) }'; then
     hard=$FLOOR_HARD_GIB
   fi
   if [[ -z "$PF_WS_FLOOR_GIB" ]]; then
-    PF_WS_FLOOR_GIB=$(LC_ALL=C awk -v h="$hard" 'BEGIN {
-      v = (h > 3.2 ? h : 3.2)
+    PF_WS_FLOOR_GIB=$(LC_ALL=C awk -v h="$hard" -v floor="$default_ws" 'BEGIN {
+      v = (h > floor ? h : floor)
       if (v == int(v)) printf "%.1f", v; else printf "%.10g", v
     }')
   fi

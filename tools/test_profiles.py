@@ -61,7 +61,7 @@ class Profiles(unittest.TestCase):
     def test_quickwins_defaults_and_limits(self):
         defaults = self.engine()
         self.assertIn("TF_DSV41_PF_8K=1", defaults)
-        for key in ("PREFILL_EVEN_ROWS", "ADMIT_COALESCE_MS", "PF_16K"):
+        for key in ("PREFILL_EVEN_ROWS", "PF_16K"):
             self.assertFalse(any(x.startswith("TF_DSV41_" + key + "=") for x in defaults))
         args = self.engine(PREFILL_EVEN_ROWS="16256", TF_DSV41_ADMIT_COALESCE_MS="50")
         self.assertIn("TF_DSV41_PREFILL_EVEN_ROWS=16256", args)
@@ -71,6 +71,40 @@ class Profiles(unittest.TestCase):
             for value in values:
                 with self.subTest(key=key, value=value), self.assertRaises(subprocess.CalledProcessError):
                     self.engine(**{key: value})
+
+    def test_v130_profile_defaults_and_overrides(self):
+        for profile in ("quality", "rb-quality", "turbo", "sprint"):
+            fast = profile in ("turbo", "sprint")
+            args = self.engine(PROFILE=profile)
+            expected = dict(SESSION_MIN="512", ADMIT_COALESCE_MS="3", L2PF_ROWS="32",
+                            GRAPHS_MAX="32" if fast else "16", PF_WS_FLOOR_GIB="3.2" if fast else "2.2",
+                            MHC_PF_FP8_COMM="1" if fast else "0", PF_8K="1", PREFILL_ROWS="8064")
+            for key, value in expected.items():
+                name = "TF_DSV41_" + key + "="
+                self.assertEqual([a for a in args if a.startswith(name)], [name + value], profile)
+            self.assertNotIn("TF_DSV41_PF_16K=1", args)
+            self.assertEqual([a for a in args if a.startswith("TF_DSV41_EXPERT_TOPP=")],
+                             ["TF_DSV41_EXPERT_TOPP=0.85"] if fast else [])
+            for prefix in ("", "TF_DSV41_"):
+                overrides = dict(SESSION_MIN="256", ADMIT_COALESCE_MS="5", L2PF_ROWS="16",
+                                 GRAPHS_MAX="8", PF_WS_FLOOR_GIB="3.6", MHC_PF_FP8_COMM="0" if fast else "1")
+                args = self.engine(PROFILE=profile, **{prefix + k: v for k, v in overrides.items()})
+                for key, value in overrides.items():
+                    self.assertEqual(args.count(f"TF_DSV41_{key}={value}"), 1, profile)
+        self.assertIn("TF_DSV41_PF_WS_FLOOR_GIB=2.8", self.engine(PROFILE="quality", FLOOR_HARD_GIB="2.8"))
+        for profile in ("balanced", "strict"):
+            args = self.engine(PROFILE=profile)
+            for key in ("SESSION_MIN", "ADMIT_COALESCE_MS", "L2PF_ROWS"):
+                self.assertFalse(any(a.startswith("TF_DSV41_" + key + "=") for a in args))
+
+    def test_switch_clears_v130_settings(self):
+        local = self.root / "scripts/local.sh"
+        keys = ("SESSION_MIN", "ADMIT_COALESCE_MS", "L2PF_ROWS", "GRAPHS_MAX", "PF_WS_FLOOR_GIB",
+                "MHC_PF_FP8_COMM", "PF_EXPERT_TOPP", "FORESPARK_BLEND", "FORESPARK_HOST_MS")
+        local.write_text("PROFILE=sprint\nPORT=9000\n" + "".join(
+            f"{key}=1\nexport TF_DSV41_{key}=1\n" for key in keys))
+        self.bash("scripts/switch.sh", "quality", "--no-restart")
+        self.assertEqual(local.read_text(), "PROFILE=quality\nPORT=9000\n")
 
     def test_prefill_pruning_requires_separate_opt_in(self):
         name = "TF_DSV41_PF_EXPERT_TOPP"
