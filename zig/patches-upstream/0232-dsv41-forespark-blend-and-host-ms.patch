@@ -1,0 +1,118 @@
+From 246e970eb5a7a1ac980d1a33cdfbc07997190bb7 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Fri, 25 Dec 2026 14:21:44 -0500
+Subject: [PATCH] dsv41: expose ForeSpark blend and host cost for measured
+ draft pricing
+
+---
+ docs/environment-names.md                           | 2 ++
+ docs/environment.md                                 | 2 ++
+ zig/src/families/deepseek_v41/draft/calib_env.zig   | 2 ++
+ zig/src/families/deepseek_v41/draft/depth.zig       | 6 ++++--
+ zig/src/families/deepseek_v41/env_validate_test.zig | 6 +++++-
+ zig/src/platform/environment_deepseek.zig           | 2 ++
+ 6 files changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index c9dc7d4f6..b69d0b6d3 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -455,6 +455,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_FLOOR_PRICE` | tool, test | other |
+ | `TF_DSV41_FLOOR_REFUSE_S` | tool, test | other |
+ | `TF_DSV41_FORESPARK` | tool, test | other |
++| `TF_DSV41_FORESPARK_BLEND` | tool, test | other |
++| `TF_DSV41_FORESPARK_HOST_MS` | tool, test | other |
+ | `TF_DSV41_FORMS_INPLACE` | tool, test | other |
+ | `TF_DSV41_FP8_ACC16` | tool, test | other |
+ | `TF_DSV41_FRONT_ONCE` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 1f0b01178..e8a92a693 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -762,6 +762,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_CODE_ACCEPT` | 0, 1, on, off, true or false (any case) |
+ | `TF_DSV41_DRAFT_SKIP` | 0, 1, on, off, true or false (any case) |
+ | `TF_DSV41_FORESPARK` | Exactly `0` or `1`; unset: `0`. Blank, whitespace, padded values and word aliases are refused. At `1`, bucket-aware throughput budgeting applies only to all-DSpark joint rounds. Its zero-floor relaxation requires draft skipping and a known first token. This branch replaces mode-2 fairness weighting; mixed rounds retain baseline floors, fairness and expansion, and single/static/joint-0 paths stay unchanged |
++| `TF_DSV41_FORESPARK_BLEND` | a finite number from 0 to 1 (default `0.35`): bucket-crossing blend weight passed to `joint.allocateForeSpark` |
++| `TF_DSV41_FORESPARK_HOST_MS` | a finite number from 0 to 100 (default `0`): additional fixed host overhead milliseconds added to ForeSpark's `fixed_ms` |
+ | `TF_DSV41_SAMPLED_CAL` | 0, 1, on, off, true or false (any case) |
+ | `TF_DSV41_DRAFT_TEMP_SCALE` | a finite draft temperature scale of at least 0 (1 = unchanged, 0 = greedy draft) |
+ | `TF_DSV41_DRAFT_TEMP_ADAPT` | 0, 1, on, off, true or false (any case) |
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index fc941f6e3..42de5e5d6 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -239,6 +239,8 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
+     s.plain_conf_max = try @import("sys").environment.value(f64, "TF_DSV41_PLAIN_CONF_MAX", get("TF_DSV41_PLAIN_CONF_MAX"), s.plain_conf_max);
+     s.sampled_cal = try @import("sys").environment.value(bool, "TF_DSV41_SAMPLED_CAL", get("TF_DSV41_SAMPLED_CAL"), s.sampled_cal);
+     s.forespark = try @import("sys").environment.value(bool, "TF_DSV41_FORESPARK", get("TF_DSV41_FORESPARK"), s.forespark);
++    s.forespark_blend = try @import("sys").environment.value(f64, "TF_DSV41_FORESPARK_BLEND", get("TF_DSV41_FORESPARK_BLEND"), s.forespark_blend);
++    s.forespark_host_ms = try @import("sys").environment.value(f64, "TF_DSV41_FORESPARK_HOST_MS", get("TF_DSV41_FORESPARK_HOST_MS"), s.forespark_host_ms);
+     return s;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 43c71cfd4..f297e8dbc 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -28,6 +28,8 @@ pub const Settings = struct {
+     plain_conf_max: f64 = 1.0, // TF_DSV41_PLAIN_CONF_MAX: adaptive plain_streams cutoff on mean draft conf_ema (1.0 = unconditional)
+     sampled_cal: bool = false, // TF_DSV41_SAMPLED_CAL: separate greedy (T=0) and sampled (T>0) calibration
+     forespark: bool = false, // TF_DSV41_FORESPARK: bucket-aware work-conserving fractional joint allocator
++    forespark_blend: f64 = 0.35, // TF_DSV41_FORESPARK_BLEND: bucket-transition blend weight (0.0..1.0, default 0.35)
++    forespark_host_ms: f64 = 0.0, // TF_DSV41_FORESPARK_HOST_MS: extra fixed host overhead ms added to ForeSpark fixed_ms (default 0.0)
+     hybrid: hybrid_spark.Settings = .{}, // TF_DSV41_HYBRID_SPARK: opt-in 32/64-row post-MTP copy tail
+ };
+ 
+@@ -342,8 +344,8 @@ pub const Depth = struct {
+         }
+         if (forespark) {
+             const n_win = asks.len + other_windows;
+-            const fixed_ms = d.costs.draft + d.costs.slot * @as(f64, @floatFromInt(n_win -| 1));
+-            _ = try joint.allocateForeSpark(d.gpa, slots, others, d.costs, fixed_ms, d.set.max_rows, 0.35, ks);
++            const fixed_ms = d.costs.draft + d.costs.slot * @as(f64, @floatFromInt(n_win -| 1)) + d.set.forespark_host_ms;
++            _ = try joint.allocateForeSpark(d.gpa, slots, others, d.costs, fixed_ms, d.set.max_rows, d.set.forespark_blend, ks);
+         } else {
+             const r = d.jointRate(asks.len + other_windows);
+             if (two) {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 1b6f510f2..c20706a55 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 142, 71, 35, 60 }, counts);
++    try t.expectEqual([4]usize{ 142, 71, 37, 60 }, counts);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_PF_PHASE_PROFILE").kind);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+@@ -194,6 +194,10 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+     for ([_][]const u8{ "0", "8", "100", "-1", "auto" }) |raw| try check("TF_DSV41_SESSION_MIN", raw, false);
+     for ([_][]const u8{ "16", "64", "128", "1024" }) |raw| try check("TF_DSV41_RG_TC_MIN_ROWS", raw, true);
+     for ([_][]const u8{ "0", "15", "1025", "8064", "-1", "auto" }) |raw| try check("TF_DSV41_RG_TC_MIN_ROWS", raw, false);
++    for ([_][]const u8{ "0", "0.35", " 0.5 ", "1" }) |raw| try check("TF_DSV41_FORESPARK_BLEND", raw, true);
++    for ([_][]const u8{ "-0.1", "1.1", "auto" }) |raw| try check("TF_DSV41_FORESPARK_BLEND", raw, false);
++    for ([_][]const u8{ "0", "0.5", " 3.0 ", "100" }) |raw| try check("TF_DSV41_FORESPARK_HOST_MS", raw, true);
++    for ([_][]const u8{ "-1", "101", "auto" }) |raw| try check("TF_DSV41_FORESPARK_HOST_MS", raw, false);
+ }
+ 
+ test "DeepSeek strict env: layer ranges, row buckets, image, index split and rot fold modes refuse ignored tails" {
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 1e0da3d5e..34cb32544 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -110,6 +110,8 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_CODE_ACCEPT", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_DRAFT_SKIP", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_FORESPARK", .scope = .dsv41, .kind = .flag, .blank_default = false, .forms = "0 or 1" },
++            .{ .name = "TF_DSV41_FORESPARK_BLEND", .scope = .dsv41, .kind = .real, .max = 1, .trim = " \t\r\n", .forms = "a finite number from 0 to 1 (default 0.35)" },
++            .{ .name = "TF_DSV41_FORESPARK_HOST_MS", .scope = .dsv41, .kind = .real, .max = 100, .trim = " \t\r\n", .forms = "a finite number from 0 to 100 (default 0)" },
+             .{ .name = "TF_DSV41_SAMPLED_CAL", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_DRAFT_TEMP_SCALE", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a finite draft temperature scale of at least 0 (1 = unchanged, 0 = greedy draft)" },
+             .{ .name = "TF_DSV41_DRAFT_TEMP_ADAPT", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+-- 
+2.54.0 (Apple Git-157)
+

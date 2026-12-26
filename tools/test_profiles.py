@@ -72,6 +72,12 @@ class Profiles(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(subprocess.CalledProcessError):
                     self.engine(**{key: value})
 
+    def test_forespark_pricing(self):
+        for prefix in ("", "TF_DSV41_"):
+            args = self.engine(**{prefix + "FORESPARK_BLEND": "0.35", prefix + "FORESPARK_HOST_MS": "0.75"})
+            for key in ("FORESPARK_BLEND=0.35", "FORESPARK_HOST_MS=0.75"):
+                self.assertEqual(args.count("TF_DSV41_" + key), 1)
+
     def test_encoder_phase_profile_is_opt_in(self):
         name = "TF_DSV41_PF_PHASE_PROFILE"
         self.assertFalse(any(arg.startswith(name + "=") for arg in self.engine()))
