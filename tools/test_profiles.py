@@ -72,6 +72,16 @@ class Profiles(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(subprocess.CalledProcessError):
                     self.engine(**{key: value})
 
+    def test_written_attention_cap_is_opt_in(self):
+        name = "TF_DSV41_ATTN_WR_MAX_ROWS"
+        self.assertFalse(any(a.startswith(name + "=") for a in self.engine()))
+        for key in ("ATTN_WR_MAX_ROWS", name):
+            for value in ("32", "48", "64"):
+                self.assertEqual(self.engine(**{key: value}).count(f"{name}={value}"), 1)
+            for value in ("31", "65", "abc"):
+                with self.subTest(key=key, value=value), self.assertRaises(subprocess.CalledProcessError):
+                    self.engine(**{key: value})
+
     def test_v130_profile_defaults_and_overrides(self):
         for profile in ("quality", "rb-quality", "turbo", "sprint"):
             fast = profile in ("turbo", "sprint")
@@ -100,7 +110,7 @@ class Profiles(unittest.TestCase):
     def test_switch_clears_v130_settings(self):
         local = self.root / "scripts/local.sh"
         keys = ("SESSION_MIN", "ADMIT_COALESCE_MS", "L2PF_ROWS", "GRAPHS_MAX", "PF_WS_FLOOR_GIB",
-                "MHC_PF_FP8_COMM", "PF_EXPERT_TOPP", "FORESPARK_BLEND", "FORESPARK_HOST_MS")
+                "MHC_PF_FP8_COMM", "PF_EXPERT_TOPP", "FORESPARK_BLEND", "FORESPARK_HOST_MS", "ATTN_WR_MAX_ROWS")
         local.write_text("PROFILE=sprint\nPORT=9000\n" + "".join(
             f"{key}=1\nexport TF_DSV41_{key}=1\n" for key in keys))
         self.bash("scripts/switch.sh", "quality", "--no-restart")

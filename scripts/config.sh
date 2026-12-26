@@ -361,6 +361,7 @@ ADMIT_READERS="${ADMIT_READERS:-${TF_DSV41_ADMIT_READERS:-16}}"
 PLAN_DRAW="${PLAN_DRAW:-${TF_TP_PLAN_DRAW:-1}}"
 ATTN_WRITE="${ATTN_WRITE:-${TF_DSV41_ATTN_WRITE:-1}}"
 ATTN_WRITE_FEW="${ATTN_WRITE_FEW:-${TF_DSV41_ATTN_WRITE_FEW:-1}}"
+ATTN_WR_MAX_ROWS="${ATTN_WR_MAX_ROWS:-${TF_DSV41_ATTN_WR_MAX_ROWS:-}}"
 ROUTER_WIDE="${ROUTER_WIDE:-${TF_DSV41_ROUTER_WIDE:-1}}"
 ROUTER_ROUND="${ROUTER_ROUND:-${TF_DSV41_ROUTER_ROUND:-1}}"
 ROUTER_OWN="${ROUTER_OWN:-${TF_DSV41_ROUTER_OWN:-1}}"
@@ -691,6 +692,10 @@ check_runtime_memory_knobs() {
 
 check_prefill_rows() {
   local v name
+  if [[ -n "$ATTN_WR_MAX_ROWS" ]]; then
+    [[ "$ATTN_WR_MAX_ROWS" =~ ^[0-9]{2}$ ]] && (( 10#$ATTN_WR_MAX_ROWS >= 32 && 10#$ATTN_WR_MAX_ROWS <= 64 )) ||
+      die "ATTN_WR_MAX_ROWS must be 32..64"
+  fi
   [[ "$PREFILL_EVEN_ROWS" =~ ^[0-9]{1,5}$ ]] && (( 10#$PREFILL_EVEN_ROWS <= 16256 && 10#$PREFILL_EVEN_ROWS % 16 == 0 )) ||
     die "PREFILL_EVEN_ROWS must be 0..16256 in multiples of 16"
   [[ "$ADMIT_COALESCE_MS" =~ ^[0-9]{1,2}$ ]] && (( 10#$ADMIT_COALESCE_MS <= 50 )) ||
@@ -944,6 +949,7 @@ dsv41_engine_env() {
   # 0204..0220 (ArcFlash v1.2.0) knobs
   [[ "${PLAN_DRAW:-0}" != "1" ]] || _out+=("TF_TP_PLAN_DRAW=1")
   [[ -z "${ATTN_WRITE:-}" ]] || _out+=("TF_DSV41_ATTN_WRITE=$ATTN_WRITE")
+  [[ -z "$ATTN_WR_MAX_ROWS" ]] || _out+=("TF_DSV41_ATTN_WR_MAX_ROWS=$ATTN_WR_MAX_ROWS")
   [[ -z "${ATTN_WRITE_FEW:-}" ]] || _out+=("TF_DSV41_ATTN_WRITE_FEW=$ATTN_WRITE_FEW")
   [[ -z "${ROUTER_WIDE:-}" ]] || _out+=("TF_DSV41_ROUTER_WIDE=$ROUTER_WIDE")
   [[ -z "${ROUTER_ROUND:-}" ]] || _out+=("TF_DSV41_ROUTER_ROUND=$ROUTER_ROUND")
