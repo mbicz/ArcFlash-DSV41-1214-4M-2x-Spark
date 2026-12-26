@@ -96,7 +96,7 @@ class Profiles(unittest.TestCase):
             self.assertEqual(args.count("TF_DSV41_PREFILL_SHARE=0.80"), 1)
 
     def test_v130_profile_defaults_and_overrides(self):
-        graphs = {"sprint": "48", "turbo": "32", "quality": "16", "rb-quality": "16"}
+        graphs = {"sprint": "48", "turbo": "32", "quality": "16", "rb-quality": "48"}
         coalesce = {"sprint": "3", "turbo": "3", "quality": "3", "rb-quality": "15"}
         for profile in ("quality", "rb-quality", "turbo", "sprint"):
             fast = profile in ("turbo", "sprint")

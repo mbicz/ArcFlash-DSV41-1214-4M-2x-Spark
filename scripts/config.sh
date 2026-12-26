@@ -112,7 +112,7 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 # Preset profiles (override any individual knob in scripts/local.sh or the environment):
 #   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, PREFILL_EVEN_ROWS=2048, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
 #   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, GRAPHS_MAX=16, PF_WS_FLOOR_GIB=1.4  (4.0M KV_SPLIT=1, unpruned 6/6 experts, MHC_PF_FP8_COMM=0)
-#   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, exact r3 target kernels, 192/0.50, BATCH_SHORT=256, ADMIT_COALESCE_MS=15, GRAPHS_MAX=16, PF_WS_FLOOR_GIB=1.4). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
+#   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, exact r3 target kernels, 192/0.50, BATCH_SHORT=256, ADMIT_COALESCE_MS=15, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
 #   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 4.0M KV_SPLIT=1)
 #   PROFILE=strict            : EXPERT_TOPP="",   PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4  (unpruned 6/6 experts + pure BF16/FP16 prefill)
 #   PROFILE=sprint            : benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, PREFILL_EVEN_ROWS=2048, GRAPHS_MAX=48, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, BATCH_SHORT=2048, GM_GU2=1, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
@@ -241,8 +241,13 @@ case "$PROFILE" in
     GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-32}}"
     MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-1}}"
     ;;
-  quality|rb-quality)
+  quality)
     GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-16}}"
+    MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-0}}"
+    FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-1.4}"
+    ;;
+  rb-quality)
+    GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-48}}"
     MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-0}}"
     FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-1.4}"
     ;;
