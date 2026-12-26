@@ -1,32 +1,31 @@
-From 35497dee487d90ad8dd8c983febc6707459fef72 Mon Sep 17 00:00:00 2001
+From 344a637c7db5df8164cfeb70e825604b613fffed Mon Sep 17 00:00:00 2001
 From: Robert Wojciechowski <robert@wojo.net>
 Date: Sat, 26 Dec 2026 07:35:12 -0500
-Subject: [PATCH] server: cap default DeepSeek thinking by effective reply
- length
+Subject: [PATCH] server: cap default DeepSeek thinking only on long replies
 
-Read TF_DSV41_THINKING_MAX_PCT only for deepseek_v41 and keep zero
-disabled. Use wide integer arithmetic after tool limits and context
-clamping. Preserve integer client overrides, the existing close
-sequence and the lane room guard. Disclose the opt-in at startup.
+Apply TF_DSV41_THINKING_MAX_PCT only from 4096 effective reply
+tokens, after context clamping and thinking reserve. Preserve
+tighter defaults, explicit budgets and the existing close guard.
+Disclose the threshold at startup and test both sides of it.
 ---
  docs/api.md                                   | 10 +++-
  docs/environment-names.md                     |  1 +
  docs/environment.md                           |  1 +
  .../deepseek_v41/env_validate_test.zig        |  2 +-
  zig/src/platform/environment_dsv41_rules.zig  |  1 +
- zig/src/server/chat.zig                       | 22 ++++----
+ zig/src/server/chat.zig                       | 22 +++----
  zig/src/server/cli.zig                        |  2 +-
  zig/src/server/cli_capabilities.zig           |  2 +-
  zig/src/server/serve.zig                      |  6 ++
  zig/src/server/server_config.zig              |  1 +
- zig/src/server/thinking_pct.zig               | 56 +++++++++++++++++++
- zig/src/server/thinking_request_test.zig      | 32 ++++++++++-
+ zig/src/server/thinking_pct.zig               | 57 +++++++++++++++++++
+ zig/src/server/thinking_request_test.zig      | 37 +++++++++++-
  zig/src/server/witness_parts.zig              |  4 ++
- 13 files changed, 124 insertions(+), 16 deletions(-)
+ 13 files changed, 130 insertions(+), 16 deletions(-)
  create mode 100644 zig/src/server/thinking_pct.zig
 
 diff --git a/docs/api.md b/docs/api.md
-index 61e6cb35fb104ed8b817fb4c05e5f3a5dc62a45b..b0522c278a77955f861c516cd975f89ccf77ffd2 100644
+index 61e6cb35fb104ed8b817fb4c05e5f3a5dc62a45b..2df226dcfe934bf020ba274f920df68acf9ffe32 100644
 --- a/docs/api.md
 +++ b/docs/api.md
 @@ -1260,7 +1260,15 @@ count, so serial and drafted decoding use the same cut. The MLX engine forces th
@@ -35,12 +34,12 @@ index 61e6cb35fb104ed8b817fb4c05e5f3a5dc62a45b..b0522c278a77955f861c516cd975f89c
 
 -With both the native request field and `--thinking-budget` absent or 0, no budget cut occurs. `max_tokens` still caps
 +DeepSeek V4.1 servers can set `TF_DSV41_THINKING_MAX_PCT` to 1..95. This changes generated replies.
-+With thinking enabled and `thinking_budget` absent or null, the server limits the budget to
-+`floor(effective_max_tokens * percent / 100)`, preserving tighter effort, global or tool limits.
-+It uses the context-clamped reply quota including any thinking reserve. A zero result forces the first
-+token to start the close, except that a single-token reply has no interior cut. An integer client budget
-+bypasses the percentage, including zero, which keeps the usual effort or global default. Zero or unset
-+on the server disables this policy.
++The percentage applies only to effective reply limits of 4,096 tokens or more, after context clamping
++and any thinking reserve. With thinking enabled and `thinking_budget` absent or null, the server limits
++the budget to `floor(effective_max_tokens * percent / 100)`, preserving tighter effort, global or tool
++limits. Shorter replies keep their usual budgets. An integer client budget bypasses the percentage,
++including zero, which keeps the usual effort or global default. Zero or unset on the server disables
++this policy.
 +
 +Without any configured or requested budget, no budget cut occurs. `max_tokens` still caps
  the whole reply, including forced close tokens: a native budget equal to it can emit only the first close token in the
@@ -59,14 +58,14 @@ index 5e1b28554d8649918a5a140ed7d3a6d5381f9d5f..00785173c5d2c0c20d194e723212db68
  | `TF_DSV41_TOOL_GRAMMAR` | release, tool, test | other |
  | `TF_DSV41_TRACE_TOKENS` | tool, test | writes-content |
 diff --git a/docs/environment.md b/docs/environment.md
-index c9a260c009fc01a7a81e9584e1ccfff6ea16d37c..87dbd1600e74468a6c1fe858abe62b325944f150 100644
+index c9a260c009fc01a7a81e9584e1ccfff6ea16d37c..c6a40ebdecbaea97afbff8d04bf2231f6f1bc676 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
 @@ -892,6 +892,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
  | `TF_DSV41_STREAM_LAZY` | 0 or 1 |
  | `TF_DSV41_SYNC_EACH` | 0 or 1 |
  | `TF_DSV41_TAIL_JOIN` | 0 or 1 |
-+| `TF_DSV41_THINKING_MAX_PCT` | 0..95 (default 0, disabled). A thinking request without an integer thinking_budget gets at most this percentage of its effective reply quota before forced close. Tighter effort and tool limits still apply. This can change the reply. |
++| `TF_DSV41_THINKING_MAX_PCT` | 0..95 (default 0, disabled). For effective reply quotas of 4,096 tokens or more, cap default thinking at this percentage unless the client supplies an integer thinking_budget. Shorter replies keep their usual budgets. Tighter effort and tool limits still apply. This can change the reply. |
  | `TF_DSV41_TOOL_GRAMMAR` | 0 or 1 (ignored while TENSORFOLD_TOOL_GRAMMAR is set) |
  | `TF_DSV41_VISION_ADDR` | IPv4 or localhost host:port of the DeepSeek-V4.1 vision encoder sidecar |
  | `TF_DSV41_VISION_MAX_IMAGES` | 1..100 max images per request (default 50, or --vision-max-images) |
@@ -174,7 +173,7 @@ index b5d7f0d5237e32abdd1241c31db970d8f3f972ad..49ff3812e033e694781ce3e47b0c7cb2
  }
 
 diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
-index ac935ae5bccd6db9985fe70c4b1fd6396ab3af31..ead5e7805d08e45e0e1ffd340b5f73cc0a133fc7 100644
+index ac935ae5bccd6db9985fe70c4b1fd6396ab3af31..8247f22f3dfc6cfe175d49ef9500c3b830683f39 100644
 --- a/zig/src/server/serve.zig
 +++ b/zig/src/server/serve.zig
 @@ -220,6 +220,10 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
@@ -193,7 +192,7 @@ index ac935ae5bccd6db9985fe70c4b1fd6396ab3af31..ead5e7805d08e45e0e1ffd340b5f73cc
      log.line("{f}", .{@import("request_limits.zig").Limits.of(srv.info, srv.config.default_max_tokens)}); // /v1/models
      const reserved = args.thinking_reserve > 0 and srv.info.capability(.answer_limit);
 +    if (config.thinking_max_pct > 0)
-+        log.line("DeepSeek thinking cap: {d}% of the effective reply limit unless thinking_budget is supplied", .{config.thinking_max_pct});
++        log.line("DeepSeek thinking cap {d}% applies to effective reply limits of 4096 or more tokens unless thinking_budget is an integer", .{config.thinking_max_pct});
      if (args.thinking_reserve > 0 and !srv.info.capability(.answer_limit)) log.line("--thinking-reserve is not applied: this engine cannot limit the answer apart from the reasoning", .{});
      if (args.thinking and srv.info.capability(.reasoning) and std.mem.indexOf(u8, s.text.templateSource(), "enable_thinking") != null)
          log.line("thinking on (the chat template's default): replies reason in reasoning_content before the answer in content, and max_tokens {s}. --no-thinking turns it off; a request can send chat_template_kwargs {{\"enable_thinking\": false}}", .{if (reserved) "limits the answer, the reasoning taking up to --thinking-reserve tokens more" else "counts both"});
@@ -211,10 +210,10 @@ index 8bdd97c43280f7238c3d85250dfb12c022fc3ecd..2d40834206feddb1c6491c9ba4f7b563
      loop_guard: bool = false,
 diff --git a/zig/src/server/thinking_pct.zig b/zig/src/server/thinking_pct.zig
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f1a98885fdacf8dfa1272ee79463875ea5bc693
+index 0000000000000000000000000000000000000000..e0fcb89dc5bf6744962be6791fc450f96cf5d2f8
 --- /dev/null
 +++ b/zig/src/server/thinking_pct.zig
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,57 @@
 +//! Optional DeepSeek V4.1 reasoning limit, applied after the server has computed the actual reply quota.
 +const std = @import("std");
 +const Value = @import("json").Value;
@@ -225,12 +224,10 @@ index 0000000000000000000000000000000000000000..4f1a98885fdacf8dfa1272ee79463875
 +}
 +
 +pub fn budget(current: u32, pct: u32, thinking: bool, field: ?Value, max_tokens: u32) u32 {
-+    if (pct == 0 or !thinking) return current;
++    if (pct == 0 or !thinking or max_tokens < 4096) return current;
 +    // Explicit zero inherits the existing effort/global setting. Omitted and null have no override.
 +    if (field) |v| if (v != .null) return current;
-+    if (max_tokens <= 1) return 0;
-+    // Zero disables the lane budget. A cut at position one replaces the first token, allowing zero reasoning.
-+    const limit: u32 = @intCast(@max(1, @as(u64, max_tokens) * pct / 100));
++    const limit: u32 = @intCast(@as(u64, max_tokens) * pct / 100);
 +    return if (current == 0) limit else @min(current, limit);
 +}
 +
@@ -260,19 +257,22 @@ index 0000000000000000000000000000000000000000..4f1a98885fdacf8dfa1272ee79463875
 +    try t.expectEqual(@as(u32, 12000), budget(12000, 50, false, null, 16384));
 +}
 +
-+test "the percentage cut stays inside tiny replies and uses wide arithmetic" {
++test "the percentage cap starts at 4096 effective reply tokens and uses wide arithmetic" {
 +    const t = std.testing;
-+    try t.expectEqual(@as(u32, 0), budget(100, 95, true, null, 1));
-+    try t.expectEqual(@as(u32, 1), budget(0, 1, true, null, 2));
++    for ([_]u32{ 0, 1, 256, 4095 }) |limit| {
++        try t.expectEqual(@as(u32, 0), budget(0, 50, true, null, limit));
++        try t.expectEqual(@as(u32, 3200), budget(3200, 50, true, .null, limit));
++    }
++    try t.expectEqual(@as(u32, 2048), budget(0, 50, true, null, 4096));
 +    try t.expectEqual(@as(u32, 4080218930), budget(0, 95, true, null, std.math.maxInt(u32)));
-+    for (1..96) |pct| for (2..129) |m| {
++    for (1..96) |pct| for (4096..4224) |m| {
 +        const n = budget(0, @intCast(pct), true, null, @intCast(m));
 +        try t.expect(n > 0 and n < m);
-+        try t.expectEqual(@max(1, m * pct / 100), n);
++        try t.expectEqual(m * pct / 100, n);
 +    };
 +}
 diff --git a/zig/src/server/thinking_request_test.zig b/zig/src/server/thinking_request_test.zig
-index 5f3886efbfa301d1cfbee369a3f02b797fd747ff..935fd3399ac2ff1d90a5f49096201157134f1cc0 100644
+index 5f3886efbfa301d1cfbee369a3f02b797fd747ff..e866640e41493ed06fceb730aaaca2fc6512e856 100644
 --- a/zig/src/server/thinking_request_test.zig
 +++ b/zig/src/server/thinking_request_test.zig
 @@ -13,6 +13,8 @@ const Allocator = std.mem.Allocator;
@@ -306,13 +306,18 @@ index 5f3886efbfa301d1cfbee369a3f02b797fd747ff..935fd3399ac2ff1d90a5f49096201157
      var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
      var response: Reply = .{ .a = a };
      script.seen = false;
-@@ -539,6 +547,28 @@ test "thinking request: numeric DeepSeek effort reaches chat, Responses and Mess
+@@ -539,6 +547,33 @@ test "thinking request: numeric DeepSeek effort reaches chat, Responses and Mess
      try t.expectEqual(@as(u32, 96), script.budget);
      try t.expectEqualSlices(u32, ids, script.prompt[0..script.count]);
      const chat = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"H\"}],\"max_tokens\":2,";
 +    srv.config.thinking_max_pct = 50;
 +    srv.config.thinking_budget = 0;
 +    const high = ",\"reasoning_effort\":37";
++    for ([_]u32{ 256, 4095, 4096 }, [_]u32{ 0, 0, 2048 }) |limit, expected| {
++        _ = try postWithLimit(srv, a, &script, high, limit);
++        try t.expectEqual(limit, script.limit);
++        try t.expectEqual(expected, script.budget);
++    }
 +    _ = try postWithLimit(srv, a, &script, high, 16384);
 +    try t.expectEqual(@as(u32, 8192), script.budget);
 +    try t.expect(script.close_len != 0);

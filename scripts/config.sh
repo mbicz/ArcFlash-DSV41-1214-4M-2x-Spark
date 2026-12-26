@@ -83,11 +83,10 @@ case "$CUDA_135" in
   *) echo "CUDA_135 must be 0 or 1" >&2; return 1 ;;
 esac
 
-# Build-time only. Keep the base toolkit and the plain CUDA 13.5 image available for comparisons.
+# Build-time only. Both toolkit stages can build the sm_121a unit-scale path.
 TF_CUDA_SM121A_MXFP8="${TF_CUDA_SM121A_MXFP8:-0}"
 case "$TF_CUDA_SM121A_MXFP8" in
-  0) ;;
-  1) [[ "$CUDA_135" == 1 ]] || { echo "TF_CUDA_SM121A_MXFP8=1 requires CUDA_135=1" >&2; return 1; } ;;
+  0|1) ;;
   *) echo "TF_CUDA_SM121A_MXFP8 must be 0 or 1" >&2; return 1 ;;
 esac
 
@@ -279,7 +278,7 @@ REASONING_EFFORT="${REASONING_EFFORT:-high}"
 # 0106: optional per-effort reasoning token caps when a request omits thinking_budget (0 = disabled)
 THINKING_BUDGET_LOW="${THINKING_BUDGET_LOW:-0}"
 THINKING_BUDGET_MEDIUM="${THINKING_BUDGET_MEDIUM:-0}"
-# Optional cap on default reasoning as a percentage of the effective reply limit. Can change answers.
+# Optional cap on default reasoning when the effective reply limit is at least 4096. Can change answers.
 THINKING_MAX_PCT="${THINKING_MAX_PCT:-${TF_DSV41_THINKING_MAX_PCT:-0}}"
 # Optional extra thinking-token headroom above max_tokens (0 = strict max_tokens compliance, default)
 THINKING_RESERVE="${THINKING_RESERVE:-0}"
@@ -295,6 +294,7 @@ TOOL_GRAMMAR="${TOOL_GRAMMAR:-${TENSORFOLD_TOOL_GRAMMAR:-0}}"
 DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
+GRAPHS_PRIME="${GRAPHS_PRIME:-${TF_DSV41_GRAPHS_PRIME:-0}}"
 # Runtime graph and host program caps (override via recipe names or TF_DSV41_*; 0 disables graphs / keeps all programs).
 PROGRAMS_MAX="${PROGRAMS_MAX:-${TF_DSV41_PROGRAMS_MAX:-64}}"
 DRAFT_GRAPHS_MAX="${DRAFT_GRAPHS_MAX:-${TF_DSV41_DRAFT_GRAPHS_MAX:-}}"
@@ -746,6 +746,7 @@ check_prefill_rows() {
   local v name
   [[ "$DS_HEAD2_MAX_ROWS" =~ ^[0-9]{2}$ ]] && (( 10#$DS_HEAD2_MAX_ROWS >= 16 && 10#$DS_HEAD2_MAX_ROWS <= 64 )) ||
     die "DS_HEAD2_MAX_ROWS must be 16..64"
+  [[ "$GRAPHS_PRIME" =~ ^[01]$ ]] || die "GRAPHS_PRIME must be 0 or 1"
   [[ "$LIN2_ROT" =~ ^[01]$ ]] || die "LIN2_ROT must be 0 or 1"
   check_nonneg_int_range THINKING_MAX_PCT "$THINKING_MAX_PCT" 95
   if [[ -n "$ATTN_WR_MAX_ROWS" ]]; then
@@ -805,6 +806,7 @@ dsv41_engine_env() {
     "TF_DSV41_SPEC_DRAFT=$DRAFTS"
     "TF_DSV41_DRAFT_GRAPHS=$DRAFTS"
     "TF_DSV41_GRAPHS=$GRAPHS"
+    "TF_DSV41_GRAPHS_PRIME=$GRAPHS_PRIME"
     "TF_DSV41_R1=$R1"
     "TF_DSV41_OWN_PREFILL=$OWN_PREFILL"
     "TF_DSV41_SAMPLING=1"

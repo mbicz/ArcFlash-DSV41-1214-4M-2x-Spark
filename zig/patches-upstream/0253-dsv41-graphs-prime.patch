@@ -1,0 +1,589 @@
+From 70a3dbda4b0914cf2efceedb481fc78ca104a99f Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sat, 26 Dec 2026 08:20:37 -0500
+Subject: [PATCH] dsv41: prime short-context CUDA graphs and isolate draft
+ costs
+
+Opt into startup windows with TF_DSV41_GRAPHS_PRIME. Skip after a
+fresh measurement, detach sessions, prefill before warming the widest
+row groups first and reset all slots before the host starts.
+
+Match both CUDA kernel settings in the calibration filename and table
+metadata. Preserve the legacy key for the default settings.
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   5 +-
+ zig/src/families/deepseek_v41/calib_gpu.zig   | 248 +++++++++++++++++-
+ .../deepseek_v41/device_host_test.zig         |   1 +
+ .../families/deepseek_v41/draft/calib_env.zig |  34 ++-
+ .../deepseek_v41/draft/calib_env_test.zig     |  44 ++++
+ .../deepseek_v41/env_validate_test.zig        |   3 +-
+ .../families/deepseek_v41/serve_engine.zig    |  27 +-
+ zig/src/platform/environment_deepseek.zig     |   2 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 10 files changed, 322 insertions(+), 44 deletions(-)
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 00785173c5d2c0c20d194e723212db68b5deafe0..20da6dc61434437d7b04165684e4a1652088f6fb 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -478,6 +478,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_GRAMMAR_TOKENIZER` | tool, test | loads |
+ | `TF_DSV41_GRAPHS` | tool, test | other |
+ | `TF_DSV41_GRAPHS_MAX` | tool, test | other |
++| `TF_DSV41_GRAPHS_PRIME` | tool, test | other |
+ | `TF_DSV41_GRAPH_BUCKET` | tool, test | other |
+ | `TF_DSV41_GRAPH_BUCKET_GROW` | tool, test | other |
+ | `TF_DSV41_GRAPH_COST_MIB` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index c6a40ebdecbaea97afbff8d04bf2231f6f1bc676..7693cf1d3194d108f5088413a2b7f1c2aab2f170 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -322,7 +322,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_DSV41_ADMIT_COALESCE_MS` | 0..50 milliseconds to collect idle arrivals before a round (default 0 disables) |
+ | `TF_DSV41_PREFILL_PIECES` | DeepSeek-V4.1: exactly `0` or `1`, default 0. On CUDA, `1` lets the round planner run prompt pieces and decode rows in one pass; on Metal, `1` runs a prompt a chunk at a time between the other streams' rounds (as `--decode-share` above 0, `TENSORFOLD_PREFILL_ORDER=srpt` or a `TENSORFOLD_PREFILL_POLICY`, `_SHARE` or `_BUDGET` also do), replies taking `--decode-share`, else `TENSORFOLD_PREFILL_SHARE`, else 0.25 of wall time beside it; malformed text stops the start naming it |
+ | `TF_DSV41_LANE_ALLOC` | DeepSeek-V4.1 CUDA serving: exactly `0` or `1`; default 0. `1` replaces the fixed DSpark row trim with the lane core's measured-width, shared-row and learned-copy allocation, prices and trims copy windows, and skips DSpark proposals for root copies. Rank 0 sends the selected windows to every rank; target verification and emitted token IDs are unchanged |
+-| `TF_DSV41_CALIB` | DeepSeek-V4.1 draft pricing, any case: `cached`, `default`, `real`, `measure` or `zig`; unset or blank is `cached` on CUDA, and on Metal reads `TF_DSV41_CALIB_FILE` when set or `default` otherwise. `default` prices rounds from the built-in table with nothing timed; `measure` times a table at start, reports it and prices the rounds from it; `zig` reads this engine's stored table for the same shape, and times and stores one when there is none; `cached` and `real` read a stored table. On Metal a stored table also matches the device and checkpoint that stored it. Checked at startup on Metal; on CUDA a malformed value is refused when the engine opens. [Metal measurements](dsv41-metal-draft-pricing.md) |
++| `TF_DSV41_CALIB` | DeepSeek-V4.1 draft pricing, any case: `cached`, `default`, `real`, `measure` or `zig`; unset or blank is `cached` on CUDA, and on Metal reads `TF_DSV41_CALIB_FILE` when set or `default` otherwise. `default` prices rounds from the built-in table with nothing timed; `measure` times a table at start, reports it and prices the rounds from it; `zig` reads this engine's stored table for the same shape, and times and stores one when there is none; `cached` and `real` read a stored table. On CUDA the lookup also matches `TF_DSV41_DS_HEAD2_MAX_ROWS` and `TF_DSV41_LIN2_ROT`. Older tables match the defaults of 16 and 0 and retain their original names. On Metal a stored table also matches the device and checkpoint that stored it. Checked at startup on Metal; on CUDA a malformed value is refused when the engine opens. [Metal measurements](dsv41-metal-draft-pricing.md) |
+ | `TF_DSV41_CALIB_DIR` | DeepSeek-V4.1 draft pricing: a directory path without control characters where stored tables are read and written; unset or blank is `~/.cache/tensorfold/dsv41-calib`. Checked at startup on Metal; unchecked on CUDA |
+ | `TF_DSV41_CALIB_FILE` | DeepSeek-V4.1 draft pricing: a path without control characters to one cost table file (JSON: `verify`, `draft`, optional `slot`) read directly instead of searching the directory, including on Metal when `TF_DSV41_CALIB` is unset or blank; with `measure` on CUDA the engine still measures, stores and logs its own table and prices drafts by the file; unset or blank searches (or keeps `default` on Metal when `TF_DSV41_CALIB` is unset or blank). Checked at startup on Metal; unchecked on CUDA |
+ | `TF_DSV41_CALIB_SHAPE` | DeepSeek-V4.1 draft pricing, any case: `raw` or `fit`; naming it times every row from 1 to 16 as CUDA does (slow on Metal); unset times a sparse set on Metal and `raw` on CUDA |
+@@ -638,7 +638,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_OWN_PF` | 0 or 1 (default 0). With split TP=2 text prefill active, project only this rank’s rows of plain BF16 Engram WKV. The embedding gather and workspace stay full size. Image segments, EXL3 WKV and unsplit segments keep their original launches. Both ranks must agree. A different GEMM row count can change cuBLASLt algorithm selection and rounding. |
+ | `TF_DSV41_ENGRAM_X8` | 0 or 1 (default 0). 1: the Engram projection's `.plain` BF16 matrices are also held in 8 bits, every value exact, for windows of 2 to 16 rows (one row stays on cuBLASLt, which adds up in another order there). The start is refused if a value does not fit or if one output byte differs from cuBLASLt's at any of the 15 row counts |
+ | `TF_DSV41_IX_WP_KERNEL` | 0 or 1 (default 0). 1: in decode windows, `attn.ix_wp` runs via BF16 twin + custom `ix_wp.cuh` kernel for 2 to 12 rows wherever cuBLASLt sums in one unbroken chain (and cuBLASLt BF16 elsewhere), verified bit-exact against cuBLASLt at every start while keeping original FP32 weights intact for prefill `RG_TC=1` |
+-| `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (unset: 48; blank refused) |
++| `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (default 48, 0 disables capture and priming, blank refused) |
+ | `TF_DSV41_GRAPH_BUCKET` | a whole count 1..4294967295 (default 2048); graph capture refuses blank and padded text, while draft pricing trims text and treats blank as unset |
+ | `TF_DSV41_GRAPH_BUCKET_GROW` | a finite graph bucket growth factor from 1 to 16 (unset: 1.25; blank refused) |
+ | `TF_DSV41_GRAPH_ROWS_MAX` | a whole count 0..18446744073709551615 (default 64); graph capture requires 1–64 and refuses blank and padded text, while draft pricing trims text, treats blank as unset and clamps to 1–64 |
+@@ -830,6 +830,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_GEN_STREAMS` | a whole request count from 1 to the native size maximum |
+ | `TF_DSV41_GM_V3` | 0 or 1 |
+ | `TF_DSV41_GRAPHS` | 0 or 1 |
++| `TF_DSV41_GRAPHS_PRIME` | 0 or 1 (default 0). With CUDA graphs enabled, 1 runs dummy windows before serving. It primes context bucket 0 from widest to narrowest and warms enabled DSpark graphs. A fresh calibration skips this step, including a `zig` cache miss. Memory floors and graph cache limits still apply. |
+ | `TF_DSV41_GRAPH_COST_MIB` | a finite MiB amount of at least 0 |
+ | `TF_DSV41_GRAPH_FLOOR_GIB` | a finite GiB amount of at least 0 |
+ | `TF_DSV41_GRAPH_LOG` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index facf1d4f6c28d67ed915ec4252f62774989d8ec0..785c1833bd3e9ad0373364c8e65d5a146aaf7c66 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -1,4 +1,4 @@
+-//! TF_DSV41_CALIB=measure (or `zig` without a stored table): the engine's draft-cost table, measured at boot.
++//! CUDA draft pricing and optional graph priming before the serving thread starts.
+ const std = @import("std");
+ const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
+ const model = @import("cuda_model.zig");
+@@ -8,6 +8,8 @@ const calib_env = @import("draft/calib_env.zig");
+ const costs_mod = @import("draft/costs.zig");
+ const dspark = @import("draft/dspark.zig");
+ const rowtab = @import("rowtab.zig");
++const graphs = @import("graphs.zig");
++const dsd = @import("dspark_dev.zig");
+ const gate_lanes = @import("gate_lanes.zig");
+ const ph = @import("phases.zig");
+ const tokenizer = @import("tokenizer");
+@@ -61,7 +63,7 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+     const store = gt.sessions;
+     gt.sessions = null;
+     defer gt.sessions = store;
+-    try prefillAll(tgt, gt, pass, ids, lens[0..plan.n], false);
++    try prefillAll(tgt, gt, pass, ids, lens[0..plan.n], .first);
+     // each slot's greedy continuation, 1-row windows kept one by one
+     var conts: [4][cm.max_rows]u32 = undefined;
+     for (lens[0..plan.n], 0..) |l, i| {
+@@ -77,7 +79,7 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+             conts[i][j] = pend;
+         }
+     }
+-    try prefillAll(tgt, gt, pass, ids, lens[0..plan.n], true);
++    try prefillAll(tgt, gt, pass, ids, lens[0..plan.n], .again);
+     // the timed runs, in the plan's order; each between two marks on every rank
+     const samples = try gpa.alloc(i64, plan.runs.items.len);
+     defer gpa.free(samples);
+@@ -143,13 +145,21 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+     return out;
+ }
+
+-/// Every text slot released and prefilled again (drafter reset, text but its last token, a pending verify tail kept).
+-fn prefillAll(tgt: iface.Target, gt: anytype, pass: ?iface.Pass, ids: []const u32, lens: []const usize, again: bool) !void {
++/// Prefill up to the anchor, resetting the drafter and keeping any pending verify tail.
++fn prefillAll(tgt: iface.Target, gt: anytype, pass: ?iface.Pass, ids: []const u32, lens: []const usize, mode: enum { first, again, prime }) !void {
+     for (lens, 0..) |l, i| {
+         const slot: u32 = @intCast(i);
+-        if (again) tgt.release(slot);
++        if (mode == .again) tgt.release(slot);
+         if (pass) |p| p.reset(slot);
+         _ = try tgt.prefill(slot, ids[0 .. l - 1], null, l - 1);
++        // As in Lanes.prefill, give the drafter the last prompt taps before keep or another slot overwrites them.
++        if (mode == .prime) if (pass) |p| {
++            const taps = tgt.taps(slot);
++            const count = @min(taps.rows, l - 1);
++            var rows: [64]u32 = undefined;
++            for (rows[0..count], 0..) |*r, j| r.* = @intCast(j);
++            try p.ingest(slot, l - 1 - count, taps, rows[0..count]);
++        };
+         if (gt.hasPending(slot)) try tgt.keep(slot, &.{0});
+     }
+ }
+@@ -189,3 +199,229 @@ pub fn boot(gpa: Allocator, io: std.Io, m: *model.Model, dir: []const u8, k: cal
+     log.info("dsv41 calibration (zig): draft {d:.2} ms, slot {d:.2} ms, verify {s} ms, measured in {d:.1} s{s}{s}{s}", .{ got.costs.draft, got.costs.slot, wr.buffered(), secs, if (path != null) " (stored " else " (not stored", path orelse "", ")" });
+     return .{ .costs = got.costs, .path = path };
+ }
++
++/// Remember whether this boot measured, even when CALIB_FILE replaces the result with a pinned table.
++pub fn pricing(gpa: Allocator, io: std.Io, m: *model.Model, dir: []const u8, context: ?i64) !struct { costs: costs_mod.Costs, measured: bool } {
++    const knobs = calib_env.Knobs.fromEnv();
++    const want: calib_env.Shape = .{
++        .slots = m.slots,
++        .world = m.f.comm.world(),
++        .dspark = m.pass != null,
++        .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)),
++        .ds_head2_max_rows = try @import("sys").environment.read(u32, "TF_DSV41_DS_HEAD2_MAX_ROWS", 16),
++        .lin2_rot = try @import("sys").environment.read(bool, "TF_DSV41_LIN2_ROT", false),
++    };
++    var cal = try calib_env.load(gpa, io, knobs, want, 64);
++    defer if (cal.path) |p| gpa.free(p);
++    errdefer cal.costs.deinit(gpa);
++    const measured = cal.source == .measure;
++    if (measured) {
++        const got = try boot(gpa, io, m, dir, knobs, want);
++        cal.deinit(gpa);
++        cal = .{ .costs = got.costs, .source = .measured, .path = got.path };
++        if (try calib_env.fixedTable(gpa, io, knobs)) |fixed| {
++            cal.deinit(gpa);
++            cal = fixed;
++        }
++    }
++    std.log.info("dsv41 draft costs: {t}{s}{s}, verify 1 / 16 rows {d:.3} / {d:.3} ms, pass {d:.3} ms", .{ cal.source, if (cal.path != null) " " else "", cal.path orelse "", cal.costs.windowMs(1), cal.costs.windowMs(16), cal.costs.draft });
++    return .{ .costs = cal.costs, .measured = measured };
++}
++
++/// Rank 0 only, before deferred release or the host thread. Followers use the normal plan link.
++pub fn prime(m: *model.Model, gs: graphs.Settings) !void {
++    const cache = (graphs.gc.Settings{ .on = gs.on, .max = gs.max }).fromEnv();
++    if (!cache.on or m.f.opts.trace) return;
++    const rows = if (m.rows) |b| b.cap else @min(m.gt.max_rows, m.f.planned_rows);
++    const cap = @min(rows, gs.rows_max);
++    const room: usize = @intCast(@min(m.f.opts.limit, gs.bucket));
++    if (cap == 0 or room < 3) return;
++    var buf: [64]u32 = undefined;
++    const ids = cm.fallbackIds(@intCast(m.f.cfg.vocab), &buf)[0..@min(buf.len, room)];
++    const dev = if (m.slot_pass) |p| p.dev else if (m.pass) |p| p.dev else null;
++    const drafts = if (dev) |d| d.want == .graphs and d.cache.settings.on else false;
++    const block = if (drafts) m.f.cfg.dspark_block else 0;
++    const t0 = ph.nowNs();
++    try primeSlots(&m.gt, m.draftPass(), m.slots, ids, cap, block);
++    log.info("dsv41 graph priming finished in {d:.1} ms (context bucket 0, {d} slots)", .{ @as(f64, @floatFromInt(ph.nowNs() - t0)) / 1e6, m.slots });
++}
++
++fn primeSlots(gt: anytype, pass: ?iface.Pass, n: usize, ids: []const u32, cap: u32, block: usize) !void {
++    const store = gt.sessions;
++    gt.sessions = null;
++    defer gt.sessions = store;
++    const tgt = gt.target();
++    const result = primeWindows(tgt, gt, pass, n, ids, cap, block);
++    // Even a partial prefill or failed capture must release every slot before reattaching the store.
++    var failure: ?anyerror = null;
++    for (0..n) |i| {
++        const slot: u32 = @intCast(i);
++        tgt.releaseChecked(slot) catch |err| {
++            failure = err;
++        };
++        if (pass) |p| p.reset(slot);
++    }
++    try result;
++    if (failure) |err| return err;
++}
++
++fn primeWindows(tgt: iface.Target, gt: anytype, pass: ?iface.Pass, n: usize, ids: []const u32, cap: u32, block: usize) !void {
++    const per_slot = @min(cm.slot_rows, ids.len - 2);
++    const start = ids.len - per_slot;
++    const lens: [iface.max_slots]usize = @splat(start + 1);
++    // Size workspace before capturing. A change of address invalidates the whole graph cache.
++    const draft = block > 0 and block <= per_slot;
++    try prefillAll(tgt, gt, pass, ids, lens[0..n], if (draft) .prime else .first);
++    var segs: [iface.max_slots]iface.Segment = undefined;
++    var chosen: [iface.max_slots][cm.slot_rows]u32 = undefined;
++    var outs: [iface.max_slots][]u32 = undefined;
++    const draws: [cm.slot_rows]u64 = @splat(0);
++    // Narrow keys are used last, so a small LRU cache retains them.
++    for (0..graphs.row_buckets.len) |j| {
++        const rows = graphs.row_buckets[graphs.row_buckets.len - 1 - j];
++        if (rows > cap or rows > ids.len or rows > n * per_slot) continue;
++        var left: usize = rows;
++        var count: usize = 0;
++        while (left > 0) : (count += 1) {
++            const r = @min(left, per_slot);
++            segs[count] = .{ .slot = @intCast(count), .start = start, .tokens = ids[start..][0..r], .parents = null, .draws = draws[0..r], .sampling = null };
++            outs[count] = chosen[count][0..r];
++            left -= r;
++        }
++        try tgt.window(segs[0..count], outs[0..count]);
++        for (segs[0..count]) |seg| try gt.dropWindow(seg.slot);
++    }
++
++    const p = pass orelse return;
++    if (!draft) return;
++    var asks: [iface.max_slots]iface.Ask = undefined;
++    var props: [iface.max_slots]iface.Proposal = undefined;
++    var conf: [iface.max_slots][cm.slot_rows]f32 = undefined;
++    for (0..n) |i| {
++        asks[i] = .{ .slot = @intCast(i), .anchor = ids[start], .start = start, .params = dspark.Params.of(null, start) };
++        props[i] = .{ .drafts = chosen[i][0..block], .conf = conf[i][0..block] };
++    }
++    // Let DSpark check device candidates against the host before it can capture any group.
++    for (0..dsd.check_passes) |_| try p.propose(asks[0..1], props[0..1]);
++    for (1..n + 1) |width| try p.propose(asks[0..width], props[0..width]);
++}
++
++test "priming prefills first, warms decreasing row buckets and checked draft passes, then restores every slot" {
++    const t = std.testing;
++    const Mock = struct {
++        const Self = @This();
++        sessions: ?u32 = 42,
++        live: [8]bool = @splat(false),
++        pending: [8]bool = @splat(false),
++        resets: [8]usize = @splat(0),
++        ingested: [8]bool = @splat(false),
++        released: [8]bool = @splat(false),
++        widths: [graphs.row_buckets.len]usize = @splat(0),
++        windows: usize = 0,
++        proposals: usize = 0,
++        slots: usize = 8,
++        fail: enum { none, prefill, window, draft, release } = .none,
++
++        fn self(ptr: *anyopaque) *Self {
++            return @ptrCast(@alignCast(ptr));
++        }
++        fn target(x: *Self) iface.Target {
++            return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .keep = keep, .window = window, .release = release, .release_checked = releaseChecked, .taps = taps } };
++        }
++        fn pass(x: *Self) iface.Pass {
++            return .{ .ptr = x, .vtable = &.{ .propose = propose, .ingest = ingest, .reset = reset, .markov = markov } };
++        }
++        fn prefill(ptr: *anyopaque, slot: u32, ids: []const u32, _: ?@import("lanes").Sampling, _: u64) !u32 {
++            const x = self(ptr);
++            try t.expect(x.sessions == null and !x.live[slot] and ids.len > 0 and x.windows == 0);
++            if (x.fail == .prefill and slot == 1) return error.TestPrefill;
++            x.live[slot] = true;
++            x.pending[slot] = true;
++            return 1;
++        }
++        fn hasPending(x: *Self, slot: u32) bool {
++            return x.pending[slot];
++        }
++        fn keep(ptr: *anyopaque, slot: u32, path: []const u32) !void {
++            try t.expectEqualSlices(u32, &.{0}, path);
++            try self(ptr).dropWindow(slot);
++        }
++        fn window(ptr: *anyopaque, segs: []const iface.Segment, outs: [][]u32) !void {
++            const x = self(ptr);
++            try t.expect(x.sessions == null and x.proposals == 0);
++            for (0..x.slots) |i| try t.expect(x.live[i] and !x.pending[i]);
++            for (segs, outs) |s, out| {
++                try t.expect(!x.pending[s.slot] and s.tokens.len > 0 and s.tokens.len <= 16);
++                try t.expect(s.start + s.tokens.len <= 64 and s.tokens.len == out.len);
++                x.pending[s.slot] = true;
++                x.widths[x.windows] += s.tokens.len;
++            }
++            if (x.fail == .window) return error.TestWindow;
++            x.windows += 1;
++        }
++        fn dropWindow(x: *Self, slot: u32) !void {
++            try t.expect(x.pending[slot]);
++            x.pending[slot] = false;
++        }
++        fn propose(ptr: *anyopaque, asks: []const iface.Ask, props: []iface.Proposal) !void {
++            const x = self(ptr);
++            try t.expect(x.sessions == null and x.windows == graphs.row_buckets.len);
++            try t.expectEqual(1 + (x.proposals -| dsd.check_passes), asks.len);
++            for (asks, props, 0..) |a, p, i| {
++                try t.expect(a.slot == i and x.live[i] and x.ingested[i] and !x.pending[i]);
++                try t.expect(a.start == 48 and p.drafts.len == 5 and p.conf.len == 5);
++            }
++            if (x.fail == .draft) return error.TestDraft;
++            x.proposals += 1;
++        }
++        fn reset(ptr: *anyopaque, slot: u32) void {
++            self(ptr).ingested[slot] = false;
++            self(ptr).resets[slot] += 1;
++        }
++        fn releaseChecked(ptr: *anyopaque, slot: u32) !void {
++            const x = self(ptr);
++            try t.expect(x.sessions == null and !x.released[slot]);
++            x.live[slot] = false;
++            x.pending[slot] = false;
++            x.released[slot] = true;
++            if (x.fail == .release and slot == 0) return error.TestRelease;
++        }
++        fn release(_: *anyopaque, _: u32) void {
++            unreachable;
++        }
++        fn taps(_: *anyopaque, _: u32) iface.Taps {
++            return .{ .address = 1, .rows = 1, .stride = 1 };
++        }
++        fn ingest(ptr: *anyopaque, slot: u32, start: u64, _: iface.Taps, rows: []const u32) !void {
++            const x = self(ptr);
++            try t.expect(x.pending[slot] and start == 47);
++            try t.expectEqualSlices(u32, &.{0}, rows);
++            x.ingested[slot] = true;
++        }
++        fn markov(_: *anyopaque) ?dspark.Markov {
++            unreachable;
++        }
++        fn clean(x: *const Self) !void {
++            try t.expectEqual(@as(?u32, 42), x.sessions);
++            for (0..x.slots) |i| try t.expect(x.released[i] and !x.live[i] and !x.pending[i] and !x.ingested[i]);
++        }
++    };
++    var buf: [64]u32 = undefined;
++    const ids = cm.fallbackIds(1000, &buf);
++    var x: Mock = .{};
++    try primeSlots(&x, x.pass(), x.slots, ids, 64, 5);
++    try x.clean();
++    try t.expectEqualSlices(usize, &.{ 64, 48, 32, 24, 16, 12, 9, 8, 7, 6, 5, 4, 3, 2, 1 }, &x.widths);
++    try t.expectEqual(dsd.check_passes + x.slots, x.proposals);
++    for (x.resets) |r| try t.expectEqual(@as(usize, 2), r);
++    var small: Mock = .{ .slots = 1 };
++    try primeSlots(&small, null, 1, ids, 10, 0);
++    try small.clean();
++    try t.expectEqualSlices(usize, &.{ 9, 8, 7, 6, 5, 4, 3, 2, 1 }, small.widths[0..small.windows]);
++    inline for (.{ .prefill, .window, .draft, .release }, .{ error.TestPrefill, error.TestWindow, error.TestDraft, error.TestRelease }) |stage, err| {
++        var bad: Mock = .{ .fail = stage };
++        try t.expectError(err, primeSlots(&bad, bad.pass(), bad.slots, ids, 64, 5));
++        try bad.clean();
++        for (bad.resets) |r| try t.expect(r >= 1);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/device_host_test.zig b/zig/src/families/deepseek_v41/device_host_test.zig
+index e2334adc2c8a5b2e7beadda650238ab9084a18df..7c4b4dee87e54271849a4e4757672adf294a03ac 100644
+--- a/zig/src/families/deepseek_v41/device_host_test.zig
++++ b/zig/src/families/deepseek_v41/device_host_test.zig
+@@ -8,6 +8,7 @@ test {
+     _ = @import("layer_hash_test.zig");
+     _ = @import("staging_owner_test.zig");
+     _ = @import("cuda_model.zig");
++    _ = @import("calib_gpu.zig");
+     _ = @import("serve_cli.zig");
+     _ = @import("score_raw_cli.zig");
+     _ = @import("serve_lanes.zig");
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index 42de5e5d6033b2f0ffd4f2d7c410fdbeb2bd5c87..8ee843be7921f0d09f7f5c7daabd7d592d4f7244 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -10,8 +10,16 @@ const Costs = costs_mod.Costs;
+
+ pub const Mode = enum { cached, default, real, measure, zig };
+
+-/// The engine the table was measured on: slots, world, DSpark, the device and weights `id`; context preferred.
+-pub const Shape = struct { slots: u32, world: u32, dspark: bool, context: ?u64 = null, id: u64 = 0 };
++/// Shared by the file key and JSON metadata. Older tables imply the original CUDA kernel settings.
++pub const Shape = struct {
++    slots: u32 = 0,
++    world: u32 = 0,
++    dspark: bool = false,
++    context: ?u64 = null,
++    id: u64 = 0,
++    ds_head2_max_rows: u32 = 16,
++    lin2_rot: bool = false,
++};
+
+ /// `measure`: the engine must measure (defaults until it has); `measured`: this boot's own measurement.
+ pub const Source = enum { default, cached, measure, measured };
+@@ -77,8 +85,7 @@ fn defaults(gpa: Allocator, rows: usize) !Loaded {
+     return .{ .costs = try costs_mod.defaults(gpa, rows), .source = .default };
+ }
+
+-/// TF_DSV41_CALIB=measure with TF_DSV41_CALIB_FILE: the engine measures, stores and logs itself as ever, but prices drafts by
+-/// the named table, so that two starts plan the same rounds. Null: no file named, the measurement prices.
++/// After measuring, TF_DSV41_CALIB_FILE still pins the prices used for planning.
+ pub fn fixedTable(gpa: Allocator, io: std.Io, k: Knobs) !?Loaded {
+     const f = trimmed(k.file) orelse return null;
+     var costs = try readEntry(gpa, io, f);
+@@ -105,7 +112,7 @@ pub fn shared(gpa: Allocator, c: Costs) !Costs {
+ const Meta = struct {
+     engine: []const u8 = "",
+     meta: struct {
+-        shape: struct { slots: u32 = 0, world: u32 = 0, dspark: bool = false, context: ?u64 = null, id: u64 = 0 } = .{},
++        shape: Shape = .{},
+         time: []const u8 = "",
+     } = .{},
+ };
+@@ -138,6 +145,7 @@ pub fn pickOf(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, engine:
+         const m = parsed.value.meta;
+         if (std.mem.eql(u8, parsed.value.engine, "zig") != (engine == .zig)) continue;
+         if (m.shape.world != want.world or m.shape.slots < want.slots or m.shape.dspark != want.dspark or m.shape.id != want.id) continue;
++        if (m.shape.ds_head2_max_rows != want.ds_head2_max_rows or m.shape.lin2_rot != want.lin2_rot) continue;
+         // a usable table (calib.load's rule) before it can win
+         var c = Costs.parseJson(gpa, bytes) catch continue;
+         c.deinit(gpa);
+@@ -158,13 +166,15 @@ pub fn pickOf(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, engine:
+
+ /// A Zig measurement's file: calib-zig-<shape SHA-256, 16 hex>.json (one per shape; a new one replaces it).
+ pub fn zigName(buf: []u8, want: Shape) ![]const u8 {
+-    var key: [128]u8 = undefined;
+-    const base = try std.fmt.bufPrint(&key, "slots={d} world={d} dspark={d} context={d}", .{ want.slots, want.world, @intFromBool(want.dspark), want.context orelse 0 });
+-    var named: [160]u8 = undefined;
+-    // a table specific to a device and weights has its own file; one that names none keeps its old name
+-    const k = if (want.id == 0) base else try std.fmt.bufPrint(&named, "{s} id={x}", .{ base, want.id });
++    var key: [192]u8 = undefined;
++    var w = std.Io.Writer.fixed(&key);
++    try w.print("slots={d} world={d} dspark={d} context={d}", .{ want.slots, want.world, @intFromBool(want.dspark), want.context orelse 0 });
++    if (want.id != 0) try w.print(" id={x}", .{want.id});
++    // Keep the original hash for every default shape, including device-specific tables.
++    if (want.ds_head2_max_rows != 16 or want.lin2_rot)
++        try w.print(" ds_head2_max_rows={d} lin2_rot={d}", .{ want.ds_head2_max_rows, @intFromBool(want.lin2_rot) });
+     var h: [32]u8 = undefined;
+-    std.crypto.hash.sha2.Sha256.hash(k, &h, .{});
++    std.crypto.hash.sha2.Sha256.hash(w.buffered(), &h, .{});
+     return std.fmt.bufPrint(buf, "calib-zig-{x}.json", .{h[0..8]});
+ }
+
+@@ -199,7 +209,7 @@ pub fn store(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, c: Costs,
+         .slot = c.slot,
+         .engine = "zig",
+         .meta = .{
+-            .shape = .{ .slots = want.slots, .world = want.world, .dspark = want.dspark, .context = want.context, .id = want.id },
++            .shape = want,
+             .time = time,
+             .method = .{ .reps = m.reps, .warm = m.warm, .stat = @tagName(m.stat), .recheck = m.recheck, .shape = @tagName(m.shape), .cycle = m.cycle, .deep = m.deep },
+             .seconds = rec.seconds,
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env_test.zig b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+index 46fb1202b2e5db5139f9fd1c001f0619f3b5f43a..ae6ab65af8fb7a86485c75022307fd033364bfbe 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env_test.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+@@ -340,3 +340,47 @@ test "Hybrid Spark settings: blank text is refused at boot whether the parent is
+         try std.testing.expectError(error.InvalidEnvironment, hybrid.Settings.parse(&Env.get));
+     }
+ }
++
++test "CUDA draft costs keep the legacy name and isolate both kernel settings on store and lookup" {
++    const t = std.testing;
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    var buf: [256]u8 = undefined;
++    const root = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
++    const k: calib_env.Knobs = .{ .mode = "zig", .dir = root };
++    var shape: calib_env.Shape = .{ .slots = 4, .world = 2, .dspark = true, .context = 1048576 };
++    var name: [64]u8 = undefined;
++    const legacy = "calib-zig-b9a7e0da099d4413.json";
++    try t.expectEqualStrings(legacy, try calib_env.zigName(&name, shape));
++    shape.id = 0x5a;
++    try t.expectEqualStrings("calib-zig-35ae660b07ec4d40.json", try calib_env.zigName(&name, shape));
++    shape.id = 0;
++    try tmp.dir.writeFile(io, .{ .sub_path = legacy, .data =
++        \\{"engine":"zig","verify":[21,26],"draft":3.6,"meta":{"shape":{"slots":4,"world":2,"dspark":true}}}
++    });
++    var original = try calib_env.load(gpa, io, k, shape, 64);
++    defer original.deinit(gpa);
++    try t.expectEqual(calib_env.Source.cached, original.source);
++    for ([_]u32{ 40, 16, 40, 41 }, [_]bool{ false, true, true, true }) |rows, rot| {
++        shape.ds_head2_max_rows = rows;
++        shape.lin2_rot = rot;
++        var miss = try calib_env.load(gpa, io, k, shape, 64);
++        defer miss.deinit(gpa);
++        try t.expectEqual(calib_env.Source.measure, miss.source);
++        const path = try calib_env.store(gpa, io, root, shape, original.costs, .{ .method = .{}, .seconds = 1 }, 1);
++        defer gpa.free(path);
++        var hit = try calib_env.load(gpa, io, k, shape, 64);
++        defer hit.deinit(gpa);
++        try t.expectEqual(calib_env.Source.cached, hit.source);
++        try t.expectEqualStrings(path, hit.path.?);
++    }
++    // All five names must coexist even though the matcher also accepts tables with more slots.
++    shape.slots = 2;
++    for ([_]u32{ 16, 40, 16, 40, 41 }, [_]bool{ false, false, true, true, true }) |rows, rot| {
++        shape.ds_head2_max_rows = rows;
++        shape.lin2_rot = rot;
++        var hit = try calib_env.load(gpa, io, k, shape, 64);
++        defer hit.deinit(gpa);
++        try t.expectEqual(calib_env.Source.cached, hit.source);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index bb7d9e1c49f30a2e73960c39d43bc54bab8209a5..412d264ba30d3a9cfce370322ebd2c9ba6965f69 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 145, 74, 39, 60 }, counts);
++    try t.expectEqual([4]usize{ 146, 74, 39, 60 }, counts);
++    try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_GRAPHS_PRIME").kind);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_PF_PHASE_PROFILE").kind);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_ENGRAM_OWN_PF").kind);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 67c59032f434d042c62e79159a27d2919ab52614..acf65c490bb49e0fbed5562e5c5e8d0ef2148007 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -121,26 +121,11 @@ pub const Served = struct {
+         s.io = io;
+         s.m = m;
+         s.nd = .{};
+-        // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
+-        const knobs = calib_env.Knobs.fromEnv();
+-        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)) };
+-        var cal = try calib_env.load(gpa, io, knobs, want, 64);
+-        defer if (cal.path) |p| gpa.free(p);
+-        if (cal.source == .measure) {
+-            errdefer cal.costs.deinit(gpa);
+-            const got = try calib_gpu.boot(gpa, io, m, dir, knobs, want);
+-            cal.costs.deinit(gpa);
+-            cal.costs = got.costs;
+-            cal.source = .measured;
+-            if (cal.path) |p| gpa.free(p);
+-            cal.path = got.path;
+-            if (try calib_env.fixedTable(gpa, io, knobs)) |fixed| {
+-                cal.deinit(gpa);
+-                cal = fixed;
+-            }
+-        }
+-        s.costs = cal.costs;
+-        std.log.info("dsv41 draft costs: {t}{s}{s}, verify 1 / 16 rows {d:.3} / {d:.3} ms, pass {d:.3} ms", .{ cal.source, if (cal.path != null) " " else "", cal.path orelse "", s.costs.windowMs(1), s.costs.windowMs(16), s.costs.draft });
++        const pricing = try calib_gpu.pricing(gpa, io, m, dir, context);
++        s.costs = pricing.costs;
++        errdefer s.costs.deinit(gpa);
++        const gs = if (m.rows) |b| b.settings else try @import("graphs.zig").Settings.fromEnvOr(m.f.graphs_default);
++        if (!pricing.measured and try @import("sys").environment.read(bool, "TF_DSV41_GRAPHS_PRIME", false)) try calib_gpu.prime(m, gs);
+         var pass = m.draftPass() orelse s.nd.pass();
+         var tgt = m.gt.target();
+         s.phases = try ph.Phases.fromEnv(gpa);
+@@ -153,9 +138,7 @@ pub const Served = struct {
+             tgt = s.tt.target();
+             pass = s.tpass.pass();
+         }
+-        // draft trees (TF_DSV41_TREE / _DUP_MS / _ROWS; off by default): first-position siblings
+         const trees = if (m.pass != null) try tree.Settings.fromEnv() else tree.Settings{};
+-        const gs = if (m.rows) |b| b.settings else try @import("graphs.zig").Settings.fromEnvOr(m.f.graphs_default);
+         const forward_rows: usize = if (m.rows) |b| b.cap else m.f.planned_rows;
+         const dsettings = try calib_env.bootDepthSettings(&calib_env.env, forward_rows, @min(forward_rows, gs.rows_max), gs.on, trees.siblings);
+         // Only rank 0 allocates; its explicit row plans keep every TP follower on the same windows.
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 5f7b38887e59828cbc373d8c253e4f45f339945f..6e463720eecd9957fb273a5bc0325731e6e42a34 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -35,7 +35,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_ENGRAM_GATE_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .trim = " \t", .forms = "a whole count 1..4294967295 (default 128)" },
+             .{ .name = "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", .scope = .dsv41, .kind = .real, .max = 9223372036, .trim = " \t", .forms = "a finite number from 0 to 9223372036 (default 30)" },
+             .{ .name = "TF_DSV41_ENGRAM_WAIT_S", .scope = .dsv41, .kind = .real, .max = 18446744073, .trim = " \t", .forms = "a finite number from 0 to 18446744073 (default 300)" },
+-            .{ .name = "TF_DSV41_GRAPHS_MAX", .scope = .dsv41, .kind = .u32, .max = 2147483647, .blank_default = false, .forms = "a whole graph-cache maximum from 0 to 2147483647 (unset: 48)" },
++            .{ .name = "TF_DSV41_GRAPHS_MAX", .scope = .dsv41, .kind = .u32, .max = 2147483647, .blank_default = false, .forms = "a whole graph-cache maximum from 0 to 2147483647 (default 48, 0 disables capture and TF_DSV41_GRAPHS_PRIME)" },
+             .{ .name = "TF_DSV41_GRAPH_BUCKET", .scope = .dsv41, .kind = .u32, .min = 1, .trim = " \t\r\n", .forms = "a whole count 1..4294967295 (default 2048)" },
+             .{ .name = "TF_DSV41_GRAPH_BUCKET_GROW", .scope = .dsv41, .kind = .positive_real, .min = 1, .max = 16, .blank_default = false, .forms = "a finite graph bucket growth factor from 1 to 16 (unset: 1.25)" },
+             .{ .name = "TF_DSV41_GRAPH_ROWS_MAX", .scope = .dsv41, .kind = .u64, .trim = " \t\r\n", .forms = "a whole count 0..18446744073709551615 (default 64)" },
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index aefc05ce5b1d1734bae2dced5fee2a14d9baa538..240e14a8ff725005ad4e004ca4b1329cc2a52f7d 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -48,6 +48,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_OWN_PREFILL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GRAPHS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_GRAPHS_PRIME", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0, 1 primes short-context CUDA graphs at startup)" },
+     .{ .name = "TF_DSV41_LAYER_HASH", .scope = .dsv41, .kind = .path, .forms = "an opt-in per-rank hash prefix without control characters" },
+     .{ .name = "TF_DSV41_AOT_GUARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_PREFETCH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

@@ -1,4 +1,4 @@
-From 56df4e7fc22864b50eacc01eae98553134a10cbf Mon Sep 17 00:00:00 2001
+From 111dca79be27a778878646ec180691c8bb24d893 Mon Sep 17 00:00:00 2001
 From: Robert Wojciechowski <robert@wojo.net>
 Date: Sat, 26 Dec 2026 07:39:18 -0500
 Subject: [PATCH] cuda: opt DeepSeek FP32 E4M3 sites into sm_121a unit-scale
