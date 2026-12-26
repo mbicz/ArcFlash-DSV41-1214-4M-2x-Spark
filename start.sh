@@ -29,7 +29,17 @@ check_session_fairness
 [[ "$ENGINE_NCCL_TRIM" =~ ^[01]$ ]] || die "ENGINE_NCCL_TRIM must be 0 or 1"
 [[ "$VISION_CONTAINER" != "$CONTAINER_NAME" ]] || die "VISION_CONTAINER must differ from CONTAINER_NAME"
 
-running_here()   { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
+rank_running() {
+  local rank=$1 state rc=0 _worker_probe_timeout=${DOCKER_TIMEOUT_S:-15}
+  local -a probe=(_docker_bounded)
+  if (( rank )); then probe=(worker "$rank" docker); fi
+  state=$("${probe[@]}" inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null) || rc=$?
+  # A stuck probe must not send an already-running pair down the startup path.
+  (( rc != 124 )) || die "timed out checking rank $rank"
+  (( rc == 0 )) && [[ "$state" == true ]]
+}
+running_here() { rank_running 0; }
+running_worker() { rank_running "$1"; }
 
 vision_args=()
 vision_apply_placement_defaults() {
@@ -314,6 +324,7 @@ if [[ "$MODE" == vision ]]; then
   exit 0
 fi
 check_prefill_rows
+[[ "$WAIT_TIMEOUT" =~ ^(0|[1-9][0-9]{0,8})$ ]] || die "WAIT_TIMEOUT must be a nonnegative integer in seconds"
 for v in CONTEXT POOL_TOKENS PARALLEL MAX_TOKENS; do
   [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a positive integer, not ${!v}"
 done
@@ -392,7 +403,6 @@ flock -n 8 || die "another ./start.sh is already running; wait for it to finish"
 
 API_HOST="$HOST"; [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] && API_HOST=127.0.0.1
 URL="http://$API_HOST:$PORT"
-running_worker() { [[ "$(worker "$1" docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
 exists_here()    { docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
 exists_worker()  { worker "$1" docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
 
@@ -400,6 +410,30 @@ if (( ! DRY )) && [[ "$MODE" == start ]] && running_here && running_worker 1; th
   state=$(prepared_state) || die "cannot compute prepared_state"
   [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
     die "requested configuration differs from running server; run ./start.sh restart"
+  # An interrupted start can leave both containers running while the engine loads.
+  auth=()
+  if [[ "$API_KEY" == 1 ]]; then
+    [[ -s "$API_KEY_FILE" ]] || die "running pair requires the existing API key in $API_KEY_FILE"
+    header=$(api_header_file) || die "cannot prepare the API header"
+    auth=(-H "@$header")
+  fi
+  deadline=$((SECONDS + WAIT_TIMEOUT))
+  remaining=$WAIT_TIMEOUT
+  while :; do
+    ready=0
+    # A zero timeout still allows one readiness probe.
+    curl -sf --max-time "$((remaining > 5 ? 5 : remaining > 0 ? remaining : 1))" "${auth[@]}" "$URL/v1/models" >/dev/null 2>&1 && ready=1
+    for rank in 0 1; do
+      remaining=$((deadline - SECONDS))
+      DOCKER_TIMEOUT_S=$((remaining > 5 ? 5 : remaining > 0 ? remaining : 1)) rank_running "$rank" ||
+        die "a rank exited before the server answered; run ./start.sh restart"
+    done
+    (( ready )) && break
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) && sleep 1
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || die "both containers run but the server did not answer in ${WAIT_TIMEOUT}s (WAIT_TIMEOUT); run ./start.sh restart"
+  done
   log "$CONTAINER_NAME is already running on both Sparks (port $PORT). Use ./start.sh restart or ./stop.sh."
   exit 0
 fi

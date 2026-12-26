@@ -145,11 +145,55 @@ class Profiles(unittest.TestCase):
         local = self.root / "scripts/local.sh"
         keys = ("SESSION_MIN", "ADMIT_COALESCE_MS", "L2PF_ROWS", "GRAPHS_MAX", "PF_WS_FLOOR_GIB",
                 "MHC_PF_FP8_COMM", "PF_EXPERT_TOPP", "FORESPARK_BLEND", "FORESPARK_HOST_MS", "ATTN_WR_MAX_ROWS",
-                "PREFILL_DECODE_ROWS", "PREFILL_SHARE", "PREFILL_OWE_ALONE", "SESSION_DISK_FLOOR_GIB")
+                "PREFILL_DECODE_ROWS", "PREFILL_SHARE", "PREFILL_OWE_ALONE", "SESSION_DISK_FLOOR_GIB",
+                "ENGRAM_OWN_PF")
         local.write_text("PROFILE=sprint\nPORT=9000\n" + "".join(
             f"{key}=1\nexport TF_DSV41_{key}=1\n" for key in keys))
         self.bash("scripts/switch.sh", "quality", "--no-restart")
         self.assertEqual(local.read_text(), "PROFILE=quality\nPORT=9000\n")
+
+    def test_engram_owned_prefill_is_opt_in_and_independent_of_x8(self):
+        key = "TF_DSV41_ENGRAM_OWN_PF"
+        for profile in ("turbo", "quality", "rb-quality", "sprint", "balanced", "strict"):
+            default = self.engine(PROFILE=profile)
+            self.assertFalse(any(k.startswith((key + "=", "TF_DSV41_ENGRAM_X8=")) for k in default))
+            for name in ("ENGRAM_OWN_PF", key):
+                enabled = self.engine(PROFILE=profile, **{name: "1"})
+                self.assertEqual(enabled.count(key + "=1"), 1)
+                self.assertEqual([k for k in enabled if not k.startswith(key + "=")], default)
+                self.assertEqual(self.engine(PROFILE=profile, **{name: "0"}), default)
+        self.assertEqual(self.engine(ENGRAM_OWN_PF="0", TF_DSV41_ENGRAM_OWN_PF="1"), self.engine())
+        self.assertIn("TF_DSV41_ENGRAM_X8=1", self.engine(ENGRAM_X8="1", ENGRAM_OWN_PF="1"))
+        for name in ("ENGRAM_OWN_PF", key):
+            for value in ("2", "-1", "true", "01"):
+                with self.subTest(name=name, value=value), self.assertRaises(subprocess.CalledProcessError):
+                    self.engine(**{name: value})
+
+    def test_calibration_cache_is_per_profile_and_model(self):
+        # CALIB_FILE requires an existing table. Fresh boots must still be able to measure.
+        seen = set()
+        for profile in ("turbo", "quality", "rb-quality", "sprint", "balanced", "strict"):
+            for model in ("pack-a", "pack-b"):
+                args = self.engine(PROFILE=profile, MODEL_NAME=model)
+                dirs = [arg for arg in args if arg.startswith("TF_DSV41_CALIB_DIR=")]
+                self.assertEqual(dirs, [f"TF_DSV41_CALIB_DIR=/cache/calib-zig/{profile}/{model}"])
+                self.assertNotIn(dirs[0], seen)
+                seen.add(dirs[0])
+                self.assertFalse(any(arg.startswith("TF_DSV41_CALIB_FILE=") for arg in args))
+                self.assertIn("TF_DSV41_CALIB=" + ("measure" if profile == "sprint" else "zig"), args)
+
+    def test_calibration_file_override_survives_switch(self):
+        key = "TF_DSV41_CALIB_FILE"
+        path = "/cache/fixed.json"
+        for name in ("CALIB_FILE", key):
+            args = self.engine(PROFILE="sprint", **{name: path})
+            self.assertEqual([arg for arg in args if arg.startswith(key + "=")], [key + "=" + path])
+        local = self.root / "scripts/local.sh"
+        local.write_text(f"PROFILE=turbo\nCALIB_FILE={path}\n")
+        self.bash("scripts/switch.sh", "quality", "--no-restart")
+        args = self.engine(TF_DSV41_CALIB_FILE="/cache/other.json", MODEL_NAME="pack-a")
+        self.assertIn(key + "=" + path, args)
+        self.assertIn("TF_DSV41_CALIB_DIR=/cache/calib-zig/quality/pack-a", args)
 
     def test_prefill_pruning_requires_separate_opt_in(self):
         name = "TF_DSV41_PF_EXPERT_TOPP"

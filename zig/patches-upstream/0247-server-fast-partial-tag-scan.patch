@@ -1,0 +1,92 @@
+From da998c66011a8138b38d149b42d499736ab9a224 Mon Sep 17 00:00:00 2001
+From: Joshua Warren <816217+joshuaswarren@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:30:36 -0500
+Subject: [PATCH] server: skip impossible partial tag starts while streaming
+
+Port ashhart/TensorFold b04ef1125277107373afa685cf7433b1e4dade26. Compare the fast scan against every short binary word pair and every byte slice of the tool markers.
+---
+ zig/src/server/reply_incremental_test.zig | 45 +++++++++++++++++++++++
+ zig/src/server/reply_text.zig             | 10 +++--
+ 2 files changed, 52 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/server/reply_incremental_test.zig b/zig/src/server/reply_incremental_test.zig
+index 19d58065d..7e0c16073 100644
+--- a/zig/src/server/reply_incremental_test.zig
++++ b/zig/src/server/reply_incremental_test.zig
+@@ -58,8 +58,53 @@ test "incremental reply text: a long reply decodes the previous chunk and the ne
+     try std.testing.expectEqualStrings(want.items, inc.text.items);
+     try std.testing.expect(t.longest <= 4);
+ }
+
++fn referencePartial(text: []const u8, tag: []const u8) usize {
++    var n = @min(text.len, tag.len -| 1);
++    while (n > 0) : (n -= 1) if (std.mem.endsWith(u8, text, tag[0..n])) return n;
++    return 0;
++}
++
++// A leading sentinel bit distinguishes lengths, including the empty string.
++fn binaryWord(buf: []u8, code: usize) []const u8 {
++    var v = code;
++    var n: usize = 0;
++    while (v > 1) : (v >>= 1) {
++        buf[n] = "ab"[v & 1];
++        n += 1;
++    }
++    return buf[0..n];
++}
++
++test "reply text: partial tag matches the suffix scan for all short overlapping binary strings" {
++    var marker: [6]u8 = undefined;
++    var input: [8]u8 = undefined;
++    for (1..1 << (marker.len + 1)) |i| {
++        const tag = binaryWord(&marker, i);
++        for (1..1 << (input.len + 1)) |j| {
++            const text = binaryWord(&input, j);
++            try std.testing.expectEqual(referencePartial(text, tag), reply_text.partialTag(text, tag));
++        }
++    }
++}
++
++test "reply text: hold the longest proper tag prefix, even across a partial UTF-8 character" {
++    const partial = reply_text.partialTag;
++    try std.testing.expectEqual(0, partial("prose", ""));
++    try std.testing.expectEqual(0, partial("<", "<"));
++    try std.testing.expectEqual(4, partial("ababab", "ababab"));
++    try std.testing.expectEqual(5, partial("a<b <tool", "<tool_call>"));
++    for (reply_text.calls) |call| for (call) |tag| {
++        for (0..tag.len) |n| try std.testing.expectEqual(n, partial(tag[0..n], tag));
++        try std.testing.expectEqual(0, partial(tag, tag));
++        for (0..tag.len) |lo| for (lo..tag.len + 1) |hi| {
++            const fragment = tag[lo..hi];
++            try std.testing.expectEqual(referencePartial(fragment, tag), partial(fragment, tag));
++        };
++    };
++}
++
+ test "reply text: an optional think block, a reply that opens one splits, a bare reply is all answer" {
+     const m: reply_text.Markers = .{ .open = "", .close = "</think>", .optional = true };
+     for ([_]struct { []const u8, bool, []const u8, []const u8 }{
+         .{ "<think>\nAdd them.\n</think>\n\n42", true, "Add them.\n", "42" },
+diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
+index b1d4e57f9..571e44b2a 100644
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -74,11 +74,15 @@ pub fn isChannel(m: Markers) bool {
+ }
+
+ /// How many bytes at the end of ``text`` could begin ``tag``.
+ pub fn partialTag(text: []const u8, tag: []const u8) usize {
+-    if (tag.len == 0) return 0;
+-    var k = @min(tag.len - 1, text.len);
+-    while (k > 0) : (k -= 1) if (std.mem.endsWith(u8, text, tag[0..k])) return k;
++    if (tag.len <= 1) return 0;
++    // The earliest matching start in the last tag.len - 1 bytes gives the longest proper prefix.
++    var from = text.len -| (tag.len - 1);
++    while (std.mem.findScalarPos(u8, text, from, tag[0])) |at| {
++        if (std.mem.startsWith(u8, tag, text[at..])) return text.len - at;
++        from = at + 1;
++    }
+     return 0;
+ }
+
+ fn trimNewlines(s: []const u8) []const u8 {

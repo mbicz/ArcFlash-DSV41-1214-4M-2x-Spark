@@ -32,7 +32,12 @@ worker() {
     printf -v cmd '%q ' "$@"
     cmd=${cmd% }
   fi
-  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "$(worker_host "$i")" "bash -c $(printf '%q' "$cmd")"
+  # Only bound the SSH client when a liveness probe supplies its deadline.
+  local -a prefix=()
+  if [[ -n "${_worker_probe_timeout:-}" ]] && command -v timeout >/dev/null 2>&1; then
+    prefix=(timeout "$_worker_probe_timeout")
+  fi
+  "${prefix[@]}" ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "$(worker_host "$i")" "bash -c $(printf '%q' "$cmd")"
 }
 
 # save_log <dir> <rank> <container> <keep>: the container's log (stdout and stderr, with timestamps) gzipped into

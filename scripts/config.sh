@@ -360,6 +360,7 @@ GM_AHEAD="${GM_AHEAD:-${TF_DSV41_GM_AHEAD:-1}}"
 GM_FP8_AHEAD="${GM_FP8_AHEAD:-${TF_DSV41_GM_FP8_AHEAD:-1}}"
 # 0198: bit-exact 8-bit engram.wkv for 2..16-row decode windows (Mia 2.92bpw float-linear engram.wkv ONLY; keep 0 on BeastLlama 3.00bpw)
 ENGRAM_X8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-0}}"
+ENGRAM_OWN_PF="${ENGRAM_OWN_PF:-${TF_DSV41_ENGRAM_OWN_PF:-0}}"
 # 0199/0200: multi-threaded O_DIRECT prepared-weight reads & parallel codebook mark validation (-60% warm boot)
 PREPARED_READERS="${PREPARED_READERS:-${TF_DSV41_PREPARED_READERS:-4}}"
 ADMIT_READERS="${ADMIT_READERS:-${TF_DSV41_ADMIT_READERS:-16}}"
@@ -599,6 +600,8 @@ UNENCRYPTED_FABRIC_SYNC="${UNENCRYPTED_FABRIC_SYNC:-1}"
 FABRIC_SYNC_PORT="${FABRIC_SYNC_PORT:-18730}"
 SESSIONS_DIR="${SESSIONS_DIR:-$CACHE_ROOT/sessions-${MODEL_NAME}}"
 WORKER_SESSIONS_DIR="${WORKER_SESSIONS_DIR:-\$HOME/.cache/dsv41-tensorfold/sessions-${MODEL_NAME}}"
+# TensorFold writes shape-specific filenames in CALIB_DIR. CALIB_FILE pins an existing input table.
+CALIB_DIR="${CALIB_DIR:-${TF_DSV41_CALIB_DIR:-/cache/calib-zig/$PROFILE/$MODEL_NAME}}"
 RUNTIME_CACHE_DIR="${RUNTIME_CACHE_DIR:-$CACHE_ROOT/cache-${ASSETS_FAMILY}}"
 WORKER_RUNTIME_CACHE_DIR="${WORKER_RUNTIME_CACHE_DIR:-\$HOME/.cache/dsv41-tensorfold/cache-${ASSETS_FAMILY}}"
 
@@ -715,6 +718,7 @@ check_prefill_rows() {
     LC_ALL=C awk -v p="$PF_EXPERT_TOPP" 'BEGIN { exit !(p+0 == 0 || (p+0 > 0.5 && p+0 <= 1)) }' ||
     die "PF_EXPERT_TOPP must be 0 (off) or in (0.5, 1]"
   [[ "$PF_PHASE_PROFILE" =~ ^[01]$ ]] || die "PF_PHASE_PROFILE must be 0 or 1"
+  [[ "$ENGRAM_OWN_PF" =~ ^[01]$ ]] || die "ENGRAM_OWN_PF must be 0 or 1"
   [[ "$PF_16K" =~ ^[01]$ && "$PF_16K_MEMORY_OK" =~ ^[01]$ ]] || die "PF_16K and PF_16K_MEMORY_OK must be 0 or 1"
   if [[ "$PF_16K" == 1 ]]; then
     [[ "$PF_16K_MEMORY_OK" == 1 ]] || die "PF_16K=1 requires PF_16K_MEMORY_OK=1"
@@ -829,7 +833,7 @@ dsv41_engine_env() {
     "TF_DSV41_LIN2_CLUSTER=${LIN2_CLUSTER:-1}"
     "TF_DSV41_ROUND_GRAPH=${ROUND_GRAPH:-split,gate}"
     "TF_DSV41_CALIB=${CALIB:-zig}"
-    "TF_DSV41_CALIB_DIR=/cache/calib-zig"
+    "TF_DSV41_CALIB_DIR=$CALIB_DIR"
     "TF_DSV41_SAMPLED_CAL=${SAMPLED_CAL:-1}"
     "TF_DSV41_SAMP_BATCH=${SAMP_BATCH:-1}"
     "TF_DSV41_DRAFT_BATCH_PROJ=${DRAFT_BATCH_PROJ:-1}"
@@ -957,6 +961,7 @@ dsv41_engine_env() {
   [[ "${GM_AHEAD:-0}" != "1" ]] || _out+=("TF_DSV41_GM_AHEAD=1")
   [[ "${GM_FP8_AHEAD:-0}" != "1" ]] || _out+=("TF_DSV41_GM_FP8_AHEAD=1")
   [[ "${ENGRAM_X8:-0}" != "1" ]] || _out+=("TF_DSV41_ENGRAM_X8=1")
+  [[ "$ENGRAM_OWN_PF" != 1 ]] || _out+=("TF_DSV41_ENGRAM_OWN_PF=1")
   [[ -z "${PREPARED_READERS:-}" ]] || _out+=("TF_DSV41_PREPARED_READERS=$PREPARED_READERS")
   [[ -z "${ADMIT_READERS:-}" ]] || _out+=("TF_DSV41_ADMIT_READERS=$ADMIT_READERS")
   # 0204..0220 (ArcFlash v1.2.0) knobs
