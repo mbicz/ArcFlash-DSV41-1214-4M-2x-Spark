@@ -1,0 +1,471 @@
+From dc000bb9f4c1d300191ecbc6b6d2c75716b34b82 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sat, 26 Dec 2026 09:42:58 -0500
+Subject: [PATCH] dsv41: admit balanced CQSP-64 rows and share split KV fetches
+
+Keep each half on the dense FP8 path, agree on ACC16 before boot and vote down any replica allocation failure. Fetch a split union block once for both ordered attention panels.
+
+Keep the recent Hybrid Spark scan available when a text index cannot be allocated or the stream contains media. Cover both ranks, the 16K tier, partial tiles and the bounded fallback.
+---
+ zig/build/dsv41_draft.zig                     |  6 +-
+ zig/src/families/deepseek_v41/cqsp64.zig      | 11 ++-
+ zig/src/families/deepseek_v41/cqsp64_glue.zig |  2 +-
+ zig/src/families/deepseek_v41/cqsp64_load.zig |  8 +-
+ zig/src/families/deepseek_v41/cqsp64_test.zig | 84 ++++++++++++++++++-
+ .../deepseek_v41/draft/hybrid_spark.zig       | 56 ++++++++++---
+ zig/src/families/deepseek_v41/draft/lanes.zig |  4 +-
+ .../deepseek_v41/hybrid_host_test.zig         |  5 ++
+ zig/src/families/deepseek_v41/longpf.zig      | 29 +++++--
+ zig/src/families/deepseek_v41/mhc_split.zig   |  2 +-
+ 10 files changed, 169 insertions(+), 38 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/hybrid_host_test.zig
+
+diff --git a/zig/build/dsv41_draft.zig b/zig/build/dsv41_draft.zig
+index 4c958cd9b..3e21f6726 100644
+--- a/zig/build/dsv41_draft.zig
++++ b/zig/build/dsv41_draft.zig
+@@ -59,7 +59,11 @@ pub fn steps(b: *std.Build) void {
+         if (cross) {
+             _ = test_bin.getEmittedBin();
+             b.step("compile-dsv41-draft", "Emit Linux sampling and host drafting tests").dependOn(&test_bin.step);
+-        } else b.step("test-dsv41-draft", "Keyed sampling, DSpark and shared lane core host tests").dependOn(&b.addRunArtifact(test_bin).step);
++        } else {
++            b.step("test-dsv41-draft", "Keyed sampling, DSpark and shared lane core host tests").dependOn(&b.addRunArtifact(test_bin).step);
++            const hybrid = b.addTest(.{ .root_module = @import("dsv41_cuda.zig").module(b, target, "hybrid_host_test.zig", false), .filters = &.{ "hybrid_spark.", "w12b_suffix_index." } });
++            b.step("test-dsv41-hybrid-host", "Hybrid Spark copy tails and suffix index").dependOn(&b.addRunArtifact(hybrid).step);
++        }
+     }
+ }
+
+diff --git a/zig/src/families/deepseek_v41/cqsp64.zig b/zig/src/families/deepseek_v41/cqsp64.zig
+index f772fb1a5..f934432ae 100644
+--- a/zig/src/families/deepseek_v41/cqsp64.zig
++++ b/zig/src/families/deepseek_v41/cqsp64.zig
+@@ -5,16 +5,18 @@ const env = @import("sys").environment;
+ const block = @import("block.zig");
+ const cfg = @import("config.zig");
+ const pf = @import("block_prefill.zig");
+-pub const version = 1;
++pub const version = 2;
+ pub const layers = 20;
+ pub const Stage = enum(u32) { off, a, ab };
+ pub const Settings = struct {
+     stage: Stage = .off,
+     start: u32 = 0,
++    acc16: bool = false,
+
+     pub fn parse(get: *const fn ([]const u8) ?[]const u8) !Settings {
+         return .{
+             .stage = @fromBackingInt(@intCast(try env.value(u32, "TF_DSV41_ENC_CQSP64", get("TF_DSV41_ENC_CQSP64"), 0))),
++            .acc16 = try env.value(bool, "TF_DSV41_FP8_ACC16", get("TF_DSV41_FP8_ACC16"), false),
+             .start = try env.value(u32, "TF_DSV41_ENC_CQSP64_START", get("TF_DSV41_ENC_CQSP64_START"), 0),
+         };
+     }
+@@ -33,10 +35,11 @@ pub fn stage(s: *const pf.Seg, layer: u32) Stage {
+     if (o.cqsp.stage == .off or layer < o.cqsp.start or layer >= layers) return .off;
+     if (s.part != .encoder or s.short or s.multi != null or s.mhc_cut == null or !s.staged or
+         o.image_keep or o.image_rows != 0 or !supported(e.cfg, o)) return .off;
+-    // Both halves must retain the original FP8 dispatch and whole compressor
+-    // pairs. Leave ragged chunks, odd starts and other geometries on TP2.
+-    if (e.row0 != 0 or e.n != o.prefill_rows or e.n < 2048 or @mod(e.n, 128) != 0 or @mod(e.start, 2) != 0 or
++    // Owners get multiples of eight and at least 1024 rows. Attention is row-wise and dense masks the M tail.
++    if (e.row0 != 0 or e.n > o.prefill_rows or e.n < 2048 or @mod(e.n, 16) != 0 or @mod(e.start, 2) != 0 or
+         s.ring < e.n + 127 or !std.math.isPowerOfTwo(@as(u64, @intCast(s.ring)))) return .off;
++    // At 48 SMs the 512-column projections need 12 BM256 tiles for ACC16. Half of 5648 is 2824 > 11*256.
++    if (o.cqsp.acc16 and e.n < 5648) return .off;
+     return o.cqsp.stage;
+ }
+
+diff --git a/zig/src/families/deepseek_v41/cqsp64_glue.zig b/zig/src/families/deepseek_v41/cqsp64_glue.zig
+index 4331adda1..e3916f8e1 100644
+--- a/zig/src/families/deepseek_v41/cqsp64_glue.zig
++++ b/zig/src/families/deepseek_v41/cqsp64_glue.zig
+@@ -93,7 +93,7 @@ pub fn boundary(f: *Forward, r: *Runner, c: *const calls.Call) !void {
+ }
+
+ test "CQSP-64: SWA wire layout across wrapped middle and tail windows" {
+-    for ([_]usize{ 2048, 4096, 8064, 16256 }) |n| {
++    for ([_]usize{ 2048, 4096, 7152, 7648, 7664, 8064, 16256 }) |n| {
+         const ring = std.math.ceilPowerOfTwoAssert(usize, n + 127);
+         const m = n / 2;
+         for ([_]usize{ 0, 64, ring - m + 32, ring - n + 96, 3 * ring + 172 }) |start| for (0..2) |rank| {
+diff --git a/zig/src/families/deepseek_v41/cqsp64_load.zig b/zig/src/families/deepseek_v41/cqsp64_load.zig
+index 24ea9e052..15adc392f 100644
+--- a/zig/src/families/deepseek_v41/cqsp64_load.zig
++++ b/zig/src/families/deepseek_v41/cqsp64_load.zig
+@@ -86,7 +86,8 @@ pub fn install(m: anytype, own_prefill: bool, settings: cq.Settings) !bool {
+     var agreement = try graphs.Agreement.init(&m.driver, f.comm, m.stream);
+     defer agreement.deinit();
+     const vote = agreement.agree();
+-    const eligible = own_prefill and cq.supported(&m.cfg, f.opts) and
++    // The ACC16 segment floor assumes at most 48 SMs. Use the joint vote on mixed pairs too.
++    const eligible = own_prefill and cq.supported(&m.cfg, f.opts) and (!settings.acc16 or f.opts.sms <= 48) and
+         @import("forward_prefill.zig").state(f).mode == .replay;
+     if (!try vote.all(vote.ctx, eligible)) return false;
+
+@@ -103,10 +104,7 @@ pub fn install(m: anytype, own_prefill: bool, settings: cq.Settings) !bool {
+     const budget = @import("forward_prefill_k4.zig");
+     const floor = if (m.boot_check) |b| @max(b.hard + b.reserve + b.dip, try budget.wsFloorGiB() + @as(f64, @floatFromInt(b.workspace)) / (1 << 30)) else try budget.hardFloorGiB();
+     if (!try vote.all(vote.ctx, fits(graphs.memAvailableGiB(), floor, plan.bytes))) return false;
+-    var slab: ?cuda.DeviceBuffer = cuda.DeviceBuffer.allocVia(&m.driver, plan.bytes, null) catch |err| switch (err) {
+-        error.OutOfMemory, error.OutOfDeviceMemory => null,
+-        else => return err,
+-    };
++    var slab: ?cuda.DeviceBuffer = cuda.DeviceBuffer.allocVia(&m.driver, plan.bytes, null) catch null;
+     defer if (slab) |*buf| buf.free();
+     // Recheck the measured floor once the allocator has accounted for the slab.
+     // Reserve its owner entry on both ranks before either queues an exchange.
+diff --git a/zig/src/families/deepseek_v41/cqsp64_test.zig b/zig/src/families/deepseek_v41/cqsp64_test.zig
+index 6c5e46ed3..5f8b2bf1b 100644
+--- a/zig/src/families/deepseek_v41/cqsp64_test.zig
++++ b/zig/src/families/deepseek_v41/cqsp64_test.zig
+@@ -19,9 +19,11 @@ test {
+ }
+
+ const Env = struct {
++    var acc16: ?[]const u8 = null;
+     var mode: ?[]const u8 = null;
+     var start: ?[]const u8 = null;
+     fn get(name: []const u8) ?[]const u8 {
++        if (eq(u8, name, "TF_DSV41_FP8_ACC16")) return acc16;
+         if (eq(u8, name, "TF_DSV41_ENC_CQSP64")) return mode;
+         if (eq(u8, name, "TF_DSV41_ENC_CQSP64_START")) return start;
+         return null;
+@@ -29,6 +31,7 @@ const Env = struct {
+ };
+
+ test "CQSP-64: default and explicit off retain bootstrap identity, active stage and start agree" {
++    defer Env.acc16 = null;
+     defer Env.mode = null;
+     defer Env.start = null;
+     try t.expectEqual(cq.Settings{}, try cq.Settings.parse(&Env.get));
+@@ -44,6 +47,10 @@ test "CQSP-64: default and explicit off retain bootstrap identity, active stage
+     const ab = mhc.combineAgreement(base, &Env.get);
+     try t.expect(!std.meta.eql(a, ab));
+     try t.expectEqual(cq.Settings{ .stage = .ab, .start = 4 }, try cq.Settings.parse(&Env.get));
++    Env.acc16 = "1";
++    try t.expect((try cq.Settings.parse(&Env.get)).acc16);
++    try t.expect(!std.meta.eql(ab, mhc.combineAgreement(base, &Env.get)));
++    Env.acc16 = null;
+     Env.start = "19";
+     try t.expect(!std.meta.eql(ab, mhc.combineAgreement(base, &Env.get)));
+     for ([_][]const u8{ "20", "-1", "x" }) |bad| {
+@@ -75,7 +82,7 @@ fn options(rank: u32) block.Options {
+     }, 8064);
+ }
+
+-test "CQSP-64: TP2 text encoder only, full even segments and active mHC cut" {
++test "CQSP-64: TP2 text encoder only, balanced segments and active mHC cut" {
+     var w: block.Widths = .{};
+     var e: pf.E = .{ .a = t.allocator, .cfg = &cfg, .w = &w, .o = options(0), .n = 8064, .start = 2 };
+     var s: pf.Seg = .{ .e = &e, .part = .encoder, .staged = true, .ring = 8192, .mhc_cut = mhc.Cut.of(e.n) };
+@@ -99,7 +106,7 @@ test "CQSP-64: TP2 text encoder only, full even segments and active mHC cut" {
+             7 => e.o.pf_overlap = 2,
+             8 => e.o.pf_tbo = true,
+             9 => e.o.front_stage = true,
+-            else => e.o.prefill_rows = 16256,
++            else => e.o.prefill_rows = 4096,
+         }
+         try t.expectEqual(cq.Stage.off, cq.stage(&s, 4));
+     }
+@@ -112,6 +119,20 @@ test "CQSP-64: TP2 text encoder only, full even segments and active mHC cut" {
+     e.start = 1;
+     try t.expectEqual(cq.Stage.off, cq.stage(&s, 4));
+     e.start = 0;
++    e.row0 = 16;
++    try t.expectEqual(cq.Stage.off, cq.stage(&s, 4));
++    e.row0 = 0;
++    for ([_]i64{ 1024, 2032, 2049, 2056, 7656 }) |n| {
++        e.n = n;
++        s.mhc_cut = mhc.Cut.of(n);
++        try t.expectEqual(cq.Stage.off, cq.stage(&s, 4));
++    }
++    e.o.cqsp.acc16 = true;
++    for ([_]i64{ 2048, 4096, 5632, 5648, 7664 }) |n| {
++        e.n = n;
++        s.mhc_cut = mhc.Cut.of(n);
++        try t.expectEqual(if (n < 5648) cq.Stage.off else cq.Stage.a, cq.stage(&s, 4));
++    }
+     s.mhc_cut = null;
+     try t.expectEqual(cq.Stage.off, cq.stage(&s, 4));
+     try t.expectEqual(74752, @import("cqsp64_glue.zig").wire_bytes);
+@@ -326,7 +347,7 @@ test "CQSP-64: ragged, odd and image segments emit the ordinary TP2 calls" {
+         var o = options(0);
+         o.cqsp = .{ .stage = .ab };
+         o.image_keep = i == 2;
+-        const cs = try pf.emitReplay(a, &cfg, &w, o, &layers, if (i == 0) 7936 else 8064, if (i == 1) 1 else 0, .encoder);
++        const cs = try pf.emitReplay(a, &cfg, &w, o, &layers, if (i == 0) 7944 else 8064, if (i == 1) 1 else 0, .encoder);
+         var swaps: usize = 0;
+         for (cs) |c| {
+             try t.expect(!c.cqsp_panel);
+@@ -336,3 +357,60 @@ test "CQSP-64: ragged, odd and image segments emit the ordinary TP2 calls" {
+         try t.expectEqual(40, swaps);
+     }
+ }
++
++test "CQSP-64: balanced encoder segments and both 16K halves share each split KV fetch" {
++    for ([_]u32{ 0, 1 }) |rank| for ([_]cq.Stage{ .a, .ab }) |stage| for ([_]i64{ 2048, 4096, 7152, 7648, 7664, 16256 }) |n| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const w = try widths(a);
++        var o = options(rank);
++        if (n > o.prefill_rows) o = @import("forward_prefill_k4.zig").k4OptionsRows(o, 16256);
++        o.cqsp = .{ .stage = stage };
++        o.mhc_pf_fp8_comm = true;
++        o.limit = 1 << 20;
++        o.rope_rows = o.limit + 16384;
++        o.pool.?.comp_pages = 16384;
++        o.pool.?.ik_pages = 16384;
++        o.pool.?.pts = 8192;
++        const m = @divExact(n, 2);
++        const u = rank * m;
++        const cs = try pf.ownCalls(a, try pf.emitReplay(a, &cfg, &w, o, &layers, n, 700000, .encoder), "k4~");
++        try @import("prefill_scratch.zig").validate(cs);
++        var panels: usize = 0;
++        var shared: usize = 0;
++        var i: usize = 0;
++        while (i < cs.len) : (i += 1) {
++            const c = &cs[i];
++            if (!c.cqsp_panel) continue;
++            try t.expectEqual(m, c.args[0].arg.t.shape[0]);
++            try t.expectEqual(u * 4, c.args[7].arg.t.offset);
++            if (!long.readsExchange(c)) {
++                panels += 1;
++                continue;
++            }
++            const pair = long.exchangeBatch(cs[i..]);
++            try t.expectEqual(2, pair.len);
++            try t.expectEqual(1, long.exchangeBatch(pair[0..1]).len);
++            const ranges = [_]i64{ 0, m - 8, m + 8, n };
++            var rows: [2]i64 = .{ 0, 0 };
++            for (ranges[0..3], ranges[1..]) |lo, hi| {
++                for (pair, 0..) |*panel, j| {
++                    const span = long.panelBlock(panel, lo, hi) orelse continue;
++                    try t.expectEqual(rows[j], span[0]);
++                    try t.expectEqual(u + rows[j], span[2]);
++                    const sub = try long.blockCall(a, panel, span[0], span[1]);
++                    try t.expectEqual((@as(i64, @intCast(j)) * m + rows[j]) * 32 * 512 * 2, sub.args[0].arg.t.offset);
++                    try t.expectEqual(m, sub.args[16].arg.i);
++                    rows[j] = span[1];
++                }
++            }
++            try t.expectEqual([2]i64{ m, m }, rows);
++            panels += 2;
++            shared += 1;
++            i += 1;
++        }
++        try t.expectEqual(40, panels);
++        try t.expect(shared > 0);
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/draft/hybrid_spark.zig b/zig/src/families/deepseek_v41/draft/hybrid_spark.zig
+index 5f92ef400..47dd45835 100644
+--- a/zig/src/families/deepseek_v41/draft/hybrid_spark.zig
++++ b/zig/src/families/deepseek_v41/draft/hybrid_spark.zig
+@@ -266,10 +266,10 @@ pub const State = struct {
+     ctx_kept: f64 = 0.0,
+     ctx_tried: f64 = 0.0,
+
+-    pub fn admit(s: *State, gpa: Allocator, hybrid: Settings, stream: anytype) !void {
++    pub fn admit(s: *State, gpa: Allocator, hybrid: Settings, stream: anytype) void {
+         if (!hybrid.enabled or !hybrid.contains or !hybrid.full_history) return;
+         if (stream.images.len != 0 or stream.audios.len != 0) return;
+-        s.index = try suffix.Index.init(gpa, stream.prompt_len +| stream.max_new);
++        s.index = suffix.Index.init(gpa, stream.prompt_len +| stream.max_new) catch null;
+     }
+
+     pub fn deinit(s: *State, gpa: Allocator) void {
+@@ -374,24 +374,21 @@ pub const State = struct {
+         @memcpy(qbuf[qlen .. qlen + take_b], held[0..take_b]);
+         qlen += take_b;
+         // For wide MTP blocks the lookup key ends at the last held draft.
+-        const query = if (hybrid.full_history and base_n >= suffix.max_match)
++        const indexed = hybrid.full_history and s.index != null;
++        const query = if (indexed and base_n >= suffix.max_match)
+             held[base_n - suffix.max_match .. base_n]
+         else
+             qbuf[0..qlen];
+         if (ctx.len < 4 or qlen < 3) return;
+
+-        const match = if (hybrid.full_history) blk: {
+-            const idx = if (s.index) |*idx| idx else return;
+-            break :blk idx.find(ctx, query);
+-        } else recent(ctx, query);
++        const match = if (indexed) s.index.?.find(ctx, query) else recent(ctx, query);
+         const best_idx = match.next;
+         const best_mlen = match.len;
+         if (best_mlen < 3 or best_idx >= ctx.len) return;
+
+         var ext_len: usize = @min(room, ctx.len - best_idx);
+         if (hybrid.full_history) {
+-            // Copy directly from the authoritative committed slice. The index
+-            // carries positions only. No virtual token may reach the verifier.
++            // Keep virtual tokens out of the verifier even when media or allocation failure forced a recent scan.
+             for (ctx[best_idx..][0..ext_len], 0..) |tok, j| {
+                 if (tok >= lookup.vbase) {
+                     ext_len = j;
+@@ -482,7 +479,7 @@ test "full history: only committed tokens, unchanged MTP, fresh restored streams
+     defer st.deinit(gpa);
+     var settings: Settings = .{ .enabled = true, .contains = true, .max_rows = 32 };
+     const text = .{ .prompt_len = ctx.len, .max_new = 15, .images = &.{}, .audios = &.{} };
+-    try st.admit(gpa, settings, text);
++    st.admit(gpa, settings, text);
+     try std.testing.expect(st.index == null);
+     var n: u32 = 2;
+     held[0] = 14;
+@@ -490,7 +487,7 @@ test "full history: only committed tokens, unchanged MTP, fresh restored streams
+     st.extend(settings, &ctx, 13, &held, &conf, &n, 6, &cal);
+     try std.testing.expectEqual(2, n);
+     settings.full_history = true;
+-    try st.admit(gpa, settings, text);
++    st.admit(gpa, settings, text);
+     st.extend(settings, &ctx, 13, &held, &conf, &n, 6, &cal);
+     try std.testing.expectEqualSlices(u32, &.{ 14, 15, 16, 17, 18, 19 }, held[0..n]);
+     st.recordWindow(n + 1, null, 2);
+@@ -502,9 +499,42 @@ test "full history: only committed tokens, unchanged MTP, fresh restored streams
+     try std.testing.expectEqual(2, n);
+     try std.testing.expectEqual(ctx.len, st.index.?.end);
+     st.deinit(gpa);
+-    try st.admit(gpa, settings, .{ .prompt_len = 5, .max_new = 12, .images = &.{1}, .audios = &.{} });
++    st.admit(gpa, settings, .{ .prompt_len = 5, .max_new = 12, .images = &.{1}, .audios = &.{} });
+     try std.testing.expect(st.index == null);
+-    try st.admit(gpa, settings, text);
++    st.admit(gpa, settings, text);
+     try std.testing.expectEqual(0, st.index.?.end);
+     try std.testing.expectEqual(0, st.ctx_tried);
+ }
++
++fn checkRecentFallback(gpa: Allocator, images: []const u8, audios: []const u8) !void {
++    const t = std.testing;
++    var cal = try calib.Calibration.init(t.allocator, 5);
++    defer cal.deinit(t.allocator);
++    var st: State = .{};
++    defer st.deinit(gpa);
++    const settings: Settings = .{ .enabled = true, .contains = true, .full_history = true, .max_rows = 32 };
++    var ctx: [9000]u32 = @splat(12);
++    st.admit(gpa, settings, .{ .prompt_len = ctx.len, .max_new = 15, .images = images, .audios = audios });
++    try t.expect(st.index == null);
++    var held: [max_linear]u32 = @splat(0);
++    var conf: [max_linear]f64 = @splat(0);
++    held[0] = 14;
++    held[1] = 15;
++    var n: u32 = 2;
++    @memcpy(ctx[0..4], &[_]u32{ 13, 14, 15, 99 });
++    st.extend(settings, &ctx, 13, &held, &conf, &n, 6, &cal);
++    try t.expectEqual(2, n);
++    @memcpy(ctx[ctx.len - 8192 ..][0..6], &[_]u32{ 13, 14, 15, 16, 17, lookup.vbase });
++    st.extend(settings, &ctx, 13, &held, &conf, &n, 6, &cal);
++    try t.expect(st.last_from_ctx);
++    try t.expectEqualSlices(u32, &.{ 14, 15, 16, 17 }, held[0..n]);
++}
++
++test "full history: allocation failure keeps the 8192-token search" {
++    try checkRecentFallback(std.testing.failing_allocator, &.{}, &.{});
++}
++
++test "full history: image and audio admissions retain recent text continuations" {
++    try checkRecentFallback(std.testing.allocator, &.{1}, &.{});
++    try checkRecentFallback(std.testing.allocator, &.{}, &.{1});
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 5aa2e88b5..7f026a96a 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -228,7 +228,7 @@ pub const Lanes = struct {
+         if (x.spec) |*sp| sp.forget(slot);
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+-        try st.hybrid.admit(x.gpa, x.policy.depth.set.hybrid, s);
++        st.hybrid.admit(x.gpa, x.policy.depth.set.hybrid, s);
+         const ids = s.prompt();
+         x.target.admit(slot, s.max_new);
+         x.target.setSalt(slot, s.cache_salt);
+@@ -281,7 +281,7 @@ pub const Lanes = struct {
+         if (x.spec) |*sp| sp.forget(slot);
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+-        try st.hybrid.admit(x.gpa, x.policy.depth.set.hybrid, s);
++        st.hybrid.admit(x.gpa, x.policy.depth.set.hybrid, s);
+         x.target.admit(slot, s.max_new);
+         x.target.setSalt(slot, s.cache_salt);
+         if (s.prompt_logprobs != null) {
+diff --git a/zig/src/families/deepseek_v41/hybrid_host_test.zig b/zig/src/families/deepseek_v41/hybrid_host_test.zig
+new file mode 100644
+index 000000000..b1af2609c
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/hybrid_host_test.zig
+@@ -0,0 +1,5 @@
++//! Copy-tail tests without the full draft engine or platform-specific CPU workers.
++test {
++    _ = @import("draft/hybrid_spark.zig");
++    _ = @import("draft/w12b_suffix_index.zig");
++}
+diff --git a/zig/src/families/deepseek_v41/longpf.zig b/zig/src/families/deepseek_v41/longpf.zig
+index 12534b2ee..cc8118da6 100644
+--- a/zig/src/families/deepseek_v41/longpf.zig
++++ b/zig/src/families/deepseek_v41/longpf.zig
+@@ -213,10 +213,14 @@ pub fn window(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, sta
+     const p = r.prof;
+     errdefer r.dropForks();
+     if (p) |x| x.beginPrefill();
+-    for (cs) |*c| {
++    var i: usize = 0;
++    while (i < cs.len) : (i += 1) {
++        const c = &cs[i];
+         if (p) |x| try x.before(r.stream, c);
+         if (k) |kx| if (kx.blocks.items.len > 0 and readsExchange(c)) {
+-            try attendBlocks(s, gpa, r, kx, start, c);
++            const batch = exchangeBatch(cs[i..]);
++            try attendBlocks(s, gpa, r, kx, start, batch);
++            i += batch.len - 1;
+             if (p) |x| try x.after(r.stream);
+             continue;
+         };
+@@ -276,7 +280,13 @@ fn guardBlocks(gpa: std.mem.Allocator, r: *run.Runner, k: anytype, c: *const cal
+     try r.guard(subs[0..n]);
+ }
+
+-fn attendBlocks(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, start: u64, c: *const calls.Call) !void {
++/// Adjacent CQSP panels consume the same union on the compute stream before the next fetch reuses its buffer.
++pub fn exchangeBatch(cs: []const calls.Call) []const calls.Call {
++    if (cs.len >= 2 and cs[0].cqsp_panel and cs[1].cqsp_panel and readsExchange(&cs[1])) return cs[0..2];
++    return cs[0..1];
++}
++
++fn attendBlocks(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, start: u64, batch: []const calls.Call) !void {
+     if (s.pos == null) {
+         s.pos = try cuda.DeviceBuffer.alloc(r.d, 256);
+         try r.external(pos_role, s.pos.?.ptr);
+@@ -285,10 +295,13 @@ fn attendBlocks(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, s
+     defer arena.deinit();
+     for (k.blocks.items, 0..) |b, j| {
+         try k.fetchBlock(r, j);
+-        const span = panelBlock(c, b.a, b.b) orelse continue;
+-        const p: i32 = @intCast(start + @as(u64, @intCast(span[2])));
+-        try r.d.check(r.d.api.cuMemsetD32Async(s.pos.?.ptr, @bitCast(p), 1, r.stream.handle), "cuMemsetD32Async");
+-        const sub = try blockCall(arena.allocator(), c, span[0], span[1]);
+-        try r.issue(&sub);
++        // Even a disjoint block participates in the rank exchange above.
++        for (batch) |*c| {
++            const span = panelBlock(c, b.a, b.b) orelse continue;
++            const p: i32 = @intCast(start + @as(u64, @intCast(span[2])));
++            try r.d.check(r.d.api.cuMemsetD32Async(s.pos.?.ptr, @bitCast(p), 1, r.stream.handle), "cuMemsetD32Async");
++            const sub = try blockCall(arena.allocator(), c, span[0], span[1]);
++            try r.issue(&sub);
++        }
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/mhc_split.zig b/zig/src/families/deepseek_v41/mhc_split.zig
+index 2ff461d5f..479fefd1e 100644
+--- a/zig/src/families/deepseek_v41/mhc_split.zig
++++ b/zig/src/families/deepseek_v41/mhc_split.zig
+@@ -62,7 +62,7 @@ pub fn combineAgreement(base: ?[32]u8, get: Get) ?[32]u8 {
+     const cq = @import("cqsp64.zig");
+     const setting = cq.Settings.parse(get) catch return foldValue(flags, "TF_DSV41_ENC_CQSP64", "invalid");
+     if (setting.stage != .off) {
+-        const tag = [_]u8{ cq.version, @intCast(@backingInt(setting.stage)), @intCast(setting.start) };
++        const tag = [_]u8{ cq.version, @intCast(@backingInt(setting.stage)), @intCast(setting.start), @intFromBool(setting.acc16) };
+         flags = foldValue(flags, "TF_DSV41_ENC_CQSP64", &tag);
+         flags = foldFlag(flags, "TF_DSV41_ATTN_PF_CUDA", get("TF_DSV41_ATTN_PF_CUDA"));
+     }

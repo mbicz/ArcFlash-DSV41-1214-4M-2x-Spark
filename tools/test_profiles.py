@@ -94,9 +94,18 @@ class Profiles(unittest.TestCase):
                 expected = [f"TF_DSV41_{k}={v}" for k, v in overrides.items() if v != "0"]
                 self.assertCountEqual([arg for arg in args if arg.startswith(flags)], expected)
 
+    def test_compact_tiles_default_precedence_and_opt_in(self):
+        flag = "TF_DSV41_X3LD_COMPACT_TILES"
+        for profile in ("turbo", "quality", "rb-quality", "balanced", "strict", "sprint"):
+            for overrides, expected in (({}, "0"), ({flag: "1"}, "1"), ({"X3LD_COMPACT_TILES": "1"}, "1"),
+                                        ({"X3LD_COMPACT_TILES": "0", flag: "1"}, "0")):
+                args = self.engine(PROFILE=profile, **overrides)
+                self.assertEqual([v for v in args if v.startswith(flag + "=")], [flag + "=" + expected], profile)
+
     def test_wave2_rejects_invalid_overrides(self):
         for prefix in ("", "TF_DSV41_"):
             for key, bad in {"HYBRID_FULL_HISTORY": ("yes", "-1", "01", "2"),
+                             "X3LD_COMPACT_TILES": ("2", "-1", "01", "on"),
                              "ENC_CQSP64": ("3", "-1", "02", "on"),
                              "ENC_CQSP64_START": ("20", "-1", "04", "1.5", "4294967296")}.items():
                 for value in bad:
@@ -107,7 +116,7 @@ class Profiles(unittest.TestCase):
         local = self.root / "scripts/local.sh"
         build = "CUDA_135=1\nTF_CUDA_SM121A_MXFP8=1\n"
         runtime = ("DS_HEAD2_MAX_ROWS", "LIN2_ROT", "THINKING_MAX_PCT", "GRAPHS_PRIME",
-                   "HYBRID_FULL_HISTORY", "ENC_CQSP64", "ENC_CQSP64_START")
+                   "HYBRID_FULL_HISTORY", "ENC_CQSP64", "ENC_CQSP64_START", "X3LD_COMPACT_TILES")
         local.write_text("PROFILE=sprint\n" + build +
                          "".join(f"{k}=old\nexport TF_DSV41_{k}=old\n" for k in runtime))
         self.bash("scripts/switch.sh", "quality", "--no-restart")
