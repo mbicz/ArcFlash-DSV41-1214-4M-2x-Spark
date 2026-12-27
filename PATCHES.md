@@ -1,8 +1,8 @@
-# Patch Inventory (`zig/patches-upstream/0001..0260`)
+# Patch Inventory (`zig/patches-upstream/0001..0270`)
 
-All **260 patches** apply cleanly in order (`git apply --index`) onto [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) at commit **`1ce28b9630b8`** (`zig/Dockerfile`). Includes `0001..0147` (`jayleaton` Wave 14.2), `0148..0165` (Mia `v1.5.2` overlay), `0166..0173` (custom 4M Turbo), `0174..0179` (verified upstream/community), `0180..0181` + `0191` (BeastLlama 8-bit `k2=16` full `.lanes`), `0182..0189` (Mia `v1.6.0`/`v1.6.1` non-superseded engine wins), `0190` (Linux `mmap(MAP_POPULATE)` + `MADV_DONTFORK` + `cuMemHostRegister_v2`), `0192..0196` (`v1.0.0` 4M Turbo wins), `0197..0202` (`v1.1.0` L2 prefetch, bit-exact `engram.wkv` x8, parallel `O_DIRECT` boot, and short-conversation mark safety), `0203..0220` (`v1.2.0` 1M fused-`wo_a` split fix, `ATTN_WRITE`/`ATTN_WRITE_FEW` + `ROT_FOLD` kernels, `ROUTER_WIDE`/`ROUTER_ROUND`/`ROUTER_OWN` with vision, `SEARCH_FIRST`, `PLAN_DRAW`, `ENGRAM_CPU`/`SPIN_US`, `X3LD_EPI` read-ahead/fill, `k4Leave` + `ENDING_FIRST` + `DEBT_BOUND`, `FATE_THREADS`, `CALIB=measure` + `CALIB_FILE`, 4-bit `PF_DENSE_FP8`, `SHORT_JOIN`, stream-ordered clears, `DS_HEAD2` two-step draft head, `IX_WP_KERNEL` custom `attn.ix_wp` kernel, and single-pass `replySpans`), and `0221` (`v1.3.0` `SESSION_REWIND` mid-chat/forked-prompt KV resume), followed by `0222..0224` (snapshot threshold, router threshold, single-slot mirror stores) and `0225..0227` (prefill balancing, idle admission and the 16K workspace), plus `0228` (numeric DeepSeek reasoning effort) and `0229..0230` (workspace fallback and encoder phase timing), then `0231..0233` (short-segment binding, draft pricing and opt-in prefill pruning), plus `0234..0235` (down-projection synchronization and opt-in written attention above 32 rows). The Mia ports and regression tests in `0236..0244` precede three TensorFold ports and an opt-in Engram prefill change in `0245..0248`. The five opt-in `v1.4.0` Wave 1 changes follow in `0249..0253`. Wave 2 (`0254..0256`) keeps the prefill softmax state in registers and adds two opt-in experiments. The follow-ups in `0257..0258` extend CQSP-64 to balanced segments, keep the recent-copy fallback and add optional compact decode tiles. Patches `0259..0260` move NVMe saves off the request path and prioritize restores.
+All **270 patches** apply in order using `git apply --index` on [ashhart/TensorFold](https://github.com/ashhart/TensorFold) at `1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`. The first 259 retain the release patch contents byte for byte. Release numbers `0253..0260` now map to `0252..0259`. The first 251 numbers stay unchanged. The pruned base tree is `86123641e9bd6bc4ca08bfebcce8f27a8d62be1e`.
 
-Applying all 260 patches to `1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e` yields Git tree `f2b8771ec5ebf5c7a3543e0e86b637f4ddcfc59c` (`git write-tree`).
+The complete series produces Git tree `413f56a8de41c23cf55ce8c5ecf26aae948611d5` (`git write-tree`). Patches `0260..0266` supply the seven preset changes. Patches `0267..0270` add four experiments disabled in every preset. See [Wave 2 controls and comparisons](#wave-2-controls-and-comparisons).
 
 ---
 
@@ -150,15 +150,25 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 | `0249-dsv41-ds-head2-multi-slot.patch` | wojo | `v1.4.0` | With `DS_HEAD2=1`, raise `DS_HEAD2_MAX_ROWS` from 16 to 40 for four or eight five-row slots. Keep a single DSpark pass, split only scan and refinement into groups of up to 16 rows, then select candidates in the original row order. The allowed range is 16 to 64. |
 | `0250-cuda-dsv41-dense3-rot-two-tile.patch` | wojo | `v1.4.0` | Set `LIN2_ROT=1` with bit 0 of `ROT_FOLD` enabled to share decoded `wo_a` weights across pairs of 16-row tiles at 17 to 64 rows. This switch is independent of `LIN2` and defaults to 0. Each tile retains its own accumulation order, split counters and rotation. |
 | `0251-server-dsv41-thinking-max-pct.patch` | wojo | `v1.4.0` | `THINKING_MAX_PCT` defaults to 0. When the effective reply limit is at least 4,096 tokens after context clamping and any reserve, values 1 to 95 cap default thinking at that percentage of the limit, rounded down. Shorter replies are exempt. Tighter budgets still win. An integer `thinking_budget` bypasses this cap, including 0, which keeps its usual inheritance. Thinking-off requests are unchanged. |
-| `0252-cuda-dsv41-sm121a-mxfp8-unit-scale.patch` | wojo | `v1.4.0` | Set `TF_CUDA_SM121A_MXFP8=1` for unit-scale UE8M0 MMA on `sm_121a` with either the stock toolkit or `CUDA_135=1`. Both require `SM=121`. Only CUDA 13.5 checks for driver 595.91.07 or newer on both ranks. Only routed experts, K2 8/10/12 dense prefill and attention select this path for E4M3 with FP32 accumulation. The packed FP16 cases retain their original MMA. The build switch defaults to 0. |
-| `0253-dsv41-graphs-prime.patch` | wojo | `v1.4.0` | `GRAPHS_PRIME=1` primes CUDA graphs before serving. It detaches sessions, prefills each slot, runs context bucket 0 from widest to narrowest with at most 16 rows per slot, then warms enabled DSpark passes. It releases every slot and resets the drafter before restoring sessions. The default is 0. The patch also keys draft calibration by `DS_HEAD2_MAX_ROWS` and `LIN2_ROT`. |
-| `0254-cuda-dsv41-attn-pf-reg-softmax.patch` | wojo | `v1.4.0` | Each lane of warp zero keeps its running FP32 maximum and sum across key tiles. The operation order, sink and final factors, shared offsets, barriers and 224-byte CUDA argument layout stay unchanged. |
-| `0255-dsv41-w12b-full-history-suffix-index.patch` | wojo | `v1.4.0` | `HYBRID_FULL_HISTORY=1` searches committed text using 3-gram and 5-gram chains. It bounds each lookup to 64 probes and each match to 15 tokens. Target verification still decides acceptance. |
-| `0256-dsv41-enc-cqsp64-stages-ab.patch` | wojo | `v1.4.0` | `ENC_CQSP64=1` computes both attention panels for each rank's rows. Mode 2 adds owner-only front projections. `ENC_CQSP64_START=0..19` sets the first replicated layer. The default mode is 0. |
-| `0257-dsv41-cqsp64-even-rows-and-wave2-polish.patch` | wojo | `v1.4.0` | Support balanced CQSP-64 segments through 16,256 rows. Vote on allocation failure and share split-KV block fetches. Keep Hybrid Spark's recent search on index allocation failure and for media. |
-| `0258-cuda-dsv41-x3ld-compact-live-tiles.patch` | wojo | `v1.4.0` | `X3LD_COMPACT_TILES=1` packs live 16-member groups for both gate/up and down above 16 decode rows. The default is 0. |
-| `0259-mia-0157-async-nvme-session-parks.patch` | MiaAI-Lab / volfco | [#344](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/344) | Write evicted sessions in the background, prioritize independent restores and agree on progress across ranks. Recheck rewind hits and handle failed parks under the 0241 disk floor. |
-| `0260-mia-0158-async-park-restore-priority.patch` | MiaAI-Lab / volfco | [#344](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/344) | Wait for pending writes in submission order only until the new slot has enough pages. Leave later writes running. |
+| `0252-dsv41-graphs-prime.patch` | wojo | `v1.4.0` | `GRAPHS_PRIME=1` primes CUDA graphs before serving. It detaches sessions, prefills each slot, runs context bucket 0 from widest to narrowest with at most 16 rows per slot, then warms enabled DSpark passes. It releases every slot and resets the drafter before restoring sessions. The default is 0. The patch also keys draft calibration by `DS_HEAD2_MAX_ROWS` and `LIN2_ROT`. |
+| `0253-cuda-dsv41-attn-pf-reg-softmax.patch` | wojo | `v1.4.0` | Each lane of warp zero keeps its running FP32 maximum and sum across key tiles. The operation order, sink and final factors, shared offsets, barriers and 224-byte CUDA argument layout stay unchanged. |
+| `0254-dsv41-w12b-full-history-suffix-index.patch` | wojo | `v1.4.0` | `HYBRID_FULL_HISTORY=1` searches committed text using 3-gram and 5-gram chains. It bounds each lookup to 64 probes and each match to 15 tokens. Target verification still decides acceptance. |
+| `0255-dsv41-enc-cqsp64-stages-ab.patch` | wojo | `v1.4.0` | `ENC_CQSP64=1` computes both attention panels for each rank's rows. Mode 2 adds owner-only front projections. `ENC_CQSP64_START=0..19` sets the first replicated layer. The default mode is 0. |
+| `0256-dsv41-cqsp64-even-rows-and-wave2-polish.patch` | wojo | `v1.4.0` | Support balanced CQSP-64 segments through 16,256 rows. Vote on allocation failure and share split-KV block fetches. Keep Hybrid Spark's recent search on index allocation failure and for media. |
+| `0257-cuda-dsv41-x3ld-compact-live-tiles.patch` | wojo | `v1.4.0` | `X3LD_COMPACT_TILES=1` packs live 16-member groups for both gate/up and down above 16 decode rows. |
+| `0258-mia-0157-async-nvme-session-parks.patch` | MiaAI-Lab / volfco | [#344](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/344) | Write evicted sessions in the background, prioritize independent restores and agree on progress across ranks. Recheck rewind hits and handle failed parks under the 0241 disk floor. |
+| `0259-mia-0158-async-park-restore-priority.patch` | MiaAI-Lab / volfco | [#344](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/344) | Wait for pending writes in submission order only until the new slot has enough pages. Leave later writes running. |
+| `0260-dsv41-shared16-combine.patch` | ArcFlash | `v1.4.0` | `SHARED16_COMBINE`. Fuse the K2=16 shared down projection with the routed sum. Other widths keep their existing path. |
+| `0261-dsv41-pf-qk.patch` | ArcFlash | `v1.4.0` | `PF_QK`. Specialize compressed prefill query loads. The launcher selects mode 2 when CUDA prefill attention is active. |
+| `0262-dsv41-gm-fixed.patch` | ArcFlash | `v1.4.0` | `GM_FIXED`. Specialize routed FP8 prefill for homogeneous expert widths. |
+| `0263-dsv41-engram-x8-tp.patch` | ArcFlash | `v1.4.0` | `ENGRAM_X8_TP`. Shard eligible X8 Engram projections over the two ranks. |
+| `0264-dsv41-kv-bulk-prefix.patch` | ArcFlash | `v1.4.0` | `KV_BULK_PREFIX`. Exchange only the valid split-KV prefixes over bulk RoCE. Both ranks check geometry before enabling the collective. |
+| `0265-dsv41-lin3.patch` | ArcFlash | `v1.4.0` | `LIN3`. Reuse decoded dense weights across three 16-row tiles on eligible LIN2 paths. |
+| `0266-dsv41-x3ld-issue.patch` | ArcFlash | `v1.4.0` | `X3LD_ISSUE`. Use predicated issue on the fused X3LD decode path. |
+| `0267-dsv41-attn-sectors.patch` | ArcFlash | `v1.4.0` | `ATTN_SECTORS`. Coalesce packed KV reads at selected attention stages. The three bits can be tested independently. |
+| `0268-dsv41-ds-head2-wide3.patch` | ArcFlash | `v1.4.0` | `DS_HEAD2_WIDE3`. Use wider DSpark head scans on eligible draft windows within the existing row cap. |
+| `0269-dsv41-engram-owner-a2a.patch` | ArcFlash | `v1.4.0` | `ENGRAM_OWNER_A2A`. Transfer the Engram rows needed by each owner during split mHC prefill. |
+| `0270-dsv41-x3ld-t8.patch` | ArcFlash | `v1.4.0` | `X3LD_T8`. Use transposed MMA on eligible fused expert groups with a physical pitch of 1 through 8. Includes stack-wide calibration and agreement tests. |
 
 The `prefill-phase-profile` line reports main-stream milliseconds, including waits for overlapping work. For two ranks, `removable_cqsp64_est` divides half the replicated projection time through RMS2 plus the attention swap time by the number of measured layers. This estimate excludes head-sharded projections, core attention, mHC computation and any new communication cost. It is not a measured speedup.
 
@@ -170,9 +180,65 @@ The `prefill-phase-profile` line reports main-stream milliseconds, including wai
 - **Shared family `ASSETS_DIR` & `RUNTIME_CACHE_DIR` + `aot-needs.stamp` (`scripts/generate_assets.sh`):** Shares `assets-dsv41-1214-ctx${CONTEXT}` and `cache-dsv41-1214` across `DERISKED=0` and `DERISKED=1` (keeping `PREPARED_DIR` and `SESSIONS_DIR` strictly per-checkpoint) and hashes `(IMAGE, sigs.json, CONTEXT, POOL_TOKENS, PARALLEL, DRAFTS, sorted AOT_ENV)` into `aot-needs.stamp` to skip redundant 22-minute AOT re-enumeration (`FORCE_AOT=1` bypasses).
 - **`tools/vision/vision_proxy.py` & `HOME=/cache`:** Pure-stdlib worker TCP proxy (`~9.5–12 MiB` idle RSS, reaps PyTorch after `60s` idle) and persistent `/cache` digest/NV cache for `~3.2×` faster warm restarts.
 
+### Wave 2 controls and comparisons
+
+The table shows all changes to the engine arguments from `v1.3.0`. Zero disables a control and omits its engine entry. Each short name accepts a `TF_DSV41_` alias. An explicit short name takes priority, including `0`. Setting the seven controls to zero restores the release arguments in their original order.
+
+| Control | quality | rb-quality | turbo | sprint | balanced | strict |
+|---|---:|---:|---:|---:|---:|---:|
+| `SHARED16_COMBINE` | 1 | 1 | 0 | 0 | 0 | 0 |
+| `PF_QK` | 2 | 2 | 2 | 2 | 2 | 2 |
+| `GM_FIXED` | 1 | 1 | 0 | 0 | 0 | 0 |
+| `ENGRAM_X8_TP` | 0 | 0 | 1 | 1 | 0 | 0 |
+| `KV_BULK_PREFIX` | 1 | 1 | 1 | 0 | 1 | 1 |
+| `LIN3` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `X3LD_ISSUE` | 1 | 0 | 1 | 1 | 1 | 1 |
+
+`strict` inherits `X3LD_EPI=1`. Only `rb-quality` disables the epilogue. Overriding a prerequisite such as `ENGRAM_X8`, `ATTN_PF_CUDA`, `LIN2`, `X3LD_EPI` or compact, deduplicated split KV suppresses the dependent default. Explicit incompatible combinations fail validation. The prefix path requires unchunked bulk RoCE.
+
+All four trials default to zero and use the same image as the control. Both ranks must agree on all eleven settings. The calibration identity includes the decode choices `ENGRAM_X8_TP`, `KV_BULK_PREFIX`, `LIN3`, `X3LD_ISSUE`, `ATTN_SECTORS`, `DS_HEAD2_WIDE3` and `X3LD_T8`. The numeric attention mask participates in full. An all-zero override preserves the prior identity.
+
+The launch catalog covers all 986 resolved symbols. The 36 new and 36 previously missing SM121 entries record launch geometry only. Their compiler resource usage is pending until device qualification.
+
+| Trial | How to isolate it |
+|---|---|
+| `ATTN_SECTORS` | Mask `0..7`. Test `1` for CUDA prefill, `2` for split attention and `4` for written attention separately. Bits 2 and 4 need `ROT_FOLD=2` or `3`. Bit 4 also needs `ATTN_WRITE=1`. Combine with `7` only after checking each bit. |
+| `DS_HEAD2_WIDE3` | Use `DS_HEAD2=1` with the 40-row quality cap. Compare M20 and M40, accepted target tokens and verifier rows. The switch does not raise the cap. |
+| `ENGRAM_OWNER_A2A` | Use split mHC and unchunked bulk RoCE. Include short remainders and nonzero starts on both packs. |
+| `X3LD_T8` | Keep `X3LD_EPI=1` and `X3LD_ISSUE=1` in both arms. Test physical R1 through R8 and check the fallback at R9 and above. |
+
+Run the following from the head only after preparing this image on both ranks and configuring the same BeastLlama pack for each run. Each call stops the previous server, starts one arm with fresh calibration and saves a timing report. Use a fresh output directory per campaign. Keep sampling and prompts fixed, compare uncached token counts and check output hashes separately under identical row schedules. Timing alone cannot establish correctness.
+
+```bash
+w2_arm() (
+  set -euo pipefail
+  local label=$1
+  shift
+  mkdir -p runs/w2
+  ./stop.sh
+  env PREPARE=0 PROFILE=quality CALIB=measure CALIB_DIR="/cache/calib-zig/w2/$label" \
+    CALIB_FILE= TF_DSV41_CALIB_FILE= SESSION_DISK=0 \
+    PF_QK=2 LIN3=1 DS_HEAD2=1 DS_HEAD2_MAX_ROWS=40 ROT_FOLD=3 ATTN_WRITE=1 \
+    X3LD_EPI=1 X3LD_ISSUE=1 MHC_PF_SPLIT=1 COMM_BACKEND=roce ROCE_BULK=1 ROCE_CHUNKED_KB=0 \
+    ATTN_SECTORS=0 DS_HEAD2_WIDE3=0 ENGRAM_OWNER_A2A=0 X3LD_T8=0 "$@" ./start.sh
+  python3 -I tools/bench.py --suite prefill,decode,multi --prefill-sizes 8k,128k,256k \
+    --streams 1,4,8 --reps 3 --seed 1234 --salt arcflash-w2 --label "$label" --out "runs/w2/$label.json"
+)
+w2_arm control
+w2_arm prefill ATTN_SECTORS=1
+w2_arm split ATTN_SECTORS=2
+w2_arm write ATTN_SECTORS=4
+w2_arm wide DS_HEAD2_WIDE3=1
+w2_arm owner ENGRAM_OWNER_A2A=1
+w2_arm t8 X3LD_T8=1
+for label in prefill split write wide owner t8; do
+  python3 -I tools/bench.py --compare runs/w2/control.json "runs/w2/$label.json"
+done
+```
+
 ### v1.4.0 NVMe sessions
 
-Patches `0259..0260` port Mia 0157 and 0158 from [82e7949d9bf4](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/commit/82e7949d9bf4a8b1e1f696646ec72793b64b9bee). With `SESSION_DISK=1`, `SESSION_ASYNC` (alias `TF_DSV41_SESSION_ASYNC`) defaults to `1`. Set it to `0` for synchronous writes. With `SESSION_DISK=0`, including the stock `sprint` and `rb-quality` profiles, the launcher omits the flag. The existing `SESSION_REWIND`, `SESSION_MIN` and `SESSION_DISK_FLOOR_GIB` settings still apply.
+Patches `0258..0259` port Mia 0157 and 0158 from [82e7949d9bf4](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/commit/82e7949d9bf4a8b1e1f696646ec72793b64b9bee). With `SESSION_DISK=1`, `SESSION_ASYNC` (alias `TF_DSV41_SESSION_ASYNC`) defaults to `1`. Set it to `0` for synchronous writes. With `SESSION_DISK=0`, including the stock `sprint` and `rb-quality` profiles, the launcher omits the flag. The existing `SESSION_REWIND`, `SESSION_MIN` and `SESSION_DISK_FLOOR_GIB` settings still apply.
 
 The port treats a closed peer as a fatal transport failure during rank agreement. Host compatibility fixes skip Linux affinity calls elsewhere and stage 4 KiB prepared payloads correctly on systems with wider direct reads. The tests account for the existing short-prompt threshold, FP8 eligibility and workspace sizes. Decode and DSpark calls, rank files and plans are pinned to measurements on `cb94f4e0a`, including the Engram split in `0192`. Neither patch changes a CUDA source file.
 
@@ -180,9 +246,9 @@ The launcher adapts volfco's [Mia PR #342](https://github.com/MiaAI-Lab/DeepSeek
 
 On a fresh start with disk sessions enabled, cleanup waits for the server to answer so TensorFold holds its active directory locks. Each rank skips cleanup if it sees no active lock. It protects the newest identity and every locked identity, including an older one reused after a rollback. If space is below `SESSION_DISK_GIB` plus `SESSION_DISK_FLOOR_GIB` (defaults of 64 and 8 GiB), it can trim additional older identities and warns if space is still short. Cleanup only unlinks recognized session files inside an exclusively locked rank directory. It skips unexpected layouts, symlinks and hard links.
 
-### v1.4.0 Wave 2 comparisons
+### Earlier prefill and history controls
 
-All six profiles leave full-history search, CQSP-64 and compact decode off. The short names override their `TF_DSV41_` equivalents. The profile switcher clears both spellings.
+The release enables full-history search in `quality` and `turbo`. These profiles, `rb-quality` and `sprint` use CQSP-64 and compact decode. Short names take precedence over their `TF_DSV41_` equivalents. Switching profiles clears both spellings.
 
 - `HYBRID_FULL_HISTORY=1` extends Hybrid Spark's context-copy search beyond 8,192 tokens. A text slot allocates its tables at admission, up to 12 MiB for 1,048,576 tokens. The index stores positions and verifies matches against committed tokens. New admissions, including session restores, get a fresh index. Virtual tokens end the searchable history. Draft tokens enter the index only after commit. Image and audio streams, and text slots whose index allocation fails, keep the 8,192-token search. Copying stops before a virtual token.
 - `ENC_CQSP64=1` keeps the original normalized attention gathers. Each rank processes its half of the rows with two 32-head panels in TP order and omits the post-attention swap. With `MHC_PF_FP8_COMM=1`, the former peer partial takes the same row codec locally.
@@ -198,15 +264,15 @@ With `KV_SPLIT=1`, when selected history exceeds the configured union buffer, ea
 
 ### v1.4.0 compact decode
 
-Rebuild both grouping kernels with patch `0258`. Set `X3LD_COMPACT_TILES=1` or `TF_DSV41_X3LD_COMPACT_TILES=1` for EXL3 decode above 16 rows. Both the fused router/rotation path and standalone grouping emit one expert ID and 16 ordered member codes per live tile, padding with `-1`. The repeated ID's position identifies the tile within that expert. Narrow windows keep the original program. Gate/up tickets use the compact index, down tickets still use the output row, and the x3ld arithmetic and slot reduction order are unchanged.
+Rebuild both grouping kernels with patch `0257`. Set `X3LD_COMPACT_TILES=1` or `TF_DSV41_X3LD_COMPACT_TILES=1` for EXL3 decode above 16 rows. Both the fused router/rotation path and standalone grouping emit one expert ID and 16 ordered member codes per live tile, padding with `-1`. The repeated ID's position identifies the tile within that expert. Narrow windows keep the original program. Gate/up tickets use the compact index, down tickets still use the output row, and the x3ld arithmetic and slot reduction order are unchanged.
 
 For `R` rows, `E` experts and `P` picks including shared slots, let `K = min(E, P)`. Each active expert needs one pick for its first tile and 16 more for each additional tile. The bound increases or stays constant as more experts become active. CUDA graphs therefore use `min(K * ceil(R / 16), K + floor((P - K) / 16))` groups and read the live count from the device on every replay. Surplus blocks skip computation. The optional gate/up fill path retains its extra read-ahead plane.
 
 With 384 routed experts and one shared expert, the backbone has `E = 385` and `P = 7R`. At 24 rows the static group count drops from 336 to 168, and at 64 rows from 1,540 to 388. These are grid sizes. GPU output parity and throughput require a device run with the rebuilt image.
 
-### v1.4.0 Wave 1 comparisons
+### Earlier runtime comparisons
 
-All six presets keep the previous behavior. The four runtime controls `DS_HEAD2_MAX_ROWS`, `LIN2_ROT`, `THINKING_MAX_PCT` and `GRAPHS_PRIME` also accept the corresponding `TF_DSV41_` names. Switching profiles removes the runtime overrides and retains the toolkit and image build settings. Rebuild to change MXFP8. The generated tags distinguish all four combinations of the stock or CUDA 13.5 toolkit with MXFP8 off or on. A manually pinned `IMAGE` overrides automatic selection.
+The four earlier runtime controls `DS_HEAD2_MAX_ROWS`, `LIN2_ROT`, `THINKING_MAX_PCT` and `GRAPHS_PRIME` also accept their `TF_DSV41_` names. Switching profiles clears runtime overrides and retains the toolkit selection. An explicit `IMAGE` overrides automatic selection.
 
 **The thinking percentage can change the answer.** Disclose it with benchmark results. With `THINKING_MAX_PCT=50`, limits of 256 and 4,095 tokens stay unchanged. Effective limits of 4,096, 16,384 and 262,144 tokens give cuts at 2,048, 8,192 and 131,072 tokens unless an existing limit is tighter. Omitted and null request budgets use the default. The existing forced-close guard controls whether the marker fits.
 
@@ -214,7 +280,7 @@ With `CALIB=zig`, changing either kernel setting selects a matching cost table o
 
 The engine skips priming after a fresh measurement, including `CALIB=measure` with a pinned price file and a `CALIB=zig` cache miss. It respects graph enablement, row caps, cache limits and memory floors. For enabled draft graphs, eight single-slot checks precede passes from one slot through the configured slot count. Compare startup and first-request latency separately using the same cached table.
 
-For hardware comparisons, keep the model, profile, prompts and sampling fixed. Change one setting at a time. Compare accepted target tokens for the grouped draft head, the two folded outputs byte for byte for `LIN2_ROT`, and FP32 results against the same toolkit with MXFP8 disabled. The latter uses the TFQ5 helper tested by `fp8-mma-exact` with four A words, two B words, four FP32 accumulators and `0x7f7f7f7f` on each scale input. The first attention step starts with zero accumulators. GPU parity and throughput remain unmeasured.
+Keep the model, profile, prompts and sampling fixed. Compare accepted target tokens for the grouped draft head and both folded outputs byte for byte for `LIN2_ROT`.
 
 ### v1.3.0 startup and prefill
 

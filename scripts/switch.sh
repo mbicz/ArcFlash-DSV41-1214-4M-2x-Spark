@@ -114,6 +114,12 @@ TF_DSV41_PREFILL_DECODE_ROWS TF_DSV41_PREFILL_SHARE
 PREFILL_DECODE_ROWS BATCH_SHORT GM_GU2 MHC_PROJ_MIN_ROWS CALIB ROCE_CPU
 NCCL_MAX_NCHANNELS SERVE_DIP_GIB
 """.split())
+wave = """
+SHARED16_COMBINE PF_QK GM_FIXED ENGRAM_X8_TP KV_BULK_PREFIX LIN3 X3LD_ISSUE
+ATTN_SECTORS DS_HEAD2_WIDE3 ENGRAM_OWNER_A2A X3LD_T8
+""".split()
+managed.update(wave)
+managed.update("TF_DSV41_" + key for key in wave)
 assignment = re.compile(r'^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z_0-9]*)=')
 
 # A pinned 16K row count becomes invalid once the workspace opt-in is cleared.

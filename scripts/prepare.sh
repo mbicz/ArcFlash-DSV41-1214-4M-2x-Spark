@@ -158,9 +158,6 @@ if [[ "$CUDA_135" == 1 ]]; then
     die "CUDA $CUDA_TOOLKIT_TAG requires driver 595.91.07 or newer on both nodes"
   toolkit_args=(--build-arg TOOLKIT_STAGE=cuda135 --build-arg CUDA_TOOLKIT_TAG="$CUDA_TOOLKIT_TAG")
 fi
-if [[ "$TF_CUDA_SM121A_MXFP8" == 1 ]]; then
-  toolkit_args+=(--build-arg TF_CUDA_SM121A_MXFP8=1)
-fi
 detect_links
 log "Link: this node $HEAD_ADDR ($HEAD_DEV, RoCE $HEAD_HCAS) <-> $(worker_host 1) $WORKER_ADDR ($WORKER_DEV, RoCE $WORKER_HCAS)"
 

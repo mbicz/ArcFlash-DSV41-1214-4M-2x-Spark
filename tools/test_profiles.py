@@ -19,6 +19,10 @@ R3 = dict(
 )
 
 
+WAVE_WINNERS = ("SHARED16_COMBINE", "PF_QK", "GM_FIXED", "ENGRAM_X8_TP", "KV_BULK_PREFIX", "LIN3", "X3LD_ISSUE")
+WAVE_TRIALS = ("ATTN_SECTORS", "DS_HEAD2_WIDE3", "ENGRAM_OWNER_A2A", "X3LD_T8")
+
+
 class Profiles(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -57,6 +61,75 @@ class Profiles(unittest.TestCase):
     def engine(self, **env):
         return self.bash("-euc", 'source scripts/config.sh; check_session_fairness; check_session_disk_knobs; check_prefill_rows; '
                          'dsv41_engine_env args; printf "%s\n" "${args[@]}"', **env).splitlines()
+
+    def test_wave_defaults_and_individual_rollback(self):
+        # In WAVE_WINNERS order, with numeric QK mode in the second column.
+        expected = {
+            "quality":    (1, 2, 1, 0, 1, 1, 1),
+            "rb-quality": (1, 2, 1, 0, 1, 1, 0),
+            "turbo":      (0, 2, 0, 1, 1, 1, 1),
+            "sprint":     (0, 2, 0, 1, 0, 1, 1),
+            "balanced":   (0, 2, 0, 0, 1, 1, 1),
+            "strict":     (0, 2, 0, 0, 1, 1, 1),
+        }
+        names = WAVE_WINNERS + WAVE_TRIALS
+        flags = tuple(f"TF_DSV41_{k}=" for k in names)
+        for profile, values in expected.items():
+            with self.subTest(profile=profile):
+                args = self.engine(PROFILE=profile)
+                active = [k + str(v) for k, v in zip(flags, values) if v]
+                self.assertCountEqual([a for a in args if a.startswith(flags)], active)
+                for prefix in ("", "TF_DSV41_"):
+                    off = self.engine(PROFILE=profile, **{prefix + k: "0" for k in names})
+                    self.assertEqual(off, [a for a in args if not a.startswith(flags)])
+                for k in WAVE_WINNERS:
+                    self.assertEqual(self.engine(PROFILE=profile, **{k: "0"}),
+                                     [a for a in args if not a.startswith(f"TF_DSV41_{k}=")])
+
+    def test_wave_opt_ins_and_aliases(self):
+        for prefix in ("", "TF_DSV41_"):
+            for mask in range(8):
+                settings = dict(ATTN_SECTORS=str(mask), DS_HEAD2_WIDE3="1", ENGRAM_OWNER_A2A="1", X3LD_T8="1", PF_QK="1")
+                args = self.engine(PROFILE="quality", **{prefix + k: v for k, v in settings.items()})
+                for k, v in settings.items():
+                    key = f"TF_DSV41_{k}="
+                    self.assertEqual([a for a in args if a.startswith(key)], [] if v == "0" else [key + v])
+        args = self.engine(PROFILE="quality", TF_DSV41_X3LD_T8="1", X3LD_T8="0", TF_DSV41_PF_QK="1", PF_QK="2")
+        self.assertFalse(any(a.startswith("TF_DSV41_X3LD_T8=") for a in args))
+        self.assertEqual(args.count("TF_DSV41_PF_QK=2"), 1)
+
+    def test_wave_prerequisites(self):
+        for key, overrides in (
+                ("ENGRAM_X8_TP", dict(ENGRAM_X8="0")), ("PF_QK", dict(ATTN_PF_CUDA="0", ENC_CQSP64="0")),
+                ("LIN3", dict(LIN2="0")), ("LIN3", dict(LIN2="3")), ("X3LD_ISSUE", dict(X3LD_EPI="0")),
+                ("KV_BULK_PREFIX", dict(KV_SPLIT="0")), ("KV_BULK_PREFIX", dict(KV_SPLIT_COMPACT="0")),
+                ("KV_BULK_PREFIX", dict(KV_SPLIT_DEDUP="0")), ("KV_BULK_PREFIX", dict(ROCE_CHUNKED_KB="64")),
+                ("KV_BULK_PREFIX", dict(ROCE_BULK="0")), ("KV_BULK_PREFIX", dict(COMM_BACKEND="nccl"))):
+            with self.subTest(key=key, overrides=overrides):
+                args = self.engine(PROFILE="turbo", **overrides)
+                self.assertFalse(any(a.startswith(f"TF_DSV41_{key}=") for a in args))
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.engine(PROFILE="turbo", **overrides, **{key: "1"})
+        for bad in (
+                dict(ATTN_SECTORS="1", ATTN_PF_CUDA="0"), dict(ATTN_SECTORS="2", ROT_FOLD="1"),
+                dict(ATTN_SECTORS="4", ATTN_WRITE="0"), dict(ATTN_SECTORS="7", ROT_FOLD="0"),
+                dict(DS_HEAD2_WIDE3="1", DS_HEAD2="0"), dict(ENGRAM_OWNER_A2A="1", MHC_PF_SPLIT="0"),
+                dict(ENGRAM_OWNER_A2A="1", ROCE_CHUNKED_KB="64"), dict(ENGRAM_OWNER_A2A="1", ROCE_BULK="0"),
+                dict(X3LD_T8="1", X3LD_ISSUE="0"), dict(X3LD_T8="1", X3LD_EPI="0"),
+                dict(EXTRA_TF_ENV="TF_DSV41_X3LD_T8=1")):
+            with self.subTest(bad=bad), self.assertRaises(subprocess.CalledProcessError):
+                self.engine(PROFILE="quality", **bad)
+        for k in WAVE_WINNERS + WAVE_TRIALS:
+            for value in ("-1", "01", "8", "a", "1+1", str({"ATTN_SECTORS": 8, "PF_QK": 3}.get(k, 2))):
+                with self.subTest(key=k, value=value), self.assertRaises(subprocess.CalledProcessError):
+                    self.engine(PROFILE="quality", **{k: value})
+
+    def test_switch_resets_wave_aliases(self):
+        local = self.root / "scripts/local.sh"
+        local.write_text("PROFILE=quality\nPORT=9000\n" + "".join(
+            f"export {k}=0\nTF_DSV41_{k}=1\n" for k in WAVE_WINNERS + WAVE_TRIALS))
+        self.bash("scripts/switch.sh", "strict", "--no-restart")
+        self.assertEqual(local.read_text(), "PROFILE=strict\nPORT=9000\n")
 
     def test_v140_runtime_opt_ins(self):
         expected_by_profile = {
@@ -131,7 +204,7 @@ class Profiles(unittest.TestCase):
 
     def test_switch_resets_v140_runtime_overrides_and_keeps_build(self):
         local = self.root / "scripts/local.sh"
-        build = "CUDA_135=1\nTF_CUDA_SM121A_MXFP8=1\n"
+        build = "CUDA_135=1\n"
         runtime = ("DS_HEAD2_MAX_ROWS", "LIN2_ROT", "THINKING_MAX_PCT", "GRAPHS_PRIME",
                    "HYBRID_FULL_HISTORY", "ENC_CQSP64", "ENC_CQSP64_START", "X3LD_COMPACT_TILES")
         local.write_text("PROFILE=sprint\n" + build +
@@ -375,19 +448,10 @@ class Profiles(unittest.TestCase):
         selected = self.bash("-euc", cmd, CUDA_135="1")
         self.assertEqual(selected.splitlines()[0], "13.5.79")
         self.assertNotEqual(default.splitlines()[1], selected.splitlines()[1])
-        self.assertEqual(selected, self.bash("-euc", cmd, CUDA_135="1", TF_CUDA_SM121A_MXFP8="0"))
-        tags = set()
-        for toolkit, tag in (("0", "13.0"), ("1", "13.5.79")):
-            for mx in ("0", "1"):
-                knobs = dict(CUDA_135=toolkit, TF_CUDA_SM121A_MXFP8=mx)
-                actual, image = self.bash("-euc", cmd, **knobs).splitlines()
-                self.assertEqual(actual, tag)
-                self.assertRegex(image, r"^[0-9a-f]{12}$")
-                tags.add(image)
-                self.assertFalse(any("MXFP8" in arg for arg in self.engine(**knobs)))
-        self.assertEqual(len(tags), 4)
-        for bad in (dict(CUDA_135="2"), dict(CUDA_135="1", CUDA_TOOLKIT_TAG="latest"),
-                    dict(TF_CUDA_SM121A_MXFP8="2"), dict(CUDA_135="1", TF_CUDA_SM121A_MXFP8="yes")):
+        self.assertEqual(default.splitlines()[0], "13.0")
+        for output in (default, selected):
+            self.assertRegex(output.splitlines()[1], r"^[0-9a-f]{12}$")
+        for bad in (dict(CUDA_135="2"), dict(CUDA_135="1", CUDA_TOOLKIT_TAG="latest")):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.bash("-euc", cmd, **bad)
         self.bash("-euc", "source scripts/config.sh; cuda_driver_ok 595.91.07; cuda_driver_ok 596.1.0")
@@ -395,7 +459,7 @@ class Profiles(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.bash("-euc", 'source scripts/config.sh; cuda_driver_ok "$1"', "driver", version)
 
-    def test_mxfp8_prepare_args_and_driver_check(self):
+    def test_toolkit_prepare_args_and_driver_check(self):
         prepare = (ROOT / "scripts/prepare.sh").read_text()
         self.assertIn('docker build "${nocache[@]}" "${toolkit_args[@]}"', prepare)
         start = prepare.index("toolkit_args=()")
@@ -405,33 +469,14 @@ class Profiles(unittest.TestCase):
             nvidia-smi() { echo "$HEAD_DRIVER"; }
             worker() { echo "$PEER_DRIVER"; }
         ''' + block + '\necho "${toolkit_args[*]}"'
-        for mx in ("0", "1"):
-            arg = "--build-arg TF_CUDA_SM121A_MXFP8=1" if mx == "1" else ""
-            stock = dict(TF_CUDA_SM121A_MXFP8=mx, HEAD_DRIVER="580.196.07", PEER_DRIVER="580.196.07")
-            self.assertEqual(self.bash("-euc", cmd, **stock).strip(), arg)
-            pinned = dict(stock, CUDA_135="1", HEAD_DRIVER="595.91.07", PEER_DRIVER="595.91.07")
-            args = "--build-arg TOOLKIT_STAGE=cuda135 --build-arg CUDA_TOOLKIT_TAG=13.5.79"
-            self.assertEqual(self.bash("-euc", cmd, **pinned).strip(), (args + " " + arg).strip())
-            for driver in ("HEAD_DRIVER", "PEER_DRIVER"):
-                with self.assertRaises(subprocess.CalledProcessError):
-                    self.bash("-euc", cmd, **{**pinned, driver: "580.196.07"})
-
-    def test_mxfp8_build_args(self):
-        recipe = (ROOT / "zig/Dockerfile").read_text()
-        self.assertIn("ARG TF_CUDA_SM121A_MXFP8=0", recipe)
-        # Exercise only the argument selection, without invoking a builder or a compiler.
-        match = re.search(r'(    set --\n    case "\$TF_CUDA_SM121A_MXFP8" in\n.*?    esac\n)'
-                          r'    /opt/zig/zig build dsv41-serve "\$@"', recipe, re.S)
-        self.assertIsNotNone(match)
-        cmd = match[1] + 'echo "$# $*"'
-        for stage in ("base", "cuda135"):
-            self.assertEqual(self.bash("-euc", cmd, TF_CUDA_SM121A_MXFP8="0", TOOLKIT_STAGE=stage,
-                                       SM="121").strip(), "0")
-            self.assertEqual(self.bash("-euc", cmd, TF_CUDA_SM121A_MXFP8="1", TOOLKIT_STAGE=stage,
-                                       SM="121").strip(), "1 -Ddsv41-mxfp8=true")
-            for mx, sm in (("1", "120"), ("2", "121")):
-                with self.assertRaises(subprocess.CalledProcessError):
-                    self.bash("-euc", cmd, TF_CUDA_SM121A_MXFP8=mx, TOOLKIT_STAGE=stage, SM=sm)
+        stock = dict(HEAD_DRIVER="580.196.07", PEER_DRIVER="580.196.07")
+        self.assertEqual(self.bash("-euc", cmd, **stock).strip(), "")
+        pinned = dict(stock, CUDA_135="1", HEAD_DRIVER="595.91.07", PEER_DRIVER="595.91.07")
+        args = "--build-arg TOOLKIT_STAGE=cuda135 --build-arg CUDA_TOOLKIT_TAG=13.5.79"
+        self.assertEqual(self.bash("-euc", cmd, **pinned).strip(), args)
+        for driver in ("HEAD_DRIVER", "PEER_DRIVER"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.bash("-euc", cmd, **{**pinned, driver: "580.196.07"})
 
     def test_switch_clears_all_preset_keys(self):
         config = (self.root / "scripts/config.sh").read_text().split('case "$PROFILE" in')[1].split("esac")[0]

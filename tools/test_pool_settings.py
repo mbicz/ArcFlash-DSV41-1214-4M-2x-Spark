@@ -52,6 +52,33 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return subprocess.run(["bash", "start.sh"], env=env, cwd=self.root, capture_output=True,
                               text=True, timeout=15)
 
+    def test_wave_trials_are_identical_on_both_ranks(self):
+        trials = dict(ATTN_SECTORS="7", DS_HEAD2_WIDE3="1", ENGRAM_OWNER_A2A="1", X3LD_T8="1")
+        for overrides in ({}, trials, {key: "0" for key in trials}):
+            with self.subTest(overrides=overrides):
+                result = self.launch(WORKER="test-peer", PROFILE="quality", **overrides)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
+                self.assertEqual(len(commands), 2)
+                for cmd in commands:
+                    for key in trials:
+                        prefix = f"TF_DSV41_{key}="
+                        value = overrides.get(key, "0")
+                        self.assertEqual([x for x in cmd if x.startswith(prefix)],
+                                         [] if value == "0" else [prefix + value])
+                    for setting in ("PF_QK=2", "LIN3=1", "X3LD_EPI=1", "X3LD_ISSUE=1"):
+                        self.assertEqual(cmd.count("TF_DSV41_" + setting), 1)
+
+    def test_wave_validation_precedes_worker_setup(self):
+        for overrides, key in ((dict(X3LD_T8="1", X3LD_ISSUE="0"), "X3LD_T8"),
+                               (dict(ATTN_SECTORS="8"), "ATTN_SECTORS"),
+                               (dict(EXTRA_TF_ENV="TF_DSV41_LIN3=0"), "LIN3")):
+            with self.subTest(overrides=overrides):
+                result = self.launch(**overrides)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(key, result.stderr)
+                self.assertNotIn("WORKER is not set", result.stderr)
+
     def test_raw_engine_exports_cannot_override_rank_mapping(self):
         for context, pool, slots, split in [(1048576, 4194304, 8, 1), (65536, 131072, 6, 0)]:
             with self.subTest(slots=slots):

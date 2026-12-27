@@ -83,13 +83,6 @@ case "$CUDA_135" in
   *) echo "CUDA_135 must be 0 or 1" >&2; return 1 ;;
 esac
 
-# Build-time only. Both toolkit stages can build the sm_121a unit-scale path.
-TF_CUDA_SM121A_MXFP8="${TF_CUDA_SM121A_MXFP8:-0}"
-case "$TF_CUDA_SM121A_MXFP8" in
-  0|1) ;;
-  *) echo "TF_CUDA_SM121A_MXFP8 must be 0 or 1" >&2; return 1 ;;
-esac
-
 cuda_driver_ok() {
   local version=$1
   [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] &&
@@ -108,7 +101,6 @@ image_hash() {
     cat zig/Dockerfile
     cat zig/pfdense-table.json 2>/dev/null
     if [[ "$CUDA_135" == 1 ]]; then echo "cuda-$CUDA_TOOLKIT_TAG"; fi
-    if [[ "$TF_CUDA_SM121A_MXFP8" == 1 ]]; then echo "sm_121a-mxfp8-unit-scale"; fi
     echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE"
   ) | sha256sum | cut -c1-12
 }
@@ -320,7 +312,7 @@ DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
 GRAPHS_PRIME="${GRAPHS_PRIME:-${TF_DSV41_GRAPHS_PRIME:-0}}"
-# Wave 2 runtime experiments. No preset enables these.
+# Profile-specific history and encoder settings fall back to zero.
 HYBRID_FULL_HISTORY="${HYBRID_FULL_HISTORY:-${TF_DSV41_HYBRID_FULL_HISTORY:-0}}"
 ENC_CQSP64="${ENC_CQSP64:-${TF_DSV41_ENC_CQSP64:-0}}"
 ENC_CQSP64_START="${ENC_CQSP64_START:-${TF_DSV41_ENC_CQSP64_START:-0}}"
@@ -413,7 +405,7 @@ SESSION_REWIND="${SESSION_REWIND:-${TF_DSV41_SESSION_REWIND:-1}}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
 SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
-# 0259/0260: the tier thread only exists for NVMe sessions.
+# 0258/0259: the tier thread only exists for NVMe sessions.
 if [[ "$SESSION_DISK" == 1 ]]; then
   SESSION_ASYNC="${SESSION_ASYNC:-${TF_DSV41_SESSION_ASYNC:-1}}"
 else
@@ -447,7 +439,7 @@ ROUTER_ROUND="${ROUTER_ROUND:-${TF_DSV41_ROUTER_ROUND:-1}}"
 ROUTER_OWN="${ROUTER_OWN:-${TF_DSV41_ROUTER_OWN:-1}}"
 SEARCH_FIRST="${SEARCH_FIRST:-${TF_DSV41_SEARCH_FIRST:-1}}"
 DS_HEAD2="${DS_HEAD2:-${TF_DSV41_DS_HEAD2:-1}}"
-# Total rows eligible for DS_HEAD2. Each coarse scan still uses at most 16 rows.
+# Total rows eligible for DS_HEAD2. The standard coarse scan uses up to 16 rows.
 DS_HEAD2_MAX_ROWS="${DS_HEAD2_MAX_ROWS:-${TF_DSV41_DS_HEAD2_MAX_ROWS:-16}}"
 IX_WP_KERNEL="${IX_WP_KERNEL:-${TF_DSV41_IX_WP_KERNEL:-1}}"
 ENGRAM_CPU="${ENGRAM_CPU:-${TF_DSV41_ENGRAM_CPU:-auto}}"
@@ -689,6 +681,43 @@ LOG_MAX_SIZE="${LOG_MAX_SIZE-100m}"
 LOG_MAX_FILE="${LOG_MAX_FILE:-3}"
 HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 
+# Resolve the preset after its dependencies. A short name overrides its engine alias, including an explicit 0.
+_WAVE_FLAGS=(SHARED16_COMBINE GM_FIXED ENGRAM_X8_TP KV_BULK_PREFIX LIN3 X3LD_ISSUE
+             DS_HEAD2_WIDE3 ENGRAM_OWNER_A2A X3LD_T8)
+_WAVE_KNOBS=("${_WAVE_FLAGS[@]}" PF_QK ATTN_SECTORS)
+
+wave_bulk_ready() {
+  [[ "$COMM_BACKEND" == roce && "$ROCE_BULK" == 1 && "$ROCE_CHUNKED_KB" == 0 ]]
+}
+
+wave_kv_ready() {
+  wave_bulk_ready && [[ "$KV_SPLIT" == 1 && "${KV_SPLIT_COMPACT,,}" =~ ^(1|on|yes|true)$ && "$KV_SPLIT_DEDUP" == 1 ]]
+}
+
+wave_defaults() {
+  local name alias
+  local -A defaults=()
+  case "$PROFILE" in
+    quality|rb-quality)
+      defaults[SHARED16_COMBINE]=1
+      defaults[GM_FIXED]=1
+      ;;
+    turbo|sprint)
+      [[ "$ENGRAM_X8" != 1 ]] || defaults[ENGRAM_X8_TP]=1
+      ;;
+  esac
+  [[ "$ATTN_PF_CUDA" != 1 ]] || defaults[PF_QK]=2
+  [[ "$LIN2" != 1 && "$LIN2" != 2 ]] || defaults[LIN3]=1
+  [[ "$X3LD_EPI" != 1 ]] || defaults[X3LD_ISSUE]=1
+  if [[ "$PROFILE" != sprint ]] && wave_kv_ready; then defaults[KV_BULK_PREFIX]=1; fi
+  # The four experimental settings always fall through to zero.
+  for name in "${_WAVE_KNOBS[@]}"; do
+    alias=TF_DSV41_$name
+    printf -v "$name" '%s' "${!name:-${!alias:-${defaults[$name]:-0}}}"
+  done
+}
+wave_defaults
+
 # ---------------------------------------------------------------- memory guards
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-110}"
 MIN_AVAIL_WAIT_S="${MIN_AVAIL_WAIT_S:-120}"
@@ -788,7 +817,45 @@ check_session_fairness() {
   [[ "$PREFILL_OWE_ALONE" =~ ^[01]$ ]] || die "PREFILL_OWE_ALONE must be 0 or 1"
 }
 
+check_wave_knobs() {
+  local name extra
+  # Reject duplicate settings before a restart can stop either rank.
+  for extra in ${EXTRA_TF_ENV:-}; do
+    for name in "${_WAVE_KNOBS[@]}"; do
+      [[ "${extra%%=*}" != "TF_DSV41_$name" ]] || die "Set $name directly so both ranks validate it"
+    done
+  done
+  for name in "${_WAVE_FLAGS[@]}"; do
+    [[ "${!name}" =~ ^[01]$ ]] || die "$name must be 0 or 1"
+  done
+  [[ "$PF_QK" =~ ^[012]$ ]] || die "PF_QK must be 0, 1 or 2"
+  [[ "$ATTN_SECTORS" =~ ^[0-7]$ ]] || die "ATTN_SECTORS must be 0 through 7"
+  [[ "$PF_QK" == 0 || "$ATTN_PF_CUDA" == 1 ]] || die "PF_QK requires ATTN_PF_CUDA=1"
+  [[ "$ENGRAM_X8_TP" == 0 || "$ENGRAM_X8" == 1 ]] || die "ENGRAM_X8_TP requires ENGRAM_X8=1"
+  [[ "$KV_BULK_PREFIX" == 0 ]] || wave_kv_ready ||
+    die "KV_BULK_PREFIX requires compact, deduplicated split KV and unchunked bulk RoCE"
+  [[ "$LIN3" == 0 || "$LIN2" == 1 || "$LIN2" == 2 ]] || die "LIN3 requires LIN2 lanes (1 or 2)"
+  [[ "$X3LD_ISSUE" == 0 || "$X3LD_EPI" == 1 ]] || die "X3LD_ISSUE requires X3LD_EPI=1"
+  [[ "$X3LD_T8" == 0 || ( "$X3LD_ISSUE" == 1 && "$X3LD_EPI" == 1 ) ]] ||
+    die "X3LD_T8 requires X3LD_ISSUE=1 and X3LD_EPI=1"
+  if (( ATTN_SECTORS & 1 )); then
+    [[ "$ATTN_PF_CUDA" == 1 ]] || die "ATTN_SECTORS bit 1 requires ATTN_PF_CUDA=1"
+  fi
+  if (( ATTN_SECTORS & 6 )); then
+    [[ "${ROT_FOLD:-3}" =~ ^[23]$ ]] || die "ATTN_SECTORS bits 2 and 4 require ROT_FOLD=2 or 3"
+  fi
+  if (( ATTN_SECTORS & 4 )); then
+    [[ "$ATTN_WRITE" == 1 ]] || die "ATTN_SECTORS bit 4 requires ATTN_WRITE=1"
+  fi
+  [[ "$DS_HEAD2_WIDE3" == 0 || "$DS_HEAD2" == 1 ]] || die "DS_HEAD2_WIDE3 requires DS_HEAD2=1"
+  if [[ "$ENGRAM_OWNER_A2A" == 1 ]]; then
+    [[ "$MHC_PF_SPLIT" == 1 ]] && wave_bulk_ready ||
+      die "ENGRAM_OWNER_A2A requires split mHC and unchunked bulk RoCE"
+  fi
+}
+
 check_prefill_rows() {
+  check_wave_knobs
   local v name
   [[ "$DS_HEAD2_MAX_ROWS" =~ ^[0-9]{2}$ ]] && (( 10#$DS_HEAD2_MAX_ROWS >= 16 && 10#$DS_HEAD2_MAX_ROWS <= 64 )) ||
     die "DS_HEAD2_MAX_ROWS must be 16..64"
@@ -837,6 +904,8 @@ check_prefill_rows() {
 # Every TF_DSV41_* name here is strictly verified against zig/src/platform/environment*.zig.
 dsv41_engine_env() {
   local -n _out=$1
+  local knob
+  check_wave_knobs
   resolve_runtime_floors
   _out=(
     "TF_EXPERIMENTAL=deepseek"
@@ -1094,6 +1163,10 @@ dsv41_engine_env() {
   [[ -z "${X3LD_EPI_GU_WIDE:-}" ]] || _out+=("TF_DSV41_X3LD_EPI_GU_WIDE=$X3LD_EPI_GU_WIDE")
   [[ -z "${X3LD_EPI_GU_FILL:-}" ]] || _out+=("TF_DSV41_X3LD_EPI_GU_FILL=$X3LD_EPI_GU_FILL")
   [[ -z "${CALIB_FILE:-}" ]] || _out+=("TF_DSV41_CALIB_FILE=$CALIB_FILE")
+  # The same list drives AOT and both ranks. Zero chooses the original path without adding an environment entry.
+  for knob in "${_WAVE_KNOBS[@]}"; do
+    [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=${!knob}")
+  done
   if [[ -n "${EXTRA_TF_ENV:-}" ]]; then
     local _kv
     for _kv in $EXTRA_TF_ENV; do

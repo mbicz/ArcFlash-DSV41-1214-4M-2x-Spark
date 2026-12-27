@@ -1,4 +1,4 @@
-# `ArcFlash-DSV41-1214-4M-2x-Spark` (`v1.3.0`)
+# `ArcFlash-DSV41-1214-4M-2x-Spark` (`v1.4.0` Wave 2 development)
 
 [![Follow @rwojo on X](https://img.shields.io/badge/Follow_%40rwojo_on_X-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/rwojo) [![GitHub @wojo](https://img.shields.io/badge/GitHub-%40wojo-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/wojo)
 
@@ -10,6 +10,8 @@
 > **Installing ArcFlash with an AI agent?** Point it at [AGENTS.md](AGENTS.md). The guide covers setup and verification on both Sparks, from choosing a model and preset to testing the first reply. It also explains when to stop and ask you.
 >
 > **Agents, start there.** Your human will thank you.
+
+This development branch has [270 patches, seven preset changes and four opt-in trials](PATCHES.md#wave-2-controls-and-comparisons). The published measurements below describe the original `v1.3.0` image. The combined Wave 2 image still needs a two-rank hardware run.
 
 **ArcFlash v1.3.0 · `#1 OVERALL` ReceiptBench `v0.8` on BOTH Full (`87.79`) and Shared (`86.69`) at Full `4.0M` Pure FP8 KV (`mean_kl = 0.0`) · `#1` SparkModelBench v2 Ranked Protocol 5 & First Full Features `6/6 + 4/4` (`77.72` Everyday `4.0M` Turbo / `77.70` Sprint / `75.12` Unpruned `6/6` Quality `12/12`) · DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Spark / GB10 · `260` Clean Patches**
 
@@ -51,7 +53,7 @@ Full Apache-2.0 attribution, license texts, and patch-by-patch history live in [
 
 ## Design Philosophy & Built-In Presets (`turbo` / `quality` / `rb-quality` / `sprint` / `balanced` / `strict`)
 
-All presets share the same pure-FP8-KV, zero-Coal4/Coal6 serving core (`260` stacked patches `0001..0260`):
+All presets share the same pure-FP8-KV, zero-Coal4/Coal6 serving core (`270` stacked patches `0001..0270`):
 
 - **Zero 4-bit `fp8-q4` KV & zero Coal4/Coal6 approximations:** Everyday `turbo` / `quality` presets serve a full **`4,194,304`-token pure FP8 MLA KV pool** (`KV_SPLIT=1` + `KV_SPLIT_COMPACT=1`, `1M` per request or `524K/slot` across `8` live slots, plus `KV_MIRROR=16384`, `SESSION_DISK=1`, and `SESSION_ASYNC=1`) with active on-demand GPU vision.
 - **No quality below Mia `2.92 bpw` (`1.30857` short NLL):** All three supported checkpoints score **`20.0 / 20.0` Fidelity**, `24 / 24` 2-hop needles (`16K-128K`), and `0` non-finite tokens: **BeastLlama `3.00 bpw`** (`+0.0033` short / `+0.0042` 32K Delta-NLL, `#1` EXL3 fidelity), **Plus-Ten `2.8 bpw`** (`+0.0102` short / `+0.0073` 32K, cleaner than Mia `2.92bpw`!), and **Mia `2.92 bpw`** (`+0.0131` short / `+0.0062` 32K).
@@ -166,7 +168,7 @@ A `4,194,304`-token pure FP8 MLA KV pool (`KV_SPLIT=1`) with `PF_8K=1` (`8064`-r
 
 ## What's New in `v1.3.0` (`0221..0260`, `260` Stacked Patches Total)
 
-Full patch-by-patch inventory (`0001..0260`) lives in [`PATCHES.md`](PATCHES.md):
+The table below uses the release numbering. See [the current inventory](PATCHES.md) for `0001..0270` and the mapping from `v1.3.0`.
 
 | Patches | Author(s) | Role & Measured Effect |
 |---|---|---|
@@ -179,7 +181,7 @@ Full patch-by-patch inventory (`0001..0260`) lives in [`PATCHES.md`](PATCHES.md)
 | **`0234` + `0242`** | `wojo`, `@volfco` *(Mia `#341`)* | Strict PTX GPU-scope `atom.acq_rel.gpu` / `fence.acq_rel.gpu` memory ordering across `x3ld` and router arrival paths. |
 | **`0236`..`0244`, `0259`..`0260`** | `@volfco` *(Mia `#331`, `#334`, `#338`, `#339`, `#341`, `#342`, `#344`)* | Normalized-role memoization, lazy JsonCopy shadow, `lin2` multi-tile `17..64` rows, session disk floor, vision text memo, solo prefill fairness, **async background NVMe session parks with foreground restore priority (`SESSION_ASYNC=1`)**, and opt-in startup retention (`SESSION_DISK_KEEP`). |
 | **`0245` + `0246` + `0247` + `0248`** | `npushkarev`, `ashhart`, `Joshua Warren`, `wojo` | Paired router rotations (`0245`), forced-close context room guard (`0246`), fast partial-tag scan (`0247`), and owned-row Engram prefill `ENGRAM_OWN_PF=1` (`0248`, `-2.54 TFLOP/rank/8K`). |
-| **`0221`..`0227`, `0230`, `0232`, `0233`, `0235`, `0251`, `0252`, `start.sh`** | `wojo`, `@Xza85hrf` *(Mia `#340`)* | Session rewind (`0221`), `SESSION_MIN=512` (`0222`), `PREFILL_EVEN_ROWS=2048` (`0225`), `ADMIT_COALESCE_MS` (`0226`), encoder phase profiler (`0230`), ForeSpark blend/host-ms (`0232`), independent `PF_EXPERT_TOPP` (`0233`), `ATTN_WRITE_MAX_ROWS` (`0235`), opt-in `THINKING_MAX_PCT` (`0251`), opt-in `sm_121a` MXFP8 (`0252`, off by default on Sparks), and authenticated `/v1/models` startup readiness (`start.sh`). |
+| **`0221`..`0227`, `0230`, `0232`, `0233`, `0235`, `0251`, `start.sh`** | `wojo`, `@Xza85hrf` *(Mia `#340`)* | Session rewind (`0221`), `SESSION_MIN=512` (`0222`), `PREFILL_EVEN_ROWS=2048` (`0225`), `ADMIT_COALESCE_MS` (`0226`), encoder phase profiler (`0230`), ForeSpark blend/host-ms (`0232`), independent `PF_EXPERT_TOPP` (`0233`), `ATTN_WRITE_MAX_ROWS` (`0235`), opt-in `THINKING_MAX_PCT` (`0251`), and authenticated `/v1/models` startup readiness (`start.sh`). |
 
 ---
 
@@ -275,7 +277,7 @@ python3 -c 'import os, struct, time; fd=os.open("/dev/cpu_dma_latency", os.O_WRO
 ## Repository Layout
 
 - `start.sh`, `stop.sh`, `scripts/prepare.sh`, `scripts/config.sh`, `scripts/switch.sh`, `scripts/session_cache.py`, `scripts/generate_assets.sh`, `scripts/local.sh.example`: cluster lifecycle, 6 built-in presets, unencrypted CX7 sync, `aot-needs.stamp` caching, RoCE detection, async session retention, memory guard
-- `zig/Dockerfile`, `zig/pfdense-table.json`, `zig/patches-upstream/0001..0260`: reproducible Docker build applying all 260 patches onto `ashhart/TensorFold @ 1ce28b9630b8`
+- `zig/Dockerfile`, `zig/pfdense-table.json`, `zig/patches-upstream/0001..0270`: reproducible Docker build applying all 270 patches onto `ashhart/TensorFold @ 1ce28b9630b8`
 - `tools/vision/vision_proxy.py`, `tools/vision/vision_encoder.py`: on-demand worker vision TCP proxy & encoder
 - `tools/bench.py`, `tools/validate.py`, `tools/exact.py`, `tools/capability_supplement.py`: verification, benchmarking, and numeric-effort capability supplement tools
 - `images/`: 12 publication 2x-retina charts (SparkModelBench v2, ReceiptBench `v0.8`, and the No-Compromise Scorecard, consistent solid-vs-hatched quality convention)

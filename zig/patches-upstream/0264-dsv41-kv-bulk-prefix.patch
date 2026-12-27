@@ -1,0 +1,720 @@
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 879664ff7a1dc5f3d854ddb83d44378c786c599f..f5c455cfc4bfd6bee051c5323e37c03c07ed9054 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -503,6 +503,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_INDEX_TP_SHARD` | tool, test | other |
+ | `TF_DSV41_IX_WP_KERNEL` | tool, test | other |
+ | `TF_DSV41_JOIN_DRAFTS` | tool, test | other |
++| `TF_DSV41_KV_BULK_PREFIX` | tool, test | other |
+ | `TF_DSV41_KV_CHECK_PARK` | tool | other |
+ | `TF_DSV41_KV_CHECK_POOL_TOKENS` | tool | other |
+ | `TF_DSV41_KV_CHECK_TOPP` | tool | other |
+diff --git a/zig/kernels/cuda/deepseek_v41/kvsplit.cu b/zig/kernels/cuda/deepseek_v41/kvsplit.cu
+index f8b5409d354898a3d225102d40057c284e03114a..36a27716fc286b663480891f71256e006bf32a1f 100644
+--- a/zig/kernels/cuda/deepseek_v41/kvsplit.cu
++++ b/zig/kernels/cuda/deepseek_v41/kvsplit.cu
+@@ -23,7 +23,7 @@ struct DenseArgs {
+ };
+ static_assert(sizeof(DenseArgs) == 80, "kv/split.zig DenseArgs");
+
+-__global__ void __launch_bounds__(256) dense_kernel(const DenseArgs a) {
++__device__ __forceinline__ void dense_copy(const DenseArgs a) {
+     const uint32_t wpr = a.row_bytes >> 3;                      // 8-byte words a row
+     const long long n = (long long)a.rows * a.k;
+     const long long words = n * wpr;
+@@ -41,6 +41,10 @@ __global__ void __launch_bounds__(256) dense_kernel(const DenseArgs a) {
+     }
+ }
+
++__global__ void __launch_bounds__(256) dense_kernel(const DenseArgs a) {
++    dense_copy(a);
++}
++
+ // kv/split.zig PackArgs: DenseArgs with rank in psh's padding and lens after tok
+ struct PackArgs {
+     const int* sel;
+@@ -57,6 +61,21 @@ struct PackArgs {
+ };
+ static_assert(sizeof(PackArgs) == 88, "kv/split.zig PackArgs");
+
++
++// Both selection vectors are already in rank order on both GPUs. Recheck all
++// entries in each CTA. No block consumes another block's predicate or stores.
++// A differing list (including ties and holes) restores the original dense bytes.
++extern "C" __global__ void __launch_bounds__(256) tf_dsv41_kv_restore_dense(
++    const PackArgs a, const int* __restrict__ both) {
++    const int n = static_cast<int>(a.rows * a.k);
++    int mismatch = 0;
++    for (int j = static_cast<int>(threadIdx.x); j < n; j += static_cast<int>(blockDim.x))
++        mismatch |= both[j] != both[n + j];
++    if (!__syncthreads_or(mismatch)) return;
++    if (blockIdx.x == 0 && threadIdx.x < 2) a.lens[threadIdx.x] = n * static_cast<int>(a.row_bytes);
++    dense_copy(DenseArgs{a.sel, a.rows, a.k, a.table, a.pts, a.rslot, a.psh, a.base, a.row_bytes, a.world, a.send, a.tok});
++}
++
+ constexpr int kMaxWorld = 8;      // kv/split.zig max_world
+ constexpr int kPackThreads = 256; // entries a block; the launch's block size
+
+diff --git a/zig/kernels/cuda/roce_bulk.cu b/zig/kernels/cuda/roce_bulk.cu
+index d67aa14d8aef51e1705da00083d82d4a540d4751..455f190cfda156a8291c5e51c71a03ef077f3bc8 100644
+--- a/zig/kernels/cuda/roce_bulk.cu
++++ b/zig/kernels/cuda/roce_bulk.cu
+@@ -314,6 +314,61 @@ struct AllGatherOp {
+     }
+ };
+
++
++// Two ranks publish one identical pair of device lengths. The descriptor stride,
++// sequence count and ACK ring stay fixed, even for a completely empty owner.
++struct GatherPrefixes {
++    static constexpr uint32_t kMode = kModeBroadcast;
++    const uint8_t* in;
++    uint8_t* out;
++    int64_t shard;
++    int64_t local_bytes;
++    int64_t remote_bytes;
++    BulkRegion reg;
++    int64_t at;
++    int64_t stride;
++
++    __device__ __forceinline__ int64_t piece(int64_t end, int64_t off) const {
++        return end <= off ? 0 : (end - off < reg.slot_bytes ? end - off : reg.slot_bytes);
++    }
++
++    __device__ __forceinline__ void stage(int64_t pi, uint32_t slot, uint32_t peer_bytes[kMaxPeers]) const {
++        const int64_t off = pi * reg.slot_bytes;
++        const int64_t len = piece(local_bytes, off);
++        if (len) copy_u8<false>(send_slot(reg, slot, 0), in + off, len, at, stride);
++        peer_bytes[0] = static_cast<uint32_t>(len);
++    }
++
++    __device__ __forceinline__ void overlap(int64_t pi, uint32_t) const {
++        uint8_t* self_dst = out + static_cast<int64_t>(reg.rank) * shard;
++        const int64_t off = pi * reg.slot_bytes;
++        const int64_t len = piece(local_bytes, off);
++        if (len && self_dst != in) copy_u8<false>(self_dst + off, in + off, len, at, stride);
++    }
++
++    __device__ __forceinline__ void consume(int64_t pi, uint32_t slot) const {
++        const int64_t off = pi * reg.slot_bytes;
++        const int64_t len = piece(remote_bytes, off);
++        uint8_t* peer_dst = out + static_cast<int64_t>(1 - reg.rank) * shard;
++        if (len) copy_u8<true>(peer_dst + off, recv_slot(reg, slot, 0), len, at, stride);
++    }
++};
++
++extern "C" __global__ void __launch_bounds__(512) roce_bulk_prefixes_tp2(
++    const uint8_t* __restrict__ in, uint8_t* __restrict__ out, int64_t shard, const int* __restrict__ lens, BulkRegion reg) {
++    if (shard <= 0 || reg.slot_bytes <= 0 || !region_valid(reg)) return;
++    const int64_t a = lens[0];
++    const int64_t b = lens[1];
++    if (reg.world != 2 || a < 0 || b < 0 || a > shard || b > shard) {
++        if (blockIdx.x == 0 && threadIdx.x == 0) record_error(reg, 1u, 0u, static_cast<uint32_t>(reg.rank));
++        return;
++    }
++    const int64_t at = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
++    const GatherPrefixes op{in, out, shard, reg.rank ? b : a, reg.rank ? a : b, reg, at, stride};
++    run_pipelined(reg, (shard + reg.slot_bytes - 1) / reg.slot_bytes, op);
++}
++
+ struct ReduceScatterF32Op {
+     static constexpr uint32_t kMode = kModePersonalized;
+     const float* partial;
+diff --git a/zig/src/cuda/roce_bulk.zig b/zig/src/cuda/roce_bulk.zig
+index 3b24e435984782bba03bf2299fe1891c681d8400..d1ffe1bb631fb6553ab8325c6b8a2a5c753a0cdf 100644
+--- a/zig/src/cuda/roce_bulk.zig
++++ b/zig/src/cuda/roce_bulk.zig
+@@ -112,6 +112,7 @@ pub const BulkChannel = struct {
+     counters: memory.DeviceBuffer,
+     module: Module,
+     f_all_gather: Function,
++    f_prefixes: ?Function = null,
+     f_reduce_scatter: Function,
+     f_all_to_all: Function,
+     f_moe_combine_rs: Function,
+@@ -221,6 +222,15 @@ pub const BulkChannel = struct {
+                 resident = @min(resident, @as(usize, @intCast(sms)) * @max(per, 1));
+             };
+             ch.max_blocks = std.math.floorPowerOfTwo(u32, @intCast(@max(1, @min(resident, lay.max_blocks))));
++            // This optional entry point must accommodate the existing occupancy
++            // cap. It cannot lower the cap of any other bulk operation.
++            if (ch.world == 2) {
++                if (ch.module.function("roce_bulk_prefixes_tp2")) |fun| {
++                    const per = fun.occupancy(threads, 0) catch 0;
++                    if (per > 0 and @as(usize, @intCast(sms)) * @as(usize, @intCast(per)) >= ch.max_blocks)
++                        ch.f_prefixes = fun;
++                } else |_| {}
++            }
+         }
+         errdefer ch.closeHcas();
+         for (0..ch.n_hca) |h| try ch.openHca(io, ch.gpa, h, names[h][0..lens[h]], gids[h]);
+@@ -494,6 +504,15 @@ pub const BulkChannel = struct {
+         _ = try extent(&.{ ch.world, shard_bytes });
+         try ch.runWith(ch.f_all_gather, stream, shard_bytes, ch.layout.slot_bytes, .{ send, recv, @as(i64, @intCast(shard_bytes)) });
+     }
++    /// Both ranks know the same int32 pair of byte lengths before this launch.
++    pub fn gatherPrefixes(ch: *BulkChannel, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, stride: usize, lens: abi.DevicePtr) !void {
++        if (ch.world != 2 or lens == 0 or send == 0 or recv == 0 or stride == 0 or stride > std.math.maxInt(i32))
++            return error.InvalidSlot;
++        const f = ch.f_prefixes orelse return error.InvalidSlot;
++        _ = try extent(&.{ ch.world, stride });
++        try ch.runWith(f, stream, stride, ch.layout.slot_bytes, .{ send, recv, @as(i64, @intCast(stride)), lens });
++    }
++
+     /// Pipelined bulk row-sharded FP32 reduce-scatter summed in ascending rank order 0..W-1 (optional BF16 rounding).
+     pub fn reduceScatterF32(ch: *BulkChannel, stream: abi.Stream, partial: abi.DevicePtr, out: abi.DevicePtr, rows: usize, cols: usize, out_bf16: bool) !void {
+         if (rows == 0 or cols == 0) return;
+diff --git a/zig/src/fabric/tp/collective.zig b/zig/src/fabric/tp/collective.zig
+index 7990c836a4b8150cddb7f39b6c94e1f6841532bd..835e64c0f45cab7680115ac32c1a0ea1d29182f5 100644
+--- a/zig/src/fabric/tp/collective.zig
++++ b/zig/src/fabric/tp/collective.zig
+@@ -60,10 +60,23 @@ pub const Collective = struct {
+         var_fits: ?*const fn (ptr: *anyopaque, bytes: usize) bool = null,
+         /// Host: whether every rank's transport takes device lengths, agreed once per communicator. Null: false.
+         var_agreed: ?*const fn (ptr: *anyopaque) Error!bool = null,
++        /// Optional two-rank bulk path with identical byte lengths on both ranks.
++        prefixes_ready: ?*const fn (ptr: *anyopaque) bool = null,
++        gather_prefixes: ?*const fn (ptr: *anyopaque, send: DevicePtr, recv: DevicePtr, stride: usize, lens: DevicePtr, stream: Stream) Error!void = null,
+         /// Host: toggle copy-engine routing for eager two-rank mailbox scopes. Null: no-op.
+         set_copy_engine_scope: ?*const fn (ptr: *anyopaque, on: bool) void = null,
+     };
+
++    pub fn prefixesReady(c: Collective) bool {
++        const f = c.vtable.prefixes_ready orelse return false;
++        return c.vtable.gather_prefixes != null and c.world() == 2 and f(c.ptr);
++    }
++
++    pub fn gatherPrefixes(c: Collective, src: DevicePtr, dst: DevicePtr, stride: usize, lens: DevicePtr, stream: Stream) Error!void {
++        const f = c.vtable.gather_prefixes orelse return error.Unsupported;
++        return f(c.ptr, src, dst, stride, lens, stream);
++    }
++
+     pub fn kind(c: Collective) Kind {
+         return c.vtable.kind;
+     }
+diff --git a/zig/src/fabric/tp/hybrid.zig b/zig/src/fabric/tp/hybrid.zig
+index 54ca9ec87eb0b572d7070d3040dc158fd3a4fc7a..39e24479eed66e47d5e0f1573c3b6652328e05c1 100644
+--- a/zig/src/fabric/tp/hybrid.zig
++++ b/zig/src/fabric/tp/hybrid.zig
+@@ -100,6 +100,8 @@ pub const Hybrid = struct {
+             .all_gather_v = allGatherV,
+             .var_fits = varFits,
+             .var_agreed = varAgreed,
++            .prefixes_ready = if (kind == .roce) prefixesReady else null,
++            .gather_prefixes = if (kind == .roce) gatherPrefixes else null,
+             .set_copy_engine_scope = if (kind == .hybrid) setCopyEngineScope else null,
+         };
+     }
+@@ -161,6 +163,20 @@ pub const Hybrid = struct {
+         return allGather(ptr, s, r, stride, t, stream);
+     }
+
++    fn prefixesReady(ptr: *anyopaque) bool {
++        const h = self_(ptr);
++        const b = h.bulk orelse return false;
++        return h.small == .roce and h.var_agreed and h.chunked_bytes == 0 and h.max_bytes == 1 << 20 and
++            b.world == 2 and b.f_prefixes != null and h.bulkFits(4 * 512 * 584);
++    }
++
++    fn gatherPrefixes(ptr: *anyopaque, s: DevicePtr, r: DevicePtr, n: usize, lens: DevicePtr, stream: collective.Stream) Error!void {
++        const h = self_(ptr);
++        if (!prefixesReady(ptr) or !h.bulkFits(n)) return error.Unsupported;
++        // Prior collectives have already enqueued. Do not retry on another channel.
++        h.bulk.?.gatherPrefixes(stream, s, r, n, lens) catch return error.BackendFailed;
++    }
++
+     fn singleFits(h: *const Hybrid, n: usize) bool {
+         return switch (h.small) {
+             inline .roce, .roce_multi => |p| n > 0 and h.routed(n) and p.d != null,
+diff --git a/zig/src/fabric/tp/roce_bulk_route_test.zig b/zig/src/fabric/tp/roce_bulk_route_test.zig
+index 4abe0be571528fffcd688a4ff825000a84a84525..ebf9ed8bfa76e552b5d73720ac1acf3da93f5a8d 100644
+--- a/zig/src/fabric/tp/roce_bulk_route_test.zig
++++ b/zig/src/fabric/tp/roce_bulk_route_test.zig
+@@ -24,6 +24,7 @@ const Seen = struct {
+     var small_launches: usize = 0;
+     var bulk_launches: usize = 0;
+     var last_bulk_bytes: i64 = 0;
++    var prefix_lens: u64 = 0;
+     var nccl_gathers: usize = 0;
+     var nccl_aborts: usize = 0;
+
+@@ -31,6 +32,7 @@ const Seen = struct {
+         small_launches = 0;
+         bulk_launches = 0;
+         last_bulk_bytes = 0;
++        prefix_lens = 0;
+         nccl_gathers = 0;
+         nccl_aborts = 0;
+     }
+@@ -68,6 +70,14 @@ const Seen = struct {
+             small_launches += 1;
+             return cuda.abi.success;
+         }
++        if (tag == 0x207) {
++            bulk_launches += 1;
++            last_bulk_bytes = @as(*align(1) const i64, @ptrCast(args.?[2].?)).*;
++            prefix_lens = @as(*align(1) const u64, @ptrCast(args.?[3].?)).*;
++            const reg = @as(*align(1) const BulkRegion, @ptrCast(args.?[4].?)).*;
++            if (reg.stripes != 2 or reg.world != 2 or reg.slot_bytes <= 0) return 1;
++            return cuda.abi.success;
++        }
+         if (tag == bulk_fn) {
+             bulk_launches += 1;
+             last_bulk_bytes = @as(*align(1) const i64, @ptrCast(args.?[2].?)).*;
+@@ -165,6 +175,27 @@ test "hybrid bulk route: <= max_bytes takes small RoCE, > max_bytes takes BulkCh
+     try t.expectEqual(@as(usize, 0), Seen.nccl_gathers);
+     try route_on.iface().check();
+
++    // Optional fixed-stride, variable-payload path. No ordinary routing changes.
++    Seen.reset();
++    var trial = route_on;
++    try t.expect(!trial.iface().prefixesReady());
++    trial.var_agreed = true;
++    try t.expect(!trial.iface().prefixesReady());
++    bulk2.f_prefixes = .{ .d = &d, .handle = @ptrFromInt(0x207) };
++    try t.expect(trial.iface().prefixesReady());
++    const kv_stride = 64 * 512 * 584;
++    try trial.iface().gatherPrefixes(0x1000, 0x2000, kv_stride, 0x3000, null);
++    try t.expectEqual(@as(usize, 1), Seen.bulk_launches);
++    try t.expectEqual(@as(i64, kv_stride), Seen.last_bulk_bytes);
++    try t.expectEqual(@as(u64, 0x3000), Seen.prefix_lens);
++    try t.expectError(error.Unsupported, trial.iface().gatherPrefixes(0x1000, 0x2000, 512 * 584, 0x3000, null));
++    try t.expectError(error.BackendFailed, trial.iface().gatherPrefixes(0x1000, 0x2000, kv_stride, 0, null));
++    trial.chunked_bytes = kv_stride;
++    try t.expect(!trial.iface().prefixesReady());
++    try t.expectEqual(@as(usize, 0), Seen.nccl_gathers);
++    try t.expectEqual(@as(usize, 0), Seen.small_launches);
++    bulk2.f_prefixes = null;
++
+     // 3. Mismatched world/rank on bulk falls back cleanly to NCCL.
+     Seen.reset();
+     bulk2.world = 4;
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index 55841af78c96792f6cc352b5bda43c463dfa1446..3b6882bd2c1620f0d583d7f597f67e01d7e67790 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -210,6 +210,7 @@ pub fn pricing(gpa: Allocator, io: std.Io, m: *model.Model, dir: []const u8, con
+         .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)),
+         .ds_head2_max_rows = try @import("sys").environment.read(u32, "TF_DSV41_DS_HEAD2_MAX_ROWS", 16),
+         .engram_x8_tp = try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_X8_TP", false),
++        .kv_bulk_prefix = try @import("sys").environment.read(bool, "TF_DSV41_KV_BULK_PREFIX", false),
+         .lin2_rot = try @import("sys").environment.read(bool, "TF_DSV41_LIN2_ROT", false),
+     };
+     var cal = try calib_env.load(gpa, io, knobs, want, 64);
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index d2e03a83438a5ce8116555e977d87f164fcd642e..063ede30e755aff9c171b4c328524cdc651b364f 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -53,6 +53,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     note(f.topk_keys_wide, 1024, 0, 1);
+     inline for (.{ "swiglu", "add", "add_bf16", "kv_dense", "kv_gather" }) |name| note(@field(f, name), 256, 0, 1);
+     if (f.kv_pack) |fun| note(fun, 256, 0, 1);
++    if (f.kv_restore_dense) |fun| note(fun, 256, 0, 1);
+     if (f.kv_dedup) |row| for (row) |fun| {
+         note(fun, 256, 0, 1);
+     };
+diff --git a/zig/src/families/deepseek_v41/cuda_kv.zig b/zig/src/families/deepseek_v41/cuda_kv.zig
+index f907d9f193dc861ca7f369e7eb0a22f8a9aedc54..4a3f5effd82cd451ae3f138c76a3b3460a674f71 100644
+--- a/zig/src/families/deepseek_v41/cuda_kv.zig
++++ b/zig/src/families/deepseek_v41/cuda_kv.zig
+@@ -250,6 +250,10 @@ pub const Kv = struct {
+             k.x = try kv.split.Exchange.init(comm, k.ops.kernels(), try kv.split.compactMode());
+             if ((try kv.split.dedupOn())) try k.initDedup(d, cfg.index_topk);
+             if (k.x.compact != .off) try k.initAgree(d, cfg.index_topk);
++            if (try @import("sys").environment.read(bool, "TF_DSV41_KV_BULK_PREFIX", false)) {
++                if (runner.kernels.ops.kv_restore_dense == null or cfg.index_topk != 512) return error.SplitKvBulkPrefixUnsupported;
++                try k.x.enableBulkPrefix();
++            }
+             if ((try kv.split.historyOn())) {
+                 if (runner.kernels.ops.kv_hist == null) {
+                     if (!quiet) std.log.err("[tensorfold] TF_DSV41_KV_SPLIT_HISTORY=1: the kvsplit fatbin has no history kernels (rebuild it)", .{});
+@@ -584,7 +588,7 @@ const Ops = struct {
+     r: *run.Runner,
+
+     fn kernels(o: *Ops) kv.split.Kernels {
+-        return .{ .ptr = o, .vtable = &.{ .dense = dense, .gather = gather, .pack = pack, .dedup = dedup, .history = history, .history_tok = historyTok } };
++        return .{ .ptr = o, .vtable = &.{ .dense = dense, .gather = gather, .pack = pack, .dedup = dedup, .restore_dense = restoreDense, .history = history, .history_tok = historyTok } };
+     }
+
+     fn self(ptr: *anyopaque) *Ops {
+@@ -601,6 +605,11 @@ const Ops = struct {
+         try r.kernels.others(r.stream).kvGather(base, row_bytes, phys, n, send);
+     }
+
++    fn restoreDense(ptr: *anyopaque, a: kv.split.PackArgs, both: u64, _: tp.collective.Stream) anyerror!void {
++        const r = self(ptr).r;
++        try r.kernels.others(r.stream).kvRestoreDense(.{ .sel = a.sel, .rows = a.rows, .k = a.k, .table = a.table, .pts = a.pts, .rslot = a.rslot, .psh = a.psh, .rank = a.rank, .base = a.base, .row_bytes = a.row_bytes, .world = a.world, .send = a.send, .tok = a.tok, .lens = a.lens }, both);
++    }
++
+     fn pack(ptr: *anyopaque, a: kv.split.PackArgs, _: tp.collective.Stream) anyerror!void {
+         const r = self(ptr).r;
+         try r.kernels.others(r.stream).kvPack(.{ .sel = a.sel, .rows = a.rows, .k = a.k, .table = a.table, .pts = a.pts, .rslot = a.rslot, .psh = a.psh, .rank = a.rank, .base = a.base, .row_bytes = a.row_bytes, .world = a.world, .send = a.send, .tok = a.tok, .lens = a.lens });
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index cf1d14d867672e410ebf82586c17b24a092fa335..724725431b350029d05becfbb0c06b427c2c747d 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -19,6 +19,7 @@ pub const Shape = struct {
+     id: u64 = 0,
+     ds_head2_max_rows: u32 = 16,
+     engram_x8_tp: bool = false,
++    kv_bulk_prefix: bool = false,
+     lin2_rot: bool = false,
+ };
+
+@@ -148,6 +149,7 @@ pub fn pickOf(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, engine:
+         if (m.shape.world != want.world or m.shape.slots < want.slots or m.shape.dspark != want.dspark or m.shape.id != want.id) continue;
+         if (m.shape.ds_head2_max_rows != want.ds_head2_max_rows or m.shape.lin2_rot != want.lin2_rot) continue;
+         if (m.shape.engram_x8_tp != want.engram_x8_tp) continue;
++        if (m.shape.kv_bulk_prefix != want.kv_bulk_prefix) continue;
+         // a usable table (calib.load's rule) before it can win
+         var c = Costs.parseJson(gpa, bytes) catch continue;
+         c.deinit(gpa);
+@@ -176,6 +178,7 @@ pub fn zigName(buf: []u8, want: Shape) ![]const u8 {
+     if (want.ds_head2_max_rows != 16 or want.lin2_rot)
+         try w.print(" ds_head2_max_rows={d} lin2_rot={d}", .{ want.ds_head2_max_rows, @intFromBool(want.lin2_rot) });
+     if (want.engram_x8_tp) try w.writeAll(" engram_x8_tp=1");
++    if (want.kv_bulk_prefix) try w.writeAll(" kv_bulk_prefix=1");
+     var h: [32]u8 = undefined;
+     std.crypto.hash.sha2.Sha256.hash(w.buffered(), &h, .{});
+     return std.fmt.bufPrint(buf, "calib-zig-{x}.json", .{h[0..8]});
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 4543ad554017a1eb84d433ebd7b17867f6bc5418..e4935528bd59b1ec47213b4eb4984575f62e621f 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 152, 77, 39, 60 }, counts);
++    try t.expectEqual([4]usize{ 153, 77, 39, 60 }, counts);
+     for ([_][]const u8{ "0", "1", "2", " 2 " }) |raw| try check("TF_DSV41_PF_QK", raw, true);
+     for ([_][]const u8{ "3", "-1", "qk" }) |raw| try check("TF_DSV41_PF_QK", raw, false);
+     try t.expectEqual(e.Kind.flag, e.rule("TF_DSV41_SESSION_ASYNC").kind);
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index de6f8629e9b692ea1b4ab49b3b57f567854c7700..a3528cce2276cd019b54f763bda771a0a05c68d5 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -67,6 +67,7 @@ pub const Functions = struct {
+     /// pointwise.cu's prompt_logprobs scorer over gathered [world][rows][stride] fp32 logits; null in an older fatbin
+     logprob_rows: ?cuda.Function = null,
+     kv_dense: cuda.Function,
++    kv_restore_dense: ?cuda.Function = null,
+     /// kvsplit's compact pack (TF_DSV41_KV_SPLIT_COMPACT); null in a fatbin built before it
+     kv_pack: ?cuda.Function = null,
+     /// kvsplit's dedup steps (TF_DSV41_KV_SPLIT_DEDUP: mark, flags, pack, tok); null in a fatbin built before them
+@@ -160,6 +161,7 @@ pub const Functions = struct {
+         f.add_bf16 = try m_pw.function("_ZN15dsv41_pointwise15add_bf16_kernelEPKfS1_P13__nv_bfloat16x");
+         f.logprob_rows = m_pw.function("dsv41_logprob_rows_f32") catch null;
+         f.kv_dense = try m_kv.function("_ZN13dsv41_kvsplit12dense_kernelENS_9DenseArgsE");
++        f.kv_restore_dense = m_kv.function("tf_dsv41_kv_restore_dense") catch null;
+         f.kv_gather = try m_kv.function("_ZN13dsv41_kvsplit13gather_kernelEPKhjPKjjPh");
+         f.kv_pack = m_kv.function("_ZN13dsv41_kvsplit11pack_kernelENS_8PackArgsE") catch null;
+         f.kv_dedup = kvsplit.dedupFns(m_kv) catch null;
+@@ -533,6 +535,16 @@ pub const Ops = struct {
+         try o.go(o.f.kv_dense, .{ kvsplit.grid(words), 1, 1 }, 256, 0, null, &args);
+     }
+
++    pub fn kvRestoreDense(o: Ops, a: kvsplit.PackArgs, both: u64) !void {
++        const f = o.f.kv_restore_dense orelse return error.Unsupported;
++        if (both == 0 or a.rows < 4 or a.rows > 64 or a.k != 512 or a.row_bytes != 584 or
++            a.world != 2 or a.rank > 1 or a.psh > 30 or a.rslot == 0 or a.lens == 0) return error.Shape;
++        var args: cuda.Args = .{};
++        args.add(a);
++        args.add(both);
++        try o.go(f, .{ @min(a.rows, 32), 1, 1 }, 256, 0, null, &args);
++    }
++
+     /// kvsplit pack (compact): this rank's owned selected rows first, lens[W] each owner's bytes; block 256.
+     pub fn kvPack(o: Ops, a: kvsplit.PackArgs) !void {
+         const f = o.f.kv_pack orelse return error.Unsupported;
+diff --git a/zig/src/families/deepseek_v41/kv/split.zig b/zig/src/families/deepseek_v41/kv/split.zig
+index 8d50bbf6ddeca972ee7b63462175fb5ad6a8ebb3..72ba2cfa74a3ba173d1115ab6652b642b818a2ba 100644
+--- a/zig/src/families/deepseek_v41/kv/split.zig
++++ b/zig/src/families/deepseek_v41/kv/split.zig
+@@ -171,6 +171,7 @@ pub const Kernels = struct {
+         gather: *const fn (ptr: *anyopaque, base: u64, row_bytes: u32, phys: u64, n: u32, send: u64, stream: Stream) anyerror!void,
+         /// The deduplicated pack (kvsplit.cu dedup_*: four launches); null: a Kernels without it (packs without dedup).
+         dedup: ?*const fn (ptr: *anyopaque, a: DedupArgs, stream: Stream) anyerror!void = null,
++        restore_dense: ?*const fn (ptr: *anyopaque, a: PackArgs, both: DevicePtr, stream: Stream) anyerror!void = null,
+         /// The history union's gather and tokens (kvsplit.cu hist_*: two launches); null: unions plan on the host.
+         history: ?*const fn (ptr: *anyopaque, a: HistArgs, stream: Stream) anyerror!void = null,
+         /// History token remap only (kvsplit.cu hist_tok_kernel): reuses recv already gathered for the same source.
+@@ -468,6 +469,7 @@ pub const Exchange = struct {
+     dedup: ?Dedup = null,
+     /// The gathered selections (null: the caller gives every rank the same selection, as the host tests do)
+     agree: ?Agree = null,
++    bulk_prefix: bool = false,
+
+     /// An exchange under `mode`; every rank calls it alike outside graphs (`on` asks the communicator once).
+     pub fn init(comm: tp.Collective, kernels: Kernels, mode: Compact) !Exchange {
+@@ -475,12 +477,39 @@ pub const Exchange = struct {
+     }
+
+     /// Whether a dense exchange of `nbytes`-byte shards (R x K x row bytes) goes packed: the same answer on every rank.
++    /// Check before capture on every rank. No optional fallback may change the
++    /// sequence of collectives once a window starts.
++    pub fn enableBulkPrefix(x: *Exchange) !void {
++        if (x.compact != .on or !x.var_ok or !x.comm.prefixesReady() or x.dedup == null or
++            x.agree == null or x.kernels.vtable.restore_dense == null or x.kernels.vtable.dedup == null)
++            return error.SplitKvBulkPrefixUnsupported;
++        x.bulk_prefix = true;
++    }
++
++    pub fn bulkWindow(x: Exchange, a: PackArgs) bool {
++        if (!x.bulk_prefix or a.world != 2 or a.rows < 4 or a.rows > 64 or a.k != 512 or a.row_bytes != 584 or
++            a.rslot == 0 or a.lens == 0 or (a.psh != 7 and a.psh != 8)) return false;
++        return x.agree.?.covers(a) and x.dedup.?.covers(a);
++    }
++
+     pub fn packs(x: Exchange, nbytes: u64) bool {
+         return x.compact == .force or (x.compact == .on and x.var_ok and x.comm.varFits(@intCast(nbytes)));
+     }
+
+     /// The window's exchange as the knob says: densePacked where `packs`, else dense (a.lens unused then).
+     pub fn window(x: Exchange, a: PackArgs, recv: DevicePtr, stream: Stream) !void {
++        if (x.bulkWindow(a)) {
++            const n = @as(usize, a.rows) * a.k;
++            const both = x.agree.?.buf;
++            try x.comm.allGather(a.sel, both, 4 * n, .u8, stream);
++            var canonical = a;
++            canonical.sel = both;
++            try x.kernels.vtable.dedup.?(x.kernels.ptr, x.dedup.?.args(canonical), stream);
++            // An actual disagreement restores each rank's own dense selection
++            // and both full lengths. Never reinterpret rank 1's selection.
++            try x.kernels.vtable.restore_dense.?(x.kernels.ptr, a, both, stream);
++            return x.comm.gatherPrefixes(a.send, recv, n * a.row_bytes, a.lens, stream);
++        }
+         if (x.packs(@as(u64, a.rows) * a.k * a.row_bytes)) {
+             var p = a;
+             if (x.agree) |g| {
+diff --git a/zig/src/families/deepseek_v41/kv/split_test.zig b/zig/src/families/deepseek_v41/kv/split_test.zig
+index abe0c7d6392f2abd684773ec792509955b529ac0..f5b379fc51c8acd04dcac33050e50f790bfb9ee6 100644
+--- a/zig/src/families/deepseek_v41/kv/split_test.zig
++++ b/zig/src/families/deepseek_v41/kv/split_test.zig
+@@ -470,3 +470,144 @@ test "TF_DSV41_KV_SPLIT_COMPACT values" {
+     try testing.expectEqual(split.Compact.force, try split.parseCompact("force"));
+     try testing.expectError(error.InvalidEnvironment, split.parseCompact("2"));
+ }
++
++const PrefixPairTest = struct {
++    const c = tp.collective;
++    original: tp.Collective,
++    lists: usize = 0,
++    prefixes: usize = 0,
++    fn self(p: *anyopaque) *@This() {
++        return @ptrCast(@alignCast(p));
++    }
++    fn ready(_: *anyopaque) bool {
++        return true;
++    }
++    fn world(_: *anyopaque) u32 {
++        return 2;
++    }
++    fn exchange(p: *anyopaque, s: u64, r: u64, count: usize, t: c.DType, stream: c.Stream) c.Error!void {
++        const b = self(p);
++        if (b.lists != b.prefixes or t != .u8) return error.Invalid;
++        b.lists += 1;
++        return b.original.allGather(s, r, count, t, stream);
++    }
++    fn gather(p: *anyopaque, s: u64, r: u64, stride: usize, lens: u64, stream: c.Stream) c.Error!void {
++        const b = self(p);
++        if (b.lists != b.prefixes + 1) return error.Invalid;
++        b.prefixes += 1;
++        return b.original.allGatherV(s, r, stride, lens, .u8, stream);
++    }
++    fn restore(p: *anyopaque, a: split.PackArgs, both: u64, stream: c.Stream) anyerror!void {
++        const entries = @as(usize, a.k) * a.rows;
++        const ids: [*]const i32 = @ptrFromInt(both);
++        const hk: *split.HostKernels = @ptrCast(@alignCast(p));
++        if (std.mem.eql(i32, ids[0..entries], ids[entries..][0..entries])) return;
++        const lens: [*]i32 = @ptrFromInt(a.lens);
++        lens[0] = @intCast(entries * a.row_bytes);
++        lens[1] = lens[0];
++        return hk.kernels().vtable.dense(p, a.dense(), stream);
++    }
++    fn participant(comm: tp.Collective, me: u32, _: *const u32) anyerror!void {
++        var hook = PrefixPairTest{ .original = comm };
++        var vt = comm.vtable.*;
++        vt.world = world;
++        vt.all_gather = exchange;
++        vt.prefixes_ready = ready;
++        vt.gather_prefixes = gather;
++        var hk = split.HostKernels{};
++        var kt = hk.kernels().vtable.*;
++        kt.restore_dense = restore;
++        var x = try split.Exchange.init(comm, .{ .ptr = &hk, .vtable = &kt }, .on);
++        try testing.expectError(error.SplitKvBulkPrefixUnsupported, x.enableBulkPrefix());
++        x.comm = .{ .ptr = &hook, .vtable = &vt };
++        const cols = 512;
++        const bytes = 584;
++        const slots = 4;
++        const pages = 8;
++        var table: [slots * pages]i32 = undefined;
++        for (&table, 0..) |*z, i| z.* = @intCast((i * 7 + me) % table.len);
++        for ([_]u32{ 7, 8 }) |shift| for ([_]u32{ 4, 6, 12, 16, 24, 32, 40, 48, 64 }) |rows| {
++            var arena = std.heap.ArenaAllocator.init(testing.allocator);
++            defer arena.deinit();
++            const a = arena.allocator();
++            const n = cols * rows;
++            const span = @as(usize, pages) << @intCast(shift);
++            const map_n = span * slots;
++            const raw = try a.alloc(u8, map_n * bytes);
++            for (raw, 0..) |*b, i| b.* = @truncate((i *% 17) ^ (i >> 9) ^ (i >> 13) ^ (me * 53));
++            const send = try a.alloc(u8, n * bytes);
++            const recv = try a.alloc(u8, 2 * n * bytes);
++            const control = try a.alloc(u8, 2 * n * bytes);
++            const map = try a.alloc(i32, map_n);
++            @memset(map, std.math.maxInt(i32));
++            const sel = try a.alloc(i32, n);
++            const both = try a.alloc(i32, 2 * n);
++            const slot = try a.alloc(i32, rows);
++            for (slot, 0..) |*s, i| s.* = @intCast((i / 2) % slots);
++            var lens: [2]i32 = undefined;
++            const tok = try a.alloc(i32, n);
++            const ref = try a.alloc(i32, n);
++            x.agree = .{ .buf = @intFromPtr(both.ptr), .entries = n };
++            x.dedup = .{ .map = @intFromPtr(map.ptr), .map_rows = map_n, .first = @intFromPtr((try a.alloc(i32, n)).ptr), .place = @intFromPtr((try a.alloc(i32, n)).ptr), .bcnt = @intFromPtr((try a.alloc(u32, (n + 255) / 256 * split.max_world)).ptr), .entries = n, .slots = slots };
++            try x.enableBulkPrefix();
++            const q = split.PackArgs{ .sel = @intFromPtr(sel.ptr), .rows = rows, .k = cols, .table = @intFromPtr(&table), .pts = pages, .rslot = @intFromPtr(slot.ptr), .psh = shift, .rank = me, .base = @intFromPtr(raw.ptr), .row_bytes = bytes, .world = 2, .send = @intFromPtr(send.ptr), .tok = @intFromPtr(tok.ptr), .lens = @intFromPtr(&lens) };
++            try testing.expect(x.bulkWindow(q));
++            var bad = q;
++            bad.rows = 3;
++            try testing.expect(!x.bulkWindow(bad));
++            bad = q;
++            bad.rslot = 0;
++            try testing.expect(!x.bulkWindow(bad));
++            bad = q;
++            bad.k = 511;
++            try testing.expect(!x.bulkWindow(bad));
++            bad = q;
++            bad.pts += 1;
++            try testing.expect(!x.bulkWindow(bad));
++            bad = q;
++            bad.rows = 65;
++            try testing.expect(!x.bulkWindow(bad));
++            for (0..6) |case| {
++                for (sel, 0..) |*z, i| z.* = switch (case) {
++                    0 => -1,
++                    1 => @intCast(i % 127),
++                    2 => @intCast((i % 17) + (@as(usize, 1) << @intCast(shift))),
++                    else => if (i % 7 == 3) -1 else @intCast((i * 31 + i / cols * 27) % span),
++                };
++                if (me == 1 and case == 4) sel[n - 1] = if (sel[n - 1] < 0) 1 else -1;
++                if (me == 1 and case == 5) sel[0] = @intCast(span - 1);
++                var d = q.dense();
++                d.tok = @intFromPtr(ref.ptr);
++                var original = x;
++                original.comm = comm;
++                try original.dense(d, @intFromPtr(control.ptr), null);
++                @memset(recv, 0xA7);
++                try x.window(q, @intFromPtr(recv.ptr), null);
++                if (case >= 4) {
++                    try testing.expectEqualSlices(i32, ref, tok);
++                    try testing.expectEqualSlices(u8, control, recv);
++                } else {
++                    try testing.expect(lens[0] + lens[1] <= n * bytes);
++                    if (case < 3) try testing.expect(lens[if (case == 2) 0 else 1] == 0);
++                    for (tok, ref) |actual, want| {
++                        if (want < 0) {
++                            try testing.expectEqual(want, actual);
++                            continue;
++                        }
++                        const got = @as(usize, @intCast(actual)) * bytes;
++                        const at = @as(usize, @intCast(want)) * bytes;
++                        try testing.expect(std.mem.eql(u8, recv[got..][0..bytes], control[at..][0..bytes]));
++                    }
++                }
++                for (map) |v| try testing.expectEqual(std.math.maxInt(i32), v);
++            }
++        };
++        try testing.expectEqual(@as(usize, 108), hook.prefixes);
++        try testing.expectEqual(hook.prefixes, hook.lists);
++    }
++};
++
++test "bulk prefix: two ranks, aliases, empty owners, divergent IDs and dense fallback" {
++    const tag: u32 = 1;
++    try tp.host.run(2, &tag, PrefixPairTest.participant);
++}
+diff --git a/zig/src/families/deepseek_v41/mhc_split.zig b/zig/src/families/deepseek_v41/mhc_split.zig
+index 2ff33f23365b787b0af1a570411d1f8f7cd4ff42..156636a76f46a56d6a264fabdde39bfd154f719e 100644
+--- a/zig/src/families/deepseek_v41/mhc_split.zig
++++ b/zig/src/families/deepseek_v41/mhc_split.zig
+@@ -52,6 +52,15 @@ fn foldValue(base: ?[32]u8, flag: []const u8, tag: []const u8) ?[32]u8 {
+     return out;
+ }
+
++const bulk_fields = .{
++    "TF_DSV41_KV_SPLIT",         "TF_DSV41_KV_MIRROR",          "TF_DSV41_POOL_TOKENS",
++    "TF_DSV41_KV_SPLIT_COMPACT", "TF_DSV41_KV_SPLIT_DEDUP",     "TF_DSV41_KV_SPLIT_EARLY",
++    "TF_DSV41_KV_SPLIT_HISTORY", "TF_DSV41_KV_SPLIT_UNION_MIB", "TF_DSV41_CONTEXT",
++    "TF_DSV41_GRAPH_BUCKET",     "TF_DSV41_GRAPH_BUCKET_GROW",  "TF_DSV41_GRAPH_ROWS_MAX",
++    "TF_DSV41_ROWS_CAP",         "TF_DSV41_SLOTS",              "TF_DSV41_GRAPHS",
++    "TF_DSV41_GRAPHS_MAX",       "TF_DSV41_INDEX_BUDGET_MIB",
++};
++
+ /// Preserve the existing TP bootstrap digest when optional prefill settings are disabled.
+ pub fn combineAgreement(base: ?[32]u8, get: Get) ?[32]u8 {
+     var flags = foldFlag(base, name, get("TF_DSV41_MHC_PF_SPLIT"));
+@@ -60,6 +69,17 @@ pub fn combineAgreement(base: ?[32]u8, get: Get) ?[32]u8 {
+     flags = foldFlag(flags, short_join_name, get("TF_DSV41_SHORT_JOIN"));
+     flags = foldFlag(flags, "TF_DSV41_ENGRAM_OWN_PF", get("TF_DSV41_ENGRAM_OWN_PF"));
+     flags = foldFlag(flags, "TF_DSV41_ENGRAM_X8_TP", get("TF_DSV41_ENGRAM_X8_TP"));
++    flags = foldFlag(flags, "TF_DSV41_KV_BULK_PREFIX", get("TF_DSV41_KV_BULK_PREFIX"));
++    const prefix = "TF_DSV41_KV_BULK_PREFIX";
++    const bulk = @import("sys").environment.value(bool, "TF_DSV41_KV_BULK_PREFIX", get("TF_DSV41_KV_BULK_PREFIX"), false) catch return foldValue(flags, prefix, "invalid");
++    if (bulk) {
++        // Bucket rounding can put the two ranks on opposite sides of the
++        // mirror even when the valid ID lists agree. Compare every input
++        // before any optional prefix collective or graph capture.
++        inline for (bulk_fields) |key| {
++            if (get(key)) |v| flags = foldValue(flags, key, std.mem.trim(u8, v, " \t\r\n"));
++        }
++    }
+     const cq = @import("cqsp64.zig");
+     const setting = cq.Settings.parse(get) catch return foldValue(flags, "TF_DSV41_ENC_CQSP64", "invalid");
+     if (setting.stage != .off) {
+@@ -173,3 +193,29 @@ pub fn glueCut(world: usize, n: i64, h0: i64) error{BadGlue}!Cut {
+     if (world != 2 or !c.valid() or n < min_rows or c.big() < ced.ring) return error.BadGlue;
+     return c;
+ }
++
++test "TP agreement gates every bulk prefix geometry input on the opt-in" {
++    const Mock = struct {
++        var key: []const u8 = undefined;
++        var raw: ?[]const u8 = null;
++        var active = false;
++        fn get(field: []const u8) ?[]const u8 {
++            if (std.mem.eql(u8, field, "TF_DSV41_KV_BULK_PREFIX")) return if (active) "1" else null;
++            return if (std.mem.eql(u8, key, field)) raw else null;
++        }
++        fn digest(val: ?[]const u8) ?[32]u8 {
++            raw = val;
++            return combineAgreement(null, &get);
++        }
++    };
++    inline for (bulk_fields) |field| {
++        Mock.key = field;
++        Mock.active = false;
++        try std.testing.expectEqual(null, Mock.digest("2048"));
++        Mock.active = true;
++        const absent = Mock.digest(null).?;
++        const small = Mock.digest("2048").?;
++        try std.testing.expect(!std.meta.eql(absent, small));
++        try std.testing.expect(!std.meta.eql(small, Mock.digest("6144").?));
++    }
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 2a69c0cac4bc14f57f77152224f1ed32144a84aa..8bd096bc7853602989b2415ac867b6577590d8d2 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -77,6 +77,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_DEDUP", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_OWN_PF", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_X8_TP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_KV_BULK_PREFIX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_X8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (engram.wkv also held in 8 bits, every weight and every output byte unchanged, for windows of 2-16 rows; default 0)" },
+     .{ .name = "TF_DSV41_IX_WP_KERNEL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (the search's head weights by our own kernel for 2-12 rows where cuBLASLt sums in one chain, cuBLASLt elsewhere; default 0)" },
+     .{ .name = "TF_DSV41_KV_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
