@@ -52,26 +52,31 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return subprocess.run(["bash", "start.sh"], env=env, cwd=self.root, capture_output=True,
                               text=True, timeout=15)
 
-    def test_wave_trials_are_identical_on_both_ranks(self):
-        trials = dict(ATTN_SECTORS="7", DS_HEAD2_WIDE3="1", ENGRAM_OWNER_A2A="1", X3LD_T8="1")
-        for overrides in ({}, trials, {key: "0" for key in trials}):
-            with self.subTest(overrides=overrides):
-                result = self.launch(WORKER="test-peer", PROFILE="quality", **overrides)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
-                self.assertEqual(len(commands), 2)
-                for cmd in commands:
-                    for key in trials:
-                        prefix = f"TF_DSV41_{key}="
-                        value = overrides.get(key, "0")
-                        self.assertEqual([x for x in cmd if x.startswith(prefix)],
-                                         [] if value == "0" else [prefix + value])
-                    for setting in ("PF_QK=2", "LIN3=1", "X3LD_EPI=1", "X3LD_ISSUE=1"):
-                        self.assertEqual(cmd.count("TF_DSV41_" + setting), 1)
+    def test_wave_defaults_and_rollbacks_on_both_ranks(self):
+        for profile in ("quality", "rb-quality", "turbo", "sprint", "balanced", "strict"):
+            wide = profile in ("quality", "rb-quality")
+            epi = profile != "rb-quality"
+            for rollback in (False, True):
+                with self.subTest(profile=profile, rollback=rollback):
+                    overrides = dict(DS_HEAD2_WIDE3="0", X3LD_T8="0") if rollback else {}
+                    result = self.launch(WORKER="test-peer", PROFILE=profile, **overrides)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
+                    self.assertEqual(len(commands), 2)
+                    expected = dict(DS_HEAD2_WIDE3=wide and not rollback, X3LD_T8=epi and not rollback,
+                                    X3LD_ISSUE=epi, LIN3=True)
+                    for cmd in commands:
+                        for key, enabled in expected.items():
+                            prefix = f"TF_DSV41_{key}="
+                            self.assertEqual([x for x in cmd if x.startswith(prefix)],
+                                             [prefix + "1"] if enabled else [])
+                        self.assertEqual(cmd.count("TF_DSV41_PF_QK=2"), 1)
+                        self.assertEqual(cmd.count(f"TF_DSV41_X3LD_EPI={int(epi)}"), 1)
+                        self.assertEqual(cmd.count(f"TF_DSV41_DS_HEAD2_MAX_ROWS={40 if wide else 16}"), 1)
 
     def test_wave_validation_precedes_worker_setup(self):
         for overrides, key in ((dict(X3LD_T8="1", X3LD_ISSUE="0"), "X3LD_T8"),
-                               (dict(ATTN_SECTORS="8"), "ATTN_SECTORS"),
+                               (dict(DS_HEAD2_WIDE3="1", DS_HEAD2="0"), "DS_HEAD2_WIDE3"),
                                (dict(EXTRA_TF_ENV="TF_DSV41_LIN3=0"), "LIN3")):
             with self.subTest(overrides=overrides):
                 result = self.launch(**overrides)

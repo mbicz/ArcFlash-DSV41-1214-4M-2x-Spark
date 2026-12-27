@@ -1,8 +1,8 @@
-# Patch Inventory (`zig/patches-upstream/0001..0270`)
+# Patch Inventory (`zig/patches-upstream/0001..0268`)
 
-All **270 patches** apply in order using `git apply --index` on [ashhart/TensorFold](https://github.com/ashhart/TensorFold) at `1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`. The first 259 retain the release patch contents byte for byte. Release numbers `0253..0260` now map to `0252..0259`. The first 251 numbers stay unchanged. The pruned base tree is `86123641e9bd6bc4ca08bfebcce8f27a8d62be1e`.
+All **268 patches** apply in order using `git apply --index` on [ashhart/TensorFold](https://github.com/ashhart/TensorFold) at `1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`. The first 259 retain the corresponding `v1.3.0` patch contents byte for byte. Release numbers `0253..0260` now map to `0252..0259`. The first 251 numbers stay unchanged. The pruned base tree is `86123641e9bd6bc4ca08bfebcce8f27a8d62be1e`.
 
-The complete series produces Git tree `413f56a8de41c23cf55ce8c5ecf26aae948611d5` (`git write-tree`). Patches `0260..0266` supply the seven preset changes. Patches `0267..0270` add four experiments disabled in every preset. See [Wave 2 controls and comparisons](#wave-2-controls-and-comparisons).
+The complete series produces Git tree `a4a0084af422b6ca3a3c39c1e00be1ccea8fe671` (`git write-tree`). Patches `0260..0268` add [nine preset controls](#preset-controls-and-overrides). The default `image_hash()` is `aeea648e1a42`.
 
 ---
 
@@ -165,10 +165,8 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 | `0264-dsv41-kv-bulk-prefix.patch` | ArcFlash | `v1.4.0` | `KV_BULK_PREFIX`. Exchange only the valid split-KV prefixes over bulk RoCE. Both ranks check geometry before enabling the collective. |
 | `0265-dsv41-lin3.patch` | ArcFlash | `v1.4.0` | `LIN3`. Reuse decoded dense weights across three 16-row tiles on eligible LIN2 paths. |
 | `0266-dsv41-x3ld-issue.patch` | ArcFlash | `v1.4.0` | `X3LD_ISSUE`. Use predicated issue on the fused X3LD decode path. |
-| `0267-dsv41-attn-sectors.patch` | ArcFlash | `v1.4.0` | `ATTN_SECTORS`. Coalesce packed KV reads at selected attention stages. The three bits can be tested independently. |
-| `0268-dsv41-ds-head2-wide3.patch` | ArcFlash | `v1.4.0` | `DS_HEAD2_WIDE3`. Use wider DSpark head scans on eligible draft windows within the existing row cap. |
-| `0269-dsv41-engram-owner-a2a.patch` | ArcFlash | `v1.4.0` | `ENGRAM_OWNER_A2A`. Transfer the Engram rows needed by each owner during split mHC prefill. |
-| `0270-dsv41-x3ld-t8.patch` | ArcFlash | `v1.4.0` | `X3LD_T8`. Use transposed MMA on eligible fused expert groups with a physical pitch of 1 through 8. Includes stack-wide calibration and agreement tests. |
+| `0267-dsv41-ds-head2-wide3.patch` | ArcFlash | `v1.4.0` | `DS_HEAD2_WIDE3`. Use wider DSpark head scans on eligible draft windows within the existing row cap. |
+| `0268-dsv41-x3ld-t8.patch` | ArcFlash | `v1.4.0` | `X3LD_T8`. Use transposed MMA on eligible fused expert groups with a physical pitch of 1 through 8. Includes stack-wide calibration and agreement tests. |
 
 The `prefill-phase-profile` line reports main-stream milliseconds, including waits for overlapping work. For two ranks, `removable_cqsp64_est` divides half the replicated projection time through RMS2 plus the attention swap time by the number of measured layers. This estimate excludes head-sharded projections, core attention, mHC computation and any new communication cost. It is not a measured speedup.
 
@@ -180,9 +178,9 @@ The `prefill-phase-profile` line reports main-stream milliseconds, including wai
 - **Shared family `ASSETS_DIR` & `RUNTIME_CACHE_DIR` + `aot-needs.stamp` (`scripts/generate_assets.sh`):** Shares `assets-dsv41-1214-ctx${CONTEXT}` and `cache-dsv41-1214` across `DERISKED=0` and `DERISKED=1` (keeping `PREPARED_DIR` and `SESSIONS_DIR` strictly per-checkpoint) and hashes `(IMAGE, sigs.json, CONTEXT, POOL_TOKENS, PARALLEL, DRAFTS, sorted AOT_ENV)` into `aot-needs.stamp` to skip redundant 22-minute AOT re-enumeration (`FORCE_AOT=1` bypasses).
 - **`tools/vision/vision_proxy.py` & `HOME=/cache`:** Pure-stdlib worker TCP proxy (`~9.5–12 MiB` idle RSS, reaps PyTorch after `60s` idle) and persistent `/cache` digest/NV cache for `~3.2×` faster warm restarts.
 
-### Wave 2 controls and comparisons
+### Preset controls and overrides
 
-The table shows all changes to the engine arguments from `v1.3.0`. Zero disables a control and omits its engine entry. Each short name accepts a `TF_DSV41_` alias. An explicit short name takes priority, including `0`. Setting the seven controls to zero restores the release arguments in their original order.
+The table shows all changes to the engine arguments from `v1.3.0`. Zero disables a control and omits its engine entry. Each short name accepts a `TF_DSV41_` alias. An explicit short name takes priority, including `0`. Setting all nine controls to zero restores the release arguments in their original order.
 
 | Control | quality | rb-quality | turbo | sprint | balanced | strict |
 |---|---:|---:|---:|---:|---:|---:|
@@ -193,48 +191,16 @@ The table shows all changes to the engine arguments from `v1.3.0`. Zero disables
 | `KV_BULK_PREFIX` | 1 | 1 | 1 | 0 | 1 | 1 |
 | `LIN3` | 1 | 1 | 1 | 1 | 1 | 1 |
 | `X3LD_ISSUE` | 1 | 0 | 1 | 1 | 1 | 1 |
+| `DS_HEAD2_WIDE3` | 1 | 1 | 0 | 0 | 0 | 0 |
+| `X3LD_T8` | 1 | 0 | 1 | 1 | 1 | 1 |
 
-`strict` inherits `X3LD_EPI=1`. Only `rb-quality` disables the epilogue. Overriding a prerequisite such as `ENGRAM_X8`, `ATTN_PF_CUDA`, `LIN2`, `X3LD_EPI` or compact, deduplicated split KV suppresses the dependent default. Explicit incompatible combinations fail validation. The prefix path requires unchunked bulk RoCE.
+- `quality` and `rb-quality` enable wide DSpark scans with `DS_HEAD2=1` and `DS_HEAD2_MAX_ROWS=40`. The wide scan handles 20 or 40 rows. Other sizes use the original scan, and refinement keeps its original chunks. The other presets keep the 16-row cap.
+- `X3LD_T8` follows `X3LD_ISSUE=1` and `X3LD_EPI=1`. Only `rb-quality` disables the epilogue by default. Eligible fused groups use transposed MMA for a physical pitch of 1 through 8. Larger groups keep the original path. Setting `X3LD_ISSUE=0` turns off the T8 default too.
+- Disabling `ENGRAM_X8`, `ATTN_PF_CUDA` or `LIN2` suppresses the corresponding default. The prefix path requires compact, deduplicated split KV and unchunked bulk RoCE. Explicit incompatible settings fail validation before worker setup.
 
-All four trials default to zero and use the same image as the control. Both ranks must agree on all eleven settings. The calibration identity includes the decode choices `ENGRAM_X8_TP`, `KV_BULK_PREFIX`, `LIN3`, `X3LD_ISSUE`, `ATTN_SECTORS`, `DS_HEAD2_WIDE3` and `X3LD_T8`. The numeric attention mask participates in full. An all-zero override preserves the prior identity.
+Both ranks must agree on all nine settings. The calibration identity includes `ENGRAM_X8_TP`, `KV_BULK_PREFIX`, `LIN3`, `X3LD_ISSUE`, `DS_HEAD2_WIDE3` and `X3LD_T8`. An all-zero override preserves the prior identity.
 
-The launch catalog covers all 986 resolved symbols. The 36 new and 36 previously missing SM121 entries record launch geometry only. Their compiler resource usage is pending until device qualification.
-
-| Trial | How to isolate it |
-|---|---|
-| `ATTN_SECTORS` | Mask `0..7`. Test `1` for CUDA prefill, `2` for split attention and `4` for written attention separately. Bits 2 and 4 need `ROT_FOLD=2` or `3`. Bit 4 also needs `ATTN_WRITE=1`. Combine with `7` only after checking each bit. |
-| `DS_HEAD2_WIDE3` | Use `DS_HEAD2=1` with the 40-row quality cap. Compare M20 and M40, accepted target tokens and verifier rows. The switch does not raise the cap. |
-| `ENGRAM_OWNER_A2A` | Use split mHC and unchunked bulk RoCE. Include short remainders and nonzero starts on both packs. |
-| `X3LD_T8` | Keep `X3LD_EPI=1` and `X3LD_ISSUE=1` in both arms. Test physical R1 through R8 and check the fallback at R9 and above. |
-
-Run the following from the head only after preparing this image on both ranks and configuring the same BeastLlama pack for each run. Each call stops the previous server, starts one arm with fresh calibration and saves a timing report. Use a fresh output directory per campaign. Keep sampling and prompts fixed, compare uncached token counts and check output hashes separately under identical row schedules. Timing alone cannot establish correctness.
-
-```bash
-w2_arm() (
-  set -euo pipefail
-  local label=$1
-  shift
-  mkdir -p runs/w2
-  ./stop.sh
-  env PREPARE=0 PROFILE=quality CALIB=measure CALIB_DIR="/cache/calib-zig/w2/$label" \
-    CALIB_FILE= TF_DSV41_CALIB_FILE= SESSION_DISK=0 \
-    PF_QK=2 LIN3=1 DS_HEAD2=1 DS_HEAD2_MAX_ROWS=40 ROT_FOLD=3 ATTN_WRITE=1 \
-    X3LD_EPI=1 X3LD_ISSUE=1 MHC_PF_SPLIT=1 COMM_BACKEND=roce ROCE_BULK=1 ROCE_CHUNKED_KB=0 \
-    ATTN_SECTORS=0 DS_HEAD2_WIDE3=0 ENGRAM_OWNER_A2A=0 X3LD_T8=0 "$@" ./start.sh
-  python3 -I tools/bench.py --suite prefill,decode,multi --prefill-sizes 8k,128k,256k \
-    --streams 1,4,8 --reps 3 --seed 1234 --salt arcflash-w2 --label "$label" --out "runs/w2/$label.json"
-)
-w2_arm control
-w2_arm prefill ATTN_SECTORS=1
-w2_arm split ATTN_SECTORS=2
-w2_arm write ATTN_SECTORS=4
-w2_arm wide DS_HEAD2_WIDE3=1
-w2_arm owner ENGRAM_OWNER_A2A=1
-w2_arm t8 X3LD_T8=1
-for label in prefill split write wide owner t8; do
-  python3 -I tools/bench.py --compare runs/w2/control.json "runs/w2/$label.json"
-done
-```
+The launch catalog covers 980 resolved symbols. The 30 new and 36 previously missing SM121 entries record launch geometry. Their compiler resource measurements remain pending.
 
 ### v1.4.0 NVMe sessions
 

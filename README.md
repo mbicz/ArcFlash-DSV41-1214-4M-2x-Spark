@@ -1,4 +1,4 @@
-# `ArcFlash-DSV41-1214-4M-2x-Spark` (`v1.4.0` Wave 2 development)
+# `ArcFlash-DSV41-1214-4M-2x-Spark` (`v1.4.0` release candidate)
 
 [![Follow @rwojo on X](https://img.shields.io/badge/Follow_%40rwojo_on_X-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/rwojo) [![GitHub @wojo](https://img.shields.io/badge/GitHub-%40wojo-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/wojo)
 
@@ -11,7 +11,7 @@
 >
 > **Agents, start there.** Your human will thank you.
 
-This development branch has [270 patches, seven preset changes and four opt-in trials](PATCHES.md#wave-2-controls-and-comparisons). The published measurements below describe the original `v1.3.0` image. The combined Wave 2 image still needs a two-rank hardware run.
+The `v1.4.0` release candidate includes [268 patches and nine preset controls](PATCHES.md#preset-controls-and-overrides). The published measurements below describe the original `v1.3.0` image. The combined release candidate still needs a two-rank hardware run.
 
 **ArcFlash v1.3.0 · `#1 OVERALL` ReceiptBench `v0.8` on BOTH Full (`87.79`) and Shared (`86.69`) at Full `4.0M` Pure FP8 KV (`mean_kl = 0.0`) · `#1` SparkModelBench v2 Ranked Protocol 5 & First Full Features `6/6 + 4/4` (`77.72` Everyday `4.0M` Turbo / `77.70` Sprint / `75.12` Unpruned `6/6` Quality `12/12`) · DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Spark / GB10 · `260` Clean Patches**
 
@@ -53,7 +53,7 @@ Full Apache-2.0 attribution, license texts, and patch-by-patch history live in [
 
 ## Design Philosophy & Built-In Presets (`turbo` / `quality` / `rb-quality` / `sprint` / `balanced` / `strict`)
 
-All presets share the same pure-FP8-KV, zero-Coal4/Coal6 serving core (`270` stacked patches `0001..0270`):
+All presets share the same pure-FP8-KV, zero-Coal4/Coal6 serving core (`268` stacked patches `0001..0268`):
 
 - **Zero 4-bit `fp8-q4` KV & zero Coal4/Coal6 approximations:** Everyday `turbo` / `quality` presets serve a full **`4,194,304`-token pure FP8 MLA KV pool** (`KV_SPLIT=1` + `KV_SPLIT_COMPACT=1`, `1M` per request or `524K/slot` across `8` live slots, plus `KV_MIRROR=16384`, `SESSION_DISK=1`, and `SESSION_ASYNC=1`) with active on-demand GPU vision.
 - **No quality below Mia `2.92 bpw` (`1.30857` short NLL):** All three supported checkpoints score **`20.0 / 20.0` Fidelity**, `24 / 24` 2-hop needles (`16K-128K`), and `0` non-finite tokens: **BeastLlama `3.00 bpw`** (`+0.0033` short / `+0.0042` 32K Delta-NLL, `#1` EXL3 fidelity), **Plus-Ten `2.8 bpw`** (`+0.0102` short / `+0.0073` 32K, cleaner than Mia `2.92bpw`!), and **Mia `2.92 bpw`** (`+0.0131` short / `+0.0062` 32K).
@@ -168,7 +168,7 @@ A `4,194,304`-token pure FP8 MLA KV pool (`KV_SPLIT=1`) with `PF_8K=1` (`8064`-r
 
 ## What's New in `v1.3.0` (`0221..0260`, `260` Stacked Patches Total)
 
-The table below uses the release numbering. See [the current inventory](PATCHES.md) for `0001..0270` and the mapping from `v1.3.0`.
+The table below uses the release numbering. See [the current inventory](PATCHES.md) for `0001..0268` and the mapping from `v1.3.0`.
 
 | Patches | Author(s) | Role & Measured Effect |
 |---|---|---|
@@ -277,7 +277,7 @@ python3 -c 'import os, struct, time; fd=os.open("/dev/cpu_dma_latency", os.O_WRO
 ## Repository Layout
 
 - `start.sh`, `stop.sh`, `scripts/prepare.sh`, `scripts/config.sh`, `scripts/switch.sh`, `scripts/session_cache.py`, `scripts/generate_assets.sh`, `scripts/local.sh.example`: cluster lifecycle, 6 built-in presets, unencrypted CX7 sync, `aot-needs.stamp` caching, RoCE detection, async session retention, memory guard
-- `zig/Dockerfile`, `zig/pfdense-table.json`, `zig/patches-upstream/0001..0270`: reproducible Docker build applying all 270 patches onto `ashhart/TensorFold @ 1ce28b9630b8`
+- `zig/Dockerfile`, `zig/pfdense-table.json`, `zig/patches-upstream/0001..0268`: reproducible Docker build applying all 268 patches onto `ashhart/TensorFold @ 1ce28b9630b8`
 - `tools/vision/vision_proxy.py`, `tools/vision/vision_encoder.py`: on-demand worker vision TCP proxy & encoder
 - `tools/bench.py`, `tools/validate.py`, `tools/exact.py`, `tools/capability_supplement.py`: verification, benchmarking, and numeric-effort capability supplement tools
 - `images/`: 12 publication 2x-retina charts (SparkModelBench v2, ReceiptBench `v0.8`, and the No-Compromise Scorecard, consistent solid-vs-hatched quality convention)

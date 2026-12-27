@@ -1,4 +1,4 @@
-ArcFlash-DSV41-1214-4M-2x-Spark (v1.3.0)
+ArcFlash-DSV41-1214-4M-2x-Spark (v1.4.0)
 Modifications Copyright 2026 Robert Wojciechowski (@wojo)
 Derived from DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks with TensorFold (Copyright 2026 MiaAI-Lab)
 
@@ -7,7 +7,7 @@ LICENSE). If you redistribute this project or a modified version of it, keep thi
 licenses/NOTICE.jayleaton) and state what you changed (Apache-2.0, section 4).
 
 ==============================================================================
-Project Modifications (wojo/ArcFlash-DSV41-1214-4M-2x-Spark v1.0.0..v1.3.0, 2026-12)
+Project Modifications (wojo/ArcFlash-DSV41-1214-4M-2x-Spark v1.0.0..v1.4.0, 2026-12)
 ==============================================================================
 
 Built from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (v1.5.2..v1.6.1+, f8a3630..1035d447 & PRs #324/#325/#327/#331/#334/#338/#339/#340/#341/#342/#344),
@@ -15,10 +15,10 @@ updating the TensorFold engine base to ashhart/TensorFold @ 1ce28b9630b8 and com
 jayleaton's PF_8K kernel patch series (0001..0147) with ported MiaAI-Lab, PLI Labs, and
 TensorFold upstream patches (0148..0165, 0174..0179, 0182..0189, 0197..0200, 0204..0220,
 0236..0247, 0258..0259) and ArcFlash patches (0166..0173, 0180..0181, 0190..0196, 0201..0203,
-0221..0235, 0248..0257, 0260..0270) -- 270 patches total. Summary of changes:
+0221..0235, 0248..0257, 0260..0268) for a total of 268 patches.
 
   - Updated zig/Dockerfile (with BuildKit support) to build ashhart/TensorFold @ 1ce28b9630b8
-    and apply zig/patches-upstream/0001..0270 + zig/pfdense-table.json.
+    and apply zig/patches-upstream/0001..0268 + zig/pfdense-table.json.
   - Included verbatim patches 0001..0147 from jayleaton/deepseek-v41-tensorfold-spark @ 5e5598003aba
     (verbatim upstream NOTICE preserved in licenses/NOTICE.jayleaton).
   - Ported MiaAI-Lab v1.5.2..v1.6.1+ overlay and community PRs onto 1ce28b9630b8 (0148..0165,
@@ -36,8 +36,9 @@ TensorFold upstream patches (0148..0165, 0174..0179, 0182..0189, 0197..0200, 020
     x3ld tiles (0257), HYBRID_FULL_HISTORY 1M suffix index (0254), numeric reasoning_effort
     1..100 (0228), GRAPHS_PRIME (0252), DS_HEAD2_MAX_ROWS (0249), ENGRAM_OWN_PF (0248),
     PTX acq_rel down-projection synchronization (0234), and session rewind/fairness/profiling.
-  - Added ArcFlash Wave 2 patches (0260..0270) for prefill and decode, Engram and split KV,
-    with optional attention, draft head, owner transfer and transposed expert kernels.
+  - Added ArcFlash v1.4.0 patches (0260..0268) for prefill, decode, Engram and split KV,
+    including wide DSpark head scans and transposed expert kernels. Each preset enables
+    the applicable controls and accepts explicit overrides.
   - Added 6 built-in presets (turbo/quality/rb-quality/sprint/balanced/strict), scripts/switch.sh,
     scripts/session_cache.py, unencrypted direct CX7 fabric sync, aot-needs.stamp caching,
     tools/vision/vision_proxy.py, and tools/capability_supplement.py.
@@ -50,7 +51,7 @@ TensorFold
   https://github.com/ashhart/TensorFold (commit 1ce28b9630b8)
   Copyright 2026 TensorFold contributors (including ashhart, hackenschere, ajbmachon, npushkarev, Joshua Warren).
   Apache License, Version 2.0.
-  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001..0270
+  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001..0268
   (Apache-2.0; code modified and quoted as diff context stays under its authors' license).
 
 jayleaton/deepseek-v41-tensorfold-spark (patches 0001..0147 & zig/pfdense-table.json)

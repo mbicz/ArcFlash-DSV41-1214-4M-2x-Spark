@@ -19,8 +19,8 @@ R3 = dict(
 )
 
 
-WAVE_WINNERS = ("SHARED16_COMBINE", "PF_QK", "GM_FIXED", "ENGRAM_X8_TP", "KV_BULK_PREFIX", "LIN3", "X3LD_ISSUE")
-WAVE_TRIALS = ("ATTN_SECTORS", "DS_HEAD2_WIDE3", "ENGRAM_OWNER_A2A", "X3LD_T8")
+WAVE_WINNERS = ("SHARED16_COMBINE", "PF_QK", "GM_FIXED", "ENGRAM_X8_TP", "KV_BULK_PREFIX",
+                "LIN3", "X3LD_ISSUE", "DS_HEAD2_WIDE3", "X3LD_T8")
 
 
 class Profiles(unittest.TestCase):
@@ -65,35 +65,40 @@ class Profiles(unittest.TestCase):
     def test_wave_defaults_and_individual_rollback(self):
         # In WAVE_WINNERS order, with numeric QK mode in the second column.
         expected = {
-            "quality":    (1, 2, 1, 0, 1, 1, 1),
-            "rb-quality": (1, 2, 1, 0, 1, 1, 0),
-            "turbo":      (0, 2, 0, 1, 1, 1, 1),
-            "sprint":     (0, 2, 0, 1, 0, 1, 1),
-            "balanced":   (0, 2, 0, 0, 1, 1, 1),
-            "strict":     (0, 2, 0, 0, 1, 1, 1),
+            "quality":    (1, 2, 1, 0, 1, 1, 1, 1, 1),
+            "rb-quality": (1, 2, 1, 0, 1, 1, 0, 1, 0),
+            "turbo":      (0, 2, 0, 1, 1, 1, 1, 0, 1),
+            "sprint":     (0, 2, 0, 1, 0, 1, 1, 0, 1),
+            "balanced":   (0, 2, 0, 0, 1, 1, 1, 0, 1),
+            "strict":     (0, 2, 0, 0, 1, 1, 1, 0, 1),
         }
-        names = WAVE_WINNERS + WAVE_TRIALS
-        flags = tuple(f"TF_DSV41_{k}=" for k in names)
+        flags = tuple(f"TF_DSV41_{k}=" for k in WAVE_WINNERS)
         for profile, values in expected.items():
             with self.subTest(profile=profile):
                 args = self.engine(PROFILE=profile)
                 active = [k + str(v) for k, v in zip(flags, values) if v]
                 self.assertCountEqual([a for a in args if a.startswith(flags)], active)
                 for prefix in ("", "TF_DSV41_"):
-                    off = self.engine(PROFILE=profile, **{prefix + k: "0" for k in names})
+                    off = self.engine(PROFILE=profile, **{prefix + k: "0" for k in WAVE_WINNERS})
                     self.assertEqual(off, [a for a in args if not a.startswith(flags)])
-                for k in WAVE_WINNERS:
-                    self.assertEqual(self.engine(PROFILE=profile, **{k: "0"}),
-                                     [a for a in args if not a.startswith(f"TF_DSV41_{k}=")])
+                    for k in WAVE_WINNERS:
+                        disabled = (k, "X3LD_T8") if k == "X3LD_ISSUE" else (k,)
+                        removed = tuple(f"TF_DSV41_{key}=" for key in disabled)
+                        self.assertEqual(self.engine(PROFILE=profile, **{prefix + k: "0"}),
+                                         [a for a in args if not a.startswith(removed)])
 
-    def test_wave_opt_ins_and_aliases(self):
+    def test_wave_overrides_and_aliases(self):
         for prefix in ("", "TF_DSV41_"):
-            for mask in range(8):
-                settings = dict(ATTN_SECTORS=str(mask), DS_HEAD2_WIDE3="1", ENGRAM_OWNER_A2A="1", X3LD_T8="1", PF_QK="1")
-                args = self.engine(PROFILE="quality", **{prefix + k: v for k, v in settings.items()})
-                for k, v in settings.items():
-                    key = f"TF_DSV41_{k}="
-                    self.assertEqual([a for a in args if a.startswith(key)], [] if v == "0" else [key + v])
+            settings = dict(DS_HEAD2_WIDE3="1", X3LD_T8="1", PF_QK="1")
+            args = self.engine(PROFILE="turbo", DS_HEAD2_MAX_ROWS="40",
+                               **{prefix + k: v for k, v in settings.items()})
+            for k, v in settings.items():
+                self.assertEqual(args.count(f"TF_DSV41_{k}={v}"), 1)
+        for overrides in (dict(DS_HEAD2="0"), dict(DS_HEAD2_MAX_ROWS="16")):
+            args = self.engine(PROFILE="quality", **overrides)
+            self.assertFalse(any(a.startswith("TF_DSV41_DS_HEAD2_WIDE3=") for a in args))
+        args = self.engine(PROFILE="quality", X3LD_ISSUE="0", TF_DSV41_X3LD_ISSUE="1")
+        self.assertFalse(any(a.startswith(("TF_DSV41_X3LD_ISSUE=", "TF_DSV41_X3LD_T8=")) for a in args))
         args = self.engine(PROFILE="quality", TF_DSV41_X3LD_T8="1", X3LD_T8="0", TF_DSV41_PF_QK="1", PF_QK="2")
         self.assertFalse(any(a.startswith("TF_DSV41_X3LD_T8=") for a in args))
         self.assertEqual(args.count("TF_DSV41_PF_QK=2"), 1)
@@ -111,23 +116,20 @@ class Profiles(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     self.engine(PROFILE="turbo", **overrides, **{key: "1"})
         for bad in (
-                dict(ATTN_SECTORS="1", ATTN_PF_CUDA="0"), dict(ATTN_SECTORS="2", ROT_FOLD="1"),
-                dict(ATTN_SECTORS="4", ATTN_WRITE="0"), dict(ATTN_SECTORS="7", ROT_FOLD="0"),
-                dict(DS_HEAD2_WIDE3="1", DS_HEAD2="0"), dict(ENGRAM_OWNER_A2A="1", MHC_PF_SPLIT="0"),
-                dict(ENGRAM_OWNER_A2A="1", ROCE_CHUNKED_KB="64"), dict(ENGRAM_OWNER_A2A="1", ROCE_BULK="0"),
+                dict(DS_HEAD2_WIDE3="1", DS_HEAD2="0"),
                 dict(X3LD_T8="1", X3LD_ISSUE="0"), dict(X3LD_T8="1", X3LD_EPI="0"),
                 dict(EXTRA_TF_ENV="TF_DSV41_X3LD_T8=1")):
             with self.subTest(bad=bad), self.assertRaises(subprocess.CalledProcessError):
                 self.engine(PROFILE="quality", **bad)
-        for k in WAVE_WINNERS + WAVE_TRIALS:
-            for value in ("-1", "01", "8", "a", "1+1", str({"ATTN_SECTORS": 8, "PF_QK": 3}.get(k, 2))):
+        for k in WAVE_WINNERS:
+            for value in ("-1", "01", "8", "a", "1+1", "3" if k == "PF_QK" else "2"):
                 with self.subTest(key=k, value=value), self.assertRaises(subprocess.CalledProcessError):
                     self.engine(PROFILE="quality", **{k: value})
 
     def test_switch_resets_wave_aliases(self):
         local = self.root / "scripts/local.sh"
         local.write_text("PROFILE=quality\nPORT=9000\n" + "".join(
-            f"export {k}=0\nTF_DSV41_{k}=1\n" for k in WAVE_WINNERS + WAVE_TRIALS))
+            f"export {k}=0\nTF_DSV41_{k}=1\n" for k in WAVE_WINNERS))
         self.bash("scripts/switch.sh", "strict", "--no-restart")
         self.assertEqual(local.read_text(), "PROFILE=strict\nPORT=9000\n")
 

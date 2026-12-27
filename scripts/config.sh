@@ -683,8 +683,8 @@ HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 
 # Resolve the preset after its dependencies. A short name overrides its engine alias, including an explicit 0.
 _WAVE_FLAGS=(SHARED16_COMBINE GM_FIXED ENGRAM_X8_TP KV_BULK_PREFIX LIN3 X3LD_ISSUE
-             DS_HEAD2_WIDE3 ENGRAM_OWNER_A2A X3LD_T8)
-_WAVE_KNOBS=("${_WAVE_FLAGS[@]}" PF_QK ATTN_SECTORS)
+             DS_HEAD2_WIDE3 X3LD_T8)
+_WAVE_KNOBS=("${_WAVE_FLAGS[@]}" PF_QK)
 
 wave_bulk_ready() {
   [[ "$COMM_BACKEND" == roce && "$ROCE_BULK" == 1 && "$ROCE_CHUNKED_KB" == 0 ]]
@@ -701,6 +701,9 @@ wave_defaults() {
     quality|rb-quality)
       defaults[SHARED16_COMBINE]=1
       defaults[GM_FIXED]=1
+      if [[ "$DS_HEAD2" == 1 && "$DS_HEAD2_MAX_ROWS" == 40 ]]; then
+        defaults[DS_HEAD2_WIDE3]=1
+      fi
       ;;
     turbo|sprint)
       [[ "$ENGRAM_X8" != 1 ]] || defaults[ENGRAM_X8_TP]=1
@@ -708,9 +711,12 @@ wave_defaults() {
   esac
   [[ "$ATTN_PF_CUDA" != 1 ]] || defaults[PF_QK]=2
   [[ "$LIN2" != 1 && "$LIN2" != 2 ]] || defaults[LIN3]=1
-  [[ "$X3LD_EPI" != 1 ]] || defaults[X3LD_ISSUE]=1
+  if [[ "$X3LD_EPI" == 1 ]]; then
+    defaults[X3LD_ISSUE]=1
+    # Respect either spelling of the issue override before enabling the dependent kernel.
+    defaults[X3LD_T8]="${X3LD_ISSUE:-${TF_DSV41_X3LD_ISSUE:-1}}"
+  fi
   if [[ "$PROFILE" != sprint ]] && wave_kv_ready; then defaults[KV_BULK_PREFIX]=1; fi
-  # The four experimental settings always fall through to zero.
   for name in "${_WAVE_KNOBS[@]}"; do
     alias=TF_DSV41_$name
     printf -v "$name" '%s' "${!name:-${!alias:-${defaults[$name]:-0}}}"
@@ -829,7 +835,6 @@ check_wave_knobs() {
     [[ "${!name}" =~ ^[01]$ ]] || die "$name must be 0 or 1"
   done
   [[ "$PF_QK" =~ ^[012]$ ]] || die "PF_QK must be 0, 1 or 2"
-  [[ "$ATTN_SECTORS" =~ ^[0-7]$ ]] || die "ATTN_SECTORS must be 0 through 7"
   [[ "$PF_QK" == 0 || "$ATTN_PF_CUDA" == 1 ]] || die "PF_QK requires ATTN_PF_CUDA=1"
   [[ "$ENGRAM_X8_TP" == 0 || "$ENGRAM_X8" == 1 ]] || die "ENGRAM_X8_TP requires ENGRAM_X8=1"
   [[ "$KV_BULK_PREFIX" == 0 ]] || wave_kv_ready ||
@@ -838,20 +843,7 @@ check_wave_knobs() {
   [[ "$X3LD_ISSUE" == 0 || "$X3LD_EPI" == 1 ]] || die "X3LD_ISSUE requires X3LD_EPI=1"
   [[ "$X3LD_T8" == 0 || ( "$X3LD_ISSUE" == 1 && "$X3LD_EPI" == 1 ) ]] ||
     die "X3LD_T8 requires X3LD_ISSUE=1 and X3LD_EPI=1"
-  if (( ATTN_SECTORS & 1 )); then
-    [[ "$ATTN_PF_CUDA" == 1 ]] || die "ATTN_SECTORS bit 1 requires ATTN_PF_CUDA=1"
-  fi
-  if (( ATTN_SECTORS & 6 )); then
-    [[ "${ROT_FOLD:-3}" =~ ^[23]$ ]] || die "ATTN_SECTORS bits 2 and 4 require ROT_FOLD=2 or 3"
-  fi
-  if (( ATTN_SECTORS & 4 )); then
-    [[ "$ATTN_WRITE" == 1 ]] || die "ATTN_SECTORS bit 4 requires ATTN_WRITE=1"
-  fi
   [[ "$DS_HEAD2_WIDE3" == 0 || "$DS_HEAD2" == 1 ]] || die "DS_HEAD2_WIDE3 requires DS_HEAD2=1"
-  if [[ "$ENGRAM_OWNER_A2A" == 1 ]]; then
-    [[ "$MHC_PF_SPLIT" == 1 ]] && wave_bulk_ready ||
-      die "ENGRAM_OWNER_A2A requires split mHC and unchunked bulk RoCE"
-  fi
 }
 
 check_prefill_rows() {

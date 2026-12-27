@@ -7,8 +7,8 @@ Ideas from upstream TensorFold, MiaAI-Lab, and community research that remain de
 ## Tier 1: High-ROI Lossless Engine Candidates (v1.4.0+ Pipeline)
 
 - [x] **Full-History Suffix Copy Draft Extension (`0255`, `HYBRID_FULL_HISTORY=1`):** Shipped in `v1.3.0` (1M-token bounded ring with 3/5-gram hash chains, `+11.9%` on 21K code-edit replays, enabled on `quality` and `turbo`).
-- [x] **Wave 2 presets** include the seven selected prefill, transport and decode optimizations. See the [control matrix](PATCHES.md#wave-2-controls-and-comparisons).
-- [ ] **Verify the four Wave 2 trials** on both ranks. Record output parity at the same row schedule, throughput, latency, calibration identity and memory before changing any defaults.
+- [x] **Lock the v1.4.0 presets** with nine prefill, transport and decode optimizations. See the [control matrix](PATCHES.md#preset-controls-and-overrides).
+- [ ] **Verify the combined release candidate** on both ranks. Record output parity at the same row schedule, throughput, latency, calibration identity and memory.
 - [ ] **Lossless `sm_121a` MXFP4 (`E2M1`, 4.25 bpw) for DSpark Drafter Only:** Target verifies every token (100% lossless on target output distribution), while native Blackwell block-scaled MMA cuts draft pass latency and trims draft UMA.
 - [ ] **Fixed-Shape Confidence-Masked DSpark Verify:** Keep CUDA graph shapes fixed at `k+1`, remapping trailing low-confidence draft rows' MoE top-k expert IDs to the anchor row's experts with weight `0` and `-1` in rejection sampling (distribution-exact).
 - [ ] **Zero-Split-K BF16->FP32 Warp Router GEMV (`M <= 8`):** Dedicated batch-invariant warp-reduction router kernel matching `ROUTER_SK=0` exactness while recovering the small latency overhead vs `ROUTER_SK=1`.
