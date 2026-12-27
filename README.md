@@ -252,6 +252,10 @@ Make sure both ranks are stopped and `WORKER_MODEL_DIR` and `WORKER_ASSETS_DIR` 
   ```bash
   PREPARE=0 ./start.sh restart --top-p 0.95
   ```
+- **Storage & Memory QoL (`v1.5.0` defaults):**
+  - **Reclaim ~199 GiB/Spark of disk space:** once prepared weights are built in `PREPARED_DIR` (with `manifest.json`), set `PREPARED_ONLY=1` in `scripts/local.sh` to boot directly from verified prepared images and delete the raw safetensors shards.
+  - **Auto-pruned NVMe session caches:** `SESSION_DISK_KEEP=2` automatically keeps the 2 newest disk session caches on startup (always protecting active locked caches; set `SESSION_DISK_KEEP=all` to disable pruning).
+  - **Multi-agent RAM cache & graph headroom:** `SESSION_RAM_MIB=128` retains 4 rotating 32K agent sessions in RAM without thrashing, and `PF_ENGRAM_REUSE=2` frees `-740 MiB/rank` on 8K presets so `GRAPHS_MAX=48` runs on `quality` and `rb-quality` without `2048`-row fallback.
 
 ---
 

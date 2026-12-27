@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sun, 27 Dec 2026 17:11:58 -0500
+Subject: [PATCH 275/277] dsv41: Blackwell PDL early weight loads for small row
+ graphs (TF_DSV41_DENSE_PDL)
+
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 6ead74a1..cbe4b331 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -521,6 +521,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_KV_SPLIT_EARLY` | tool, test | other |
+ | `TF_DSV41_KV_SPLIT_HISTORY` | tool, test | other |
+ | `TF_DSV41_PF_ENGRAM_REUSE` | tool, test | other |
++| `TF_DSV41_DENSE_PDL` | tool, test | other |
+ | `TF_DSV41_KV_SPLIT_UNION_MIB` | tool, test | other |
+ | `TF_DSV41_L2PF` | tool, test | other |
+ | `TF_DSV41_L2PF_AT` | tool, test | other |
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index fa867fa6..e05a0925 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -149,6 +149,7 @@ pub const Options = struct {
+     router_group_rot: bool = false,
+     /// TF_DSV41_X3LD_EPI: decode x3ld + epilogues as two fused launches (ticket words "s.ex.epi" / "s.dx.epi")
+     x3ld_epi: bool = false,
++    dense_pdl: bool = false,
+     x3ld_compact_tiles: bool = false,
+     /// TF_DSV41_X3LD_{DOWN,GU}_SK: non-fused x3ld K-split overrides (down null=auto, gu 0=4)
+     x3ld_down_sk: ?u32 = null,
+@@ -614,6 +615,8 @@ pub fn emit(a: std.mem.Allocator, cfg: *const Config, w: *const Widths, o: Optio
+     var e = try initWindow(a, cfg, w, o, layers, n, start);
+     try e.windowWith(layers, head, true);
+     if (o.holdsDeferred(n)) calls.holdDeferred(e.out.items);
++    if (o.dense_pdl and o.rows and o.format == .exl3 and !o.trace and !o.front_stage and o.world == 2 and o.rank < 2 and n <= 8)
++        try @import("dense_pdl.zig").mark(a, e.out.items, n);
+     return e.out.items;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/dense_pdl.zig b/zig/src/families/deepseek_v41/dense_pdl.zig
+new file mode 100644
+index 00000000..9b91383a
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/dense_pdl.zig
+@@ -0,0 +1,132 @@
++//! A secondary M8 linear may begin only its immutable weight fetch before the prior grid completes.
++//! The existing device body waits before XH, reduction state and output accesses.
++const std = @import("std");
++const calls = @import("block_calls.zig");
++const Call = calls.Call;
++const Arg = calls.Arg;
++const lin = "tf_dsv41_dense3_v1.linear";
++const rot = "tf_dsv41_x3seg_v3.rot_in";
++
++fn eq(a: []const u8, b: []const u8) bool {
++    return std.mem.eql(u8, a, b);
++}
++fn mainStream(c: Call) bool {
++    return !c.glue and !c.triton and !c.side and !c.fork and !c.join and !c.defer_side and
++        !c.defer_join and c.mark == 0 and c.wait == 0 and !c.cqsp_panel;
++}
++fn value(v: Arg, n: i64) bool {
++    return v == .i and v.i == n;
++}
++fn disabled(v: Arg) bool {
++    return v == .b and !v.b;
++}
++fn input(v: Arg, name: []const u8, n: i64) bool {
++    return v == .t and v.t.dt == .f16 and v.t.role == .buf and eq(v.t.role.buf, name) and
++        v.t.offset == 0 and v.t.shape.len == 1 and v.t.shape[0] == n and
++        v.t.stride.len == 1 and v.t.stride[0] == 1;
++}
++fn weights(v: Arg, k2: i64) bool {
++    if (v != .list or v.list.len == 0) return false;
++    for (v.list) |w| {
++        if (w != .t or w.t.role != .buf or w.t.dt != .i32 or w.t.offset != 0 or
++            !std.mem.startsWith(u8, w.t.role.buf, "s.L") or !std.mem.endsWith(u8, w.t.role.buf, ".lanes") or
++            w.t.shape.len != 4 or w.t.stride.len != 4 or w.t.shape[2] != 8 or w.t.shape[3] != 4 * k2 or w.t.stride[3] != 1 or
++            w.t.stride[2] != 4 * k2 or w.t.stride[1] != 32 * k2 or std.mem.indexOf(u8, w.t.role.buf, ".attn.") == null) return false;
++    }
++    return true;
++}
++/// A pair stays on one stream. The first grid is an unmodified producer, never a secondary itself.
++pub fn accepts(prev: Call, c: Call, rows: i64) bool {
++    if (rows < 1 or rows > 8 or !mainStream(prev) or !mainStream(c) or c.begin != .none or
++        !eq(c.name, lin) or c.args.len != 12 or !value(c.args[9].arg, 4) or
++        !value(c.args[10].arg, 3) or !disabled(c.args[11].arg)) return false;
++    const k2 = c.args[8].arg;
++    if (!value(k2, 8) and !value(k2, 10) and !value(k2, 12) and !value(k2, 16)) return false;
++    if (!weights(c.args[1].arg, k2.i)) return false;
++    const xh = c.args[0].arg;
++    if (eq(prev.name, rot) and prev.args.len == 5 and disabled(prev.args[4].arg)) {
++        for ([_]i64{ 2, 3, 4 }) |count| {
++            const n = rows * 5120 * count;
++            if (input(xh, "L.x.xh", n) and input(prev.args[2].arg, "L.x.xh", n)) return true;
++        }
++    }
++    return eq(prev.name, lin) and prev.args.len == 15 and disabled(prev.args[11].arg) and
++        input(prev.args[12].arg, "L.wo_b.xh", rows * 4096) and input(xh, "L.wo_b.xh", rows * 4096);
++}
++pub fn mark(a: std.mem.Allocator, cs: []Call, rows: i64) !void {
++    if (cs.len < 2) return;
++    for (1..cs.len) |i| {
++        if (!accepts(cs[i - 1], cs[i], rows)) continue;
++        const args = try a.dupe(calls.Named, cs[i].args);
++        args[11].arg = .{ .b = true };
++        cs[i].args = args;
++    }
++}
++
++test "M8 dependent launch skips synchronization and any unrecognized input" {
++    const expect = std.testing.expect;
++    const xh = Arg{ .t = .{ .role = .{ .buf = "L.x.xh" }, .dt = .f16, .shape = &.{10240}, .stride = &.{1} } };
++    const wt = Arg{ .t = .{ .role = .{ .buf = "s.L0.attn.wkv.lanes" }, .dt = .i32, .shape = &.{ 4, 320, 8, 32 }, .stride = &.{ 81920, 256, 32, 1 } } };
++    var source: [5]calls.Named = @splat(.{ .arg = .none });
++    source[2].arg = xh;
++    source[4].arg = .{ .b = false };
++    var target: [12]calls.Named = @splat(.{ .arg = .none });
++    target[0].arg = xh;
++    target[1].arg = .{ .list = &.{wt} };
++    target[8].arg = .{ .i = 8 };
++    target[9].arg = .{ .i = 4 };
++    target[10].arg = .{ .i = 3 };
++    target[11].arg = .{ .b = false };
++    const p = Call{ .triton = false, .args = &source, .name = rot };
++    const q = Call{ .triton = false, .args = &target, .name = lin };
++    try expect(accepts(p, q, 1));
++    for ([_]i64{ 0, 2, 9 }) |bad| try expect(!accepts(p, q, bad));
++    inline for (.{ "triton", "glue", "side", "fork", "join", "cqsp_panel", "defer_side", "defer_join" }) |field| {
++        var z = p;
++        @field(z, field) = true;
++        try expect(!accepts(z, q, 1));
++        z = q;
++        @field(z, field) = true;
++        try expect(!accepts(p, z, 1));
++    }
++    inline for (.{ "mark", "wait" }) |field| {
++        var z = p;
++        @field(z, field) = 1;
++        try expect(!accepts(z, q, 1));
++        z = q;
++        @field(z, field) = 1;
++        try expect(!accepts(p, z, 1));
++    }
++    var c = q;
++    c.begin = .layer;
++    try expect(!accepts(p, c, 1));
++    c = q;
++    c.args = target[0..11];
++    try expect(!accepts(p, c, 1));
++    c = q;
++    c.name = "bad";
++    try expect(!accepts(p, c, 1));
++    for ([_]usize{ 0, 1, 8, 9, 10, 11 }) |j| {
++        const keep = target[j].arg;
++        target[j].arg = .none;
++        try expect(!accepts(p, q, 1));
++        target[j].arg = keep;
++    }
++    for ([_]i64{ 0, 4, 6, 7, 9, 14, 15, 17 }) |w| {
++        target[8].arg = .{ .i = w };
++        try expect(!accepts(p, q, 1));
++    }
++    target[8].arg = .{ .i = 8 };
++    var mutable = wt;
++    mutable.t.role = .{ .buf = "L.x.xh" };
++    const fake = [_]Arg{mutable};
++    target[1].arg = .{ .list = &fake };
++    try expect(!accepts(p, q, 1));
++    target[1].arg = .{ .list = &.{wt} };
++    var program = [_]Call{ p, q };
++    try mark(std.testing.allocator, &program, 1);
++    defer std.testing.allocator.free(program[1].args);
++    try expect(!target[11].arg.b and program[1].args[11].arg.b);
++    try expect(!accepts(p, program[1], 1));
++    try expect(program[0].args.ptr == source[0..].ptr);
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index efde19c8..c8a417ff 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 161, 79, 39, 61 }, counts);
++    try t.expectEqual([4]usize{ 162, 79, 39, 61 }, counts);
+     for ([_][]const u8{ "0", "1", "2", "3", "4", "5" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, true);
+     for ([_][]const u8{ "-1", "6", "one", "1.0" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, false);
+     for ([_][]const u8{ "0", "1", "2", "3", " 03 " }) |raw| try check("TF_DSV41_PF_ENGRAM_REUSE", raw, true);
+@@ -67,6 +67,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+     try check("TF_DSV41_CED_DEVICE", " 1 ", true);
+     try check("TF_DSV41_CED_DEVICE", "0", true);
+     try check("TF_DSV41_CED_DEVICE", "2", false);
++    for ([_][]const u8{ "0", "1", " 1 " }) |raw| try check("TF_DSV41_DENSE_PDL", raw, true);
++    for ([_][]const u8{ "2", "-1", "yes", "1\r" }) |raw| try check("TF_DSV41_DENSE_PDL", raw, false);
+     for ([_][]const u8{ "0", "1", " 1 " }) |raw| try check("TF_DSV41_X3LD_T8", raw, true);
+     for ([_][]const u8{ "2", "-1", "t8" }) |raw| try check("TF_DSV41_X3LD_T8", raw, false);
+     for ([_][]const u8{ "0", "1", "2", " 2 " }) |raw| try check("TF_DSV41_PF_QK", raw, true);
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 86cfb548..24d99527 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -193,6 +193,9 @@ pub const Kernels = struct {
+         if (fold & 2 != 0) k.ops.attn_rot = try attn_rot.Rot.resolve(k.mods[7], optin); // bit 1: the folded merge
+         if (try @import("sys").environment.value(bool, "TF_DSV41_DENSE3_MINB4", env("TF_DSV41_DENSE3_MINB4"), false))
+             k.dense.lanes_m8 = try dense.M8.resolve(k.mods[6]);
++        if (try @import("sys").environment.read(bool, "TF_DSV41_DENSE_PDL", false)) {
++            if (k.dense.lanes_m8 == null or try ctx.capability() != 121) return error.UnsupportedDensePdl;
++        }
+         const fp8_acc16 = try pfd_fp8.acc16Knob(env("TF_DSV41_FP8_ACC16"));
+         // TF_DSV41_PF_DENSE_FP8: the e4m3 instances resolved only when set (an older image still loads)
+         if (try pfd_fp8.knob(env(pfd_fp8.name))) k.ops.pfd_fp8 = try pfd_fp8.Set.resolve(.{ m[12], m[13], m[14], m[15] }, optin, fp8_acc16);
+diff --git a/zig/src/families/deepseek_v41/mhc_split.zig b/zig/src/families/deepseek_v41/mhc_split.zig
+index d003f103..e11ecfe6 100644
+--- a/zig/src/families/deepseek_v41/mhc_split.zig
++++ b/zig/src/families/deepseek_v41/mhc_split.zig
+@@ -113,6 +113,8 @@ pub fn combineAgreement(base: ?[32]u8, get: Get) ?[32]u8 {
+     const x3ld_issue = @import("sys").environment.value(bool, "TF_DSV41_X3LD_ISSUE", get("TF_DSV41_X3LD_ISSUE"), false) catch
+         return foldValue(flags, "TF_DSV41_X3LD_ISSUE", "invalid");
+     if (x3ld_issue) flags = foldValue(flags, "TF_DSV41_X3LD_ISSUE", "1");
++    const enabled_m8 = @import("sys").environment.value(bool, "TF_DSV41_DENSE_PDL", get("TF_DSV41_DENSE_PDL"), false) catch return foldValue(flags, "TF_DSV41_DENSE_PDL", "invalid");
++    if (enabled_m8) flags = foldValue(flags, "TF_DSV41_DENSE_PDL", "1");
+     const ds_head2_wide3 = @import("sys").environment.value(bool, "TF_DSV41_DS_HEAD2_WIDE3", get("TF_DSV41_DS_HEAD2_WIDE3"), false) catch
+         return foldValue(flags, "TF_DSV41_DS_HEAD2_WIDE3", "invalid");
+     if (ds_head2_wide3) flags = foldValue(flags, "TF_DSV41_DS_HEAD2_WIDE3", "1");
+@@ -266,7 +268,7 @@ test "TP agreement distinguishes all preset controls, table/pipe, PF_QK and Engr
+         "TF_DSV41_SHARED16_DUAL",    "TF_DSV41_SHARED16_COMBINE", "TF_DSV41_GM_FIXED",         "TF_DSV41_CED_DRAFT_VALID",
+         "TF_DSV41_CED_DEVICE",       "TF_DSV41_ENGRAM_X8_TP",     "TF_DSV41_KV_BULK_PREFIX",   "TF_DSV41_LIN3",
+         "TF_DSV41_X3LD_ISSUE",       "TF_DSV41_DS_HEAD2_WIDE3",   "TF_DSV41_X3LD_T8",          "TF_DSV41_PF_QK",
+-        "TF_DSV41_PF_ENGRAM_REUSE",  "TF_DSV41_PF_TABLE",         "TF_DSV41_PF_PIPE",
++        "TF_DSV41_PF_ENGRAM_REUSE",  "TF_DSV41_PF_TABLE",         "TF_DSV41_PF_PIPE",          "TF_DSV41_DENSE_PDL",
+     };
+     var seen: [keys.len + 4][32]u8 = undefined;
+     var n: usize = 0;
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 561249f0..0988ea9f 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -41,6 +41,10 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.x3ld_down_sk = try @import("block_moe.zig").downSkEnv();
+     f.opts.x3ld_gu_sk = try @import("block_moe.zig").guSkEnv();
+     f.opts.dense_plan = try @import("block_fused.zig").densePlanEnv();
++    if (try @import("sys").environment.read(bool, "TF_DSV41_DENSE_PDL", false)) {
++        if (f.opts.world != 2 or f.opts.format != .exl3 or f.runner.kernels.dense.lanes_m8 == null) return error.UnsupportedDensePdl;
++        f.opts.dense_pdl = true;
++    }
+     f.opts.attn_split_rows = try @import("block_index.zig").attnSplitRowsEnv();
+     f.opts.attn_split_swa_rows = try @import("block_index.zig").attnSplitSwaRowsEnv();
+     f.opts.draft_attn_split_rows = try @import("block_index.zig").draftAttnSplitRowsEnv();
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 137f992b..5d9fc939 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -115,6 +115,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PF_KEEP_WS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DENSE_NON_POW2_SK", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (1 allows non-power-of-two dense split-K when sms > 48; default 0)" },
+     .{ .name = "TF_DSV41_DENSE3_MINB4", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (1 uses 4-CTA/SM M<=8 dense3 WK=4 kernels; default 0)" },
++    .{ .name = "TF_DSV41_DENSE_PDL", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_SKIP_COVERED", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_ASYNC", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (default 1 with a session disk, 0 for synchronous writes)" },
+     .{ .name = "TF_DSV41_SESSION_DELTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+diff --git a/zig/tests/cuda/pdl_launch_scan.zig b/zig/tests/cuda/pdl_launch_scan.zig
+index 1a7a2c25..c08c4349 100644
+--- a/zig/tests/cuda/pdl_launch_scan.zig
++++ b/zig/tests/cuda/pdl_launch_scan.zig
+@@ -49,6 +49,9 @@ fn x3segLinearRule() Rule {
+ fn dense3Rule() Rule {
+     return .{ .source = "zig/kernels/cuda/exl3_block/dense3.cu", .names = &.{"lanes_linear_kernel"}, .wait = "pdl_wait();", .from = "for (int m0", .weights = "load_group", .inputs = "load_a" };
+ }
++fn m8Rule() Rule {
++    return .{ .source = "zig/kernels/cuda/exl3_block/dense3_m8.cuh", .names = &.{"lanes_linear_m8_kernel"}, .wait = "pdl_wait();", .from = "const int bid", .weights = "load_group", .inputs = "load_a_lo" };
++}
+ fn lin2Rule() Rule {
+     return .{ .source = "zig/kernels/cuda/exl3_block/lin2.cu", .names = &.{ "lanes2_kernel", "lanesc_kernel" }, .wait = "pdl_wait();", .weights = "load_group", .inputs = "load_a" };
+ }
+@@ -78,7 +81,7 @@ const bindings = [_]Binding{
+     .{ .path = "zig/src/cuda/exl3.zig", .handle = "l.rot_group", .rules = &.{exlRotRule()} },
+     .{ .path = "zig/src/cuda/exl3.zig", .handle = "l.fns", .rules = &.{exlLinearRule()}, .prefix = true },
+     .{ .path = "zig/src/cuda/exl3.zig", .handle = "l.group", .rules = &.{exlLinearRule()}, .prefix = true },
+-    .{ .path = "zig/src/cuda/exl3_block_dense.zig", .handle = "f", .rules = &.{ x3segRotRule(), x3segLinearRule(), dense3Rule(), lin2Rule() } },
++    .{ .path = "zig/src/cuda/exl3_block_dense.zig", .handle = "f", .rules = &.{ x3segRotRule(), x3segLinearRule(), dense3Rule(), m8Rule(), lin2Rule() } },
+     .{ .path = "zig/src/cuda/exl3_block_dense.zig", .handle = "l2.lanesc", .rules = &.{lin2Rule()}, .prefix = true },
+     .{ .path = "zig/src/cuda/exl3_block_exl3.zig", .handle = "f", .rules = &.{x3ldRule()} },
+ };
+@@ -284,3 +287,20 @@ test "a planted missing x3seg entry wait fails the recording-driven DeepSeek sou
+     try checkText(a, x3segRotRule(), planted, planted, false, &problems);
+     try std.testing.expect(problems > 0);
+ }
++
++test "M8 launch requires pre-wait weights and post-wait input" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const rule = m8Rule();
++    const src = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, rule.source, a, .limited(2 << 20));
++    var problems: usize = 0;
++    try checkText(a, rule, src, src, false, &problems);
++    try std.testing.expectEqual(@as(usize, 0), problems);
++    for ([_][]const u8{ rule.wait, rule.weights }) |mutation| {
++        const planted = try withoutFirst(a, src, mutation);
++        problems = 0;
++        try checkText(a, rule, planted, planted, false, &problems);
++        try std.testing.expect(problems > 0);
++    }
++}

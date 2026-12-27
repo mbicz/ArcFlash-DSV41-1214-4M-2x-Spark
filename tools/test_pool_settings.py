@@ -55,7 +55,7 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
     def test_wave_defaults_and_rollbacks_on_both_ranks(self):
         for profile in ("quality", "rb-quality", "turbo", "sprint", "balanced", "strict"):
             wide = profile in ("quality", "rb-quality")
-            epi = profile != "rb-quality"
+            epi = True
             for rollback in (False, True):
                 with self.subTest(profile=profile, rollback=rollback):
                     overrides = dict(DS_HEAD2_WIDE3="0", X3LD_T8="0") if rollback else {}
@@ -64,13 +64,17 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
                     self.assertEqual(len(commands), 2)
                     expected = dict(DS_HEAD2_WIDE3=wide and not rollback, X3LD_T8=epi and not rollback,
-                                    X3LD_ISSUE=epi, LIN3=True)
+                                    X3LD_MIX8=epi and not rollback, X3LD_ISSUE=epi, LIN3=True,
+                                    PF_TABLE=True, CED_DRAFT_VALID=True, CED_DEVICE=True,
+                                    DENSE_PDL=True, QKV_COLS=True)
                     for cmd in commands:
                         for key, enabled in expected.items():
                             prefix = f"TF_DSV41_{key}="
                             self.assertEqual([x for x in cmd if x.startswith(prefix)],
                                              [prefix + "1"] if enabled else [])
                         self.assertEqual(cmd.count("TF_DSV41_PF_QK=2"), 1)
+                        self.assertEqual(cmd.count("TF_DSV41_PF_PIPE=2"), 1)
+                        self.assertEqual(cmd.count("TF_DSV41_STREAM_LAYOUT=4"), 1)
                         self.assertEqual(cmd.count(f"TF_DSV41_X3LD_EPI={int(epi)}"), 1)
                         self.assertEqual(cmd.count(f"TF_DSV41_DS_HEAD2_MAX_ROWS={40 if wide else 16}"), 1)
 

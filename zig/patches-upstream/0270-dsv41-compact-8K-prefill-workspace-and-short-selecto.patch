@@ -1,0 +1,1141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sun, 27 Dec 2026 13:56:17 -0500
+Subject: [PATCH 270/277] dsv41: compact 8K prefill workspace and
+ short-selector capacity fix (PF_ENGRAM_REUSE)
+
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 32ba2052..017a502f 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -518,6 +518,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_KV_SPLIT_DEDUP` | tool, test | other |
+ | `TF_DSV41_KV_SPLIT_EARLY` | tool, test | other |
+ | `TF_DSV41_KV_SPLIT_HISTORY` | tool, test | other |
++| `TF_DSV41_PF_ENGRAM_REUSE` | tool, test | other |
+ | `TF_DSV41_KV_SPLIT_UNION_MIB` | tool, test | other |
+ | `TF_DSV41_L2PF` | tool, test | other |
+ | `TF_DSV41_L2PF_AT` | tool, test | other |
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 22e445f9..e05fa9d4 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,9 +50,11 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 157, 77, 39, 61 }, counts);
++    try t.expectEqual([4]usize{ 157, 78, 39, 61 }, counts);
+     for ([_][]const u8{ "0", "1", "2", "3" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, true);
+     for ([_][]const u8{ "-1", "4", "one", "1.0" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, false);
++    for ([_][]const u8{ "0", "1", "2", "3", " 03 " }) |raw| try check("TF_DSV41_PF_ENGRAM_REUSE", raw, true);
++    for ([_][]const u8{ "4", "-1", "yes", "1\r" }) |raw| try check("TF_DSV41_PF_ENGRAM_REUSE", raw, false);
+     for ([_][]const u8{ "0", "1", " 1 " }) |raw| try check("TF_DSV41_X3LD_T8", raw, true);
+     for ([_][]const u8{ "2", "-1", "t8" }) |raw| try check("TF_DSV41_X3LD_T8", raw, false);
+     for ([_][]const u8{ "0", "1", "2", " 2 " }) |raw| try check("TF_DSV41_PF_QK", raw, true);
+diff --git a/zig/src/families/deepseek_v41/forward_engram.zig b/zig/src/families/deepseek_v41/forward_engram.zig
+index fba3c999..032322b3 100644
+--- a/zig/src/families/deepseek_v41/forward_engram.zig
++++ b/zig/src/families/deepseek_v41/forward_engram.zig
+@@ -24,17 +24,14 @@ pub fn engramRows(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+     const W = f.comm.world();
+     const cols = f.engramCols(h); // this rank's columns of a row
+     const bytes = 2 * n * cols;
++    const stage_view = try @import("k4_stage.zig").view(r, c, bytes, W * bytes);
+     if (f.gated) {
+         // the gate: the GPU waits for the worker's rows and copies them where the staged copy would land
+-        const send = try f.sendBuffer(r, bytes);
++        const send = if (stage_view) |v| v.send else try f.sendBuffer(r, bytes);
+         try f.gateCopy(r, L, send, n);
+-        if (f.gathered == null or f.gathered.?.len < W * bytes) {
+-            if (f.gathered) |*g| g.free();
+-            f.gathered = null;
+-            f.gathered = try cuda.DeviceBuffer.alloc(r.d, W * bytes);
+-        }
+-        try f.comm.allGather(send, f.gathered.?.ptr, n * cols, .bf16, r.stream.handle);
+-        return r.kernels.others(r.stream).gatherCols(f.gathered.?.ptr, W, n, cols, try r.tensorAddr(c.args[0].arg.t));
++        const gathered = if (stage_view) |v| v.gathered else try ensureGathered(f, r, W * bytes);
++        try f.comm.allGather(send, gathered, n * cols, .bf16, r.stream.handle);
++        return r.kernels.others(r.stream).gatherCols(gathered, W, n, cols, try r.tensorAddr(c.args[0].arg.t));
+     }
+     // an earlier copy out of this layer's staging must have left: a segment waits for it, smaller ones the stream
+     const li = std.mem.indexOfScalar(u32, h.layer_ids, L) orelse return error.NotEngram;
+@@ -42,16 +39,21 @@ pub fn engramRows(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+     const stage = &f.rows_stage[li];
+     const host = try stage.take(r.d, bytes);
+     try f.fillEngramRows(h, L, @alignCast(std.mem.bytesAsSlice(u16, host)));
+-    const send = try f.sendBuffer(r, bytes);
++    const send = if (stage_view) |v| v.send else try f.sendBuffer(r, bytes);
+     const s = r.stream.handle;
+     try stage.copyTo(.{ .d = r.d, .ptr = send, .len = bytes }, 0, r.stream);
+-    if (f.gathered == null or f.gathered.?.len < W * bytes) {
+-        if (f.gathered) |*g| g.free();
++    const gathered = if (stage_view) |v| v.gathered else try ensureGathered(f, r, W * bytes);
++    try f.comm.allGather(send, gathered, n * cols, .bf16, s);
++    return r.kernels.others(r.stream).gatherCols(gathered, W, n, cols, try r.tensorAddr(c.args[0].arg.t));
++}
++
++fn ensureGathered(f: *Forward, r: *run.Runner, bytes: usize) !u64 {
++    if (f.gathered == null or f.gathered.?.len < bytes) {
++        if (f.gathered) |*b| b.free();
+         f.gathered = null;
+-        f.gathered = try cuda.DeviceBuffer.alloc(r.d, W * bytes);
++        f.gathered = try cuda.DeviceBuffer.alloc(r.d, bytes);
+     }
+-    try f.comm.allGather(send, f.gathered.?.ptr, n * cols, .bf16, s);
+-    return r.kernels.others(r.stream).gatherCols(f.gathered.?.ptr, W, n, cols, try r.tensorAddr(c.args[0].arg.t));
++    return f.gathered.?.ptr;
+ }
+ 
+ /// This rank's columns of an Engram row (its heads' share).
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 61fc2873..b6c97e96 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -122,7 +122,8 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         const embed = r.weights.get("embed") orelse return error.MissingWeight;
+         const vocab_part = try @import("partition.zig").share(f.cfg.vocab, f.comm.rank(), W);
+         const V: usize = vocab_part.len;
+-        const rows = try f.sendBuffer(r, 2 * n * D);
++        const view = try @import("k4_stage.zig").view(r, c, 2 * n * D, 0);
++        const rows = if (view) |x| x.send else try f.sendBuffer(r, 2 * n * D);
+         try k.embedSend(f.dev_ids.?.ptr, n, embed.ptr, @intCast(vocab_part.lo), V, D, rows);
+         if (f.vision) |vr| try hooks.set.vision.?.fill(vr, r.stream, f.ids, rows, D); // rank 0: the image positions' rows (vision.fill)
+         const recv = try r.tensorAddr(c.args[1].arg.t);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index bf829450..d1cf22db 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -154,6 +154,7 @@ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
+         if (ws.plan == null) {
+             ws.alias = try @import("prefill_scratch.zig").enabled(f.opts.pf_tbo);
+             const share = try keepsShared(f);
++            ws.engram_reuse = try @import("prefill_scratch.zig").reuseEnabled(ws.alias, share, f.opts, ws.seg_rows, state(f).mode == .replay);
+             const tiers = [_]u32{ ws.seg_rows, K4.fallback_rows };
+             for (tiers, 0..) |cap, i| {
+                 if (i == 1 and ws.seg_rows != serve_knobs.pf16k_rows) break;
+@@ -164,7 +165,7 @@ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
+                 try pf_k4.planTier(f, layout, rows, layers, cap);
+                 if (share) {
+                     const before = planBytes(layout);
+-                    try k4Trim(f.gpa, layout, p, keep);
++                    try pf_k4.trimFor(f.gpa, layout, p, keep, ws.engram_reuse);
+                     log.info("prefill {d} rows: rank {d}: {d} roles shared with the forward (TF_DSV41_PF_WS_SHARE): workspace {d} -> {d} MiB", .{ cap, f.comm.rank(), keep.count(), before >> 20, planBytes(layout) >> 20 });
+                 }
+             }
+@@ -512,7 +513,9 @@ fn segmentPart(f: *Forward, ids: []const u32, head: bool, part: block_prefill.Pa
+         if (e == error.Unsupported) if (!quiet) log.warn("prefill: the {d}-row segment at {d} is not on the prefill path (block_prefill: Unsupported)", .{ n, start });
+         return e;
+     };
+-    const cs = if (big) try block_prefill.ownCallsKeep(a, plain, K4.tag, st.k4ws.activeKeep()) else plain;
++    if (!big and n <= 2048 and part == .encoder and st.k4 and st.ws_ok and replay and st.k4ws.engram_reuse == .staged)
++        _ = try pf_k4.borrowTail(a, &st.k4ws, &st.long, f.slot.workspace, plain);
++    const cs = if (big) try pf_k4.segment(a, plain, st.k4ws.activeKeep(), st.k4ws.engram_reuse) else plain;
+     try pf_k4.acquireSegment(f, big, cs);
+     // the glue reads the ids (embedding, Engram) and the pending window (positions)
+     f.ids = ids;
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+index d74919a0..6f3c8601 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -23,9 +23,22 @@ const planPrograms = pf.planPrograms;
+ 
+ /// Moves workspace roles that `forward` holds at least as large into `keep`, so the 4K program names the forward's.
+ pub fn k4Trim(gpa: std.mem.Allocator, wp: *buffers.Plan, forward: *const buffers.Plan, keep: *block_prefill.Keep) !void {
++    return trimFor(gpa, wp, forward, keep, .off);
++}
++
++const stage = @import("k4_stage.zig");
++
++pub fn trimFor(gpa: std.mem.Allocator, wp: *buffers.Plan, forward: *const buffers.Plan, keep: *block_prefill.Keep, mode: scratch.Reuse) !void {
++    // Leave the streamed selector local to the slab. A small segment can
++    // still allocate the ordinary lazy role independently at any time.
++    if (mode == .staged) try wp.hold(stage.stage_role, stage.total);
+     var i: usize = 0;
+     while (i < wp.sizes.count()) {
+         const k = wp.sizes.keys()[i];
++        if (mode == .staged and (std.mem.eql(u8, k, stage.stream_role) or std.mem.eql(u8, k, stage.stage_role))) {
++            i += 1;
++            continue;
++        }
+         const v = wp.sizes.values()[i];
+         const at = std.mem.indexOf(u8, k, K4.tag) orelse {
+             i += 1;
+@@ -129,14 +142,17 @@ pub fn workspaceBytes(f: *Forward, rows: u32) !u64 {
+     var wp: buffers.Plan = .{ .a = la.allocator() };
+     const layers = try f.backbone(la.allocator());
+     try planWorkspace(f, &wp, rows, layers);
+-    if (try keepsShared(f)) {
++    const share = try keepsShared(f);
++    const alias = try scratch.enabled(f.opts.pf_tbo);
++    const mode = try scratch.reuseEnabled(alias, share, f.opts, pf.state(f).k4ws.seg_rows, pf.state(f).mode == .replay);
++    if (share) {
+         // the same trim `plan` makes: the roles the forward's prefill programs hold already
+         var fp: buffers.Plan = .{ .a = la.allocator() };
+         try planPrograms(f, &fp, rows, layers);
+         var keep: block_prefill.Keep = .empty;
+-        try k4Trim(la.allocator(), &wp, &fp, &keep);
++        try trimFor(la.allocator(), &wp, &fp, &keep, mode);
+     }
+-    return scratch.Layout.init(&wp, try scratch.enabled(f.opts.pf_tbo)).bytes;
++    return scratch.Layout.initFor(&wp, alias, mode).bytes;
+ }
+ 
+ pub fn planBytes(wp: *const buffers.Plan) u64 {
+@@ -165,6 +181,7 @@ pub const K4 = struct {
+     ready: bool = false,
+     keep_ws: bool = false,
+     alias: bool = false,
++    engram_reuse: scratch.Reuse = .off,
+     bytes: u64 = 0,
+     allocs: u64 = 0,
+     releases: u64 = 0,
+@@ -229,8 +246,8 @@ pub fn wsAgreed(f: *Forward) !bool {
+     const ws = &st.k4ws;
+     if (ws.buf != null and ws.fallback_plan == null) return true;
+     const pl = ws.plan orelse return false;
+-    const bytes = scratch.Layout.init(&pl, ws.alias).bytes;
+-    const smaller = if (ws.fallback_plan) |*p| scratch.Layout.init(p, ws.alias).bytes else null;
++    const bytes = scratch.Layout.initFor(&pl, ws.alias, ws.engram_reuse).bytes;
++    const smaller = if (ws.fallback_plan) |*p| scratch.Layout.initFor(p, ws.alias, ws.engram_reuse).bytes else null;
+     const hard = try wsFloorGiB();
+     // A retained slab is reusable or released before the replacement is allocated.
+     const held = if (ws.buf != null) ws.bytes else 0;
+@@ -309,10 +326,31 @@ pub fn wsArg(a: std.mem.Allocator, x: calls.Arg) !calls.Arg {
+     }
+ }
+ 
+-/// Validate the actual segment before acquiring or reusing its workspace; smaller segments use the forward's roles.
++/// A short final encoder segment can reuse this slot's already bound
++/// streamed-selection view. An existing lazy allocation remains authoritative.
++pub fn borrowTail(a: std.mem.Allocator, ws: *const K4, long: *const @import("longpf.zig").State, owner: u64, cs: []calls.Call) !bool {
++    if (ws.engram_reuse != .staged or !ws.ready or !ws.alias or owner == 0 or
++        ws.allocs != owner or ws.activeRows() != serve_knobs.pf8k_rows or ws.using_fallback) return false;
++    const b = ws.buf orelse return false;
++    const z = long.lazy orelse return false;
++    if (z.buf != null or ws.bytes > b.len or ws.bytes == 0) return false;
++    const pl = ws.activePlan() orelse return false;
++    const capacity = pl.sizes.get(stage.stream_role) orelse return false;
++    if (capacity < (128 << 20) or capacity > ws.bytes or capacity < z.bytes) return false;
++    return stage.borrowTail(a, cs, capacity);
++}
++
++pub fn segment(a: std.mem.Allocator, plain: []const calls.Call, keep: *const block_prefill.Keep, mode: scratch.Reuse) ![]calls.Call {
++    const cs = try block_prefill.ownCallsKeep(a, plain, K4.tag, keep);
++    if (mode == .staged) try stage.annotate(a, cs);
++    return cs;
++}
++
++/// Validate actual segment lifetimes before acquiring or reusing its workspace.
+ pub fn acquireSegment(f: *Forward, big: bool, cs: []const calls.Call) !void {
+     if (!big) return;
+-    if (pf.state(f).k4ws.alias) try scratch.validate(cs);
++    const ws = &pf.state(f).k4ws;
++    if (ws.alias) try scratch.validateFor(cs, ws.engram_reuse);
+     try k4Acquire(f);
+ }
+ 
+@@ -323,7 +361,7 @@ pub fn k4Acquire(f: *Forward) !void {
+     defer f.slot.workspace = ws.allocs;
+     if (ws.ready) return;
+     const pl = ws.activePlan() orelse return error.Unbound;
+-    var layout = scratch.Layout.init(&pl, ws.alias);
++    var layout = scratch.Layout.initFor(&pl, ws.alias, ws.engram_reuse);
+     const total = layout.bytes;
+     // the room was agreed first (wsAgreed): every rank fits the workspace above the hard floor
+     const t0 = nowMs();
+diff --git a/zig/src/families/deepseek_v41/index_scratch.zig b/zig/src/families/deepseek_v41/index_scratch.zig
+index b348c6f6..02e4bd70 100644
+--- a/zig/src/families/deepseek_v41/index_scratch.zig
++++ b/zig/src/families/deepseek_v41/index_scratch.zig
+@@ -6,6 +6,18 @@ const block = @import("block.zig");
+ const Config = @import("config.zig").Config;
+ const longpf = @import("longpf.zig");
+ 
++/// streamSelect uses a rank-local i32 output before select_gather on uncut
++/// rows divisible by 16*world. A larger sample can take a cut instead.
++fn selectionRows(rows: u32, o: block.Options) u64 {
++    if (!o.index_tp_shard or o.world <= 1 or o.pf_tbo) return 0;
++    const idx = @import("idx_split.zig");
++    // TP2 .all always has a valid cut from min_rows onward. Other
++    // policies retain the full bound, including auto and row programs.
++    const cut = o.idx_split == .all and o.world == 2 and !o.rows;
++    const cap: u64 = if (cut) @min(rows, idx.min_rows - 1) else rows;
++    return cap / (@as(u64, o.world) * 16) * 16;
++}
++
+ /// Dispatch samples seed reachable branches; enlarge their roles and include every possible row-block position.
+ pub fn plan(p: *buffers.Plan, rows: u32, o: block.Options, cfg: *const Config, comptime tag: []const u8) !void {
+     // A TC-only sample omits this role. Fallback uses all physical rows, even
+@@ -14,6 +26,8 @@ pub fn plan(p: *buffers.Plan, rows: u32, o: block.Options, cfg: *const Config, c
+     // Ratio one bounds every compressed layer, including a row block's end.
+     const keys = @max(1, o.limit + rows);
+     const topk: i64 = cfg.index_topk;
++    const part = selectionRows(rows, o);
++    if (part > 0) try p.hold("L." ++ tag ++ "ix.sel_part", part * cfg.index_topk * @sizeOf(i32));
+     const step = @min(@as(i64, 16), longpf.plan(rows, keys, topk));
+     const count: usize = @intCast(@divFloor(@as(i64, rows) + step - 1, step));
+     for (0..count) |j| {
+@@ -50,6 +64,53 @@ pub fn plan(p: *buffers.Plan, rows: u32, o: block.Options, cfg: *const Config, c
+     };
+ }
+ 
++test "streamed row selection: short uncut maximum between samples" {
++    const t = std.testing;
++    const o = block.Options{ .world = 2, .index_tp_shard = true, .idx_split = .all, .limit = 1048576 };
++    var ar = std.heap.ArenaAllocator.init(t.allocator);
++    defer ar.deinit();
++    const a = ar.allocator();
++    for ([_]u32{ 16, 31, 32, 64, 96, 192, 223, 224, 255, 256, 2048, 8064, 16256 }) |n| {
++        var p = buffers.Plan{ .a = a };
++        const expect = @as(u64, @min(n, 224) / 32) * 16 * 512 * 4;
++        try plan(&p, n, o, &.{}, "");
++        try t.expectEqual(expect, p.sizes.get("L.ix.sel_part") orelse 0);
++        try p.hold("L.k4~ix.sel_part", 65536);
++        try plan(&p, n, o, &.{}, "k4~");
++        try t.expectEqual(@max(65536, expect), p.sizes.get("L.k4~ix.sel_part").?);
++        try p.hold("L.ix.sel_part", 1024 * 1024);
++        try plan(&p, n, o, &.{}, "");
++        try t.expectEqual(@as(u64, 1024 * 1024), p.sizes.get("L.ix.sel_part").?);
++    }
++}
++
++test "streamed row selection: bounds dominate every reachable uncut shard" {
++    const idx = @import("idx_split.zig");
++    const t = std.testing;
++    for ([_]u32{ 1, 2, 3, 4, 8 }) |world| for ([_]idx.Mode{ .all, .auto, .off }) |m| for ([_]bool{ false, true }) |mode| {
++        var o = block.Options{ .world = world, .idx_split = m, .rows = mode, .index_tp_shard = true };
++        for ([_]u32{ 32, 63, 96, 127, 192, 224, 255, 256, 1024, 2048, 4096, 8064, 16256 }) |cap| {
++            const bound = selectionRows(cap, o);
++            try t.expect(bound <= cap / world);
++            var n: u32 = 16 * world;
++            while (n <= cap) : (n += 16 * world) {
++                if (world == 2 and n >= idx.min_rows) try t.expect(idx.Cut.of(n, 1 << 56).valid());
++                for ([_]i64{ 0, 8191, 32768, 1048576, std.math.maxInt(u32) }) |start| {
++                    const keys = @max(1, @divFloor(start + n, 2));
++                    if (world == 1 or (idx.engages(m, world, mode, n, keys) and idx.Cut.of(n, start).valid())) continue;
++                    try t.expect(bound >= n / world);
++                }
++            }
++            o.pf_tbo = true;
++            try t.expectEqual(@as(u64, 0), selectionRows(cap, o));
++            o.pf_tbo = false;
++            o.index_tp_shard = false;
++            try t.expectEqual(@as(u64, 0), selectionRows(cap, o));
++            o.index_tp_shard = true;
++        }
++    };
++}
++
+ test "packed stream: bound legacy and compact buffers independently in all namespaces" {
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/families/deepseek_v41/k4_stage.zig b/zig/src/families/deepseek_v41/k4_stage.zig
+new file mode 100644
+index 00000000..568d5d8d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/k4_stage.zig
+@@ -0,0 +1,477 @@
++//! Non-owning temporary views for the TP2 8064-row CED encoder only.
++//! An explicit glue operand participates in the same interval check as
++//! every other workspace member. These pointers never enter an owner.
++const std = @import("std");
++const calls = @import("block_calls.zig");
++const buffers = @import("buffers.zig");
++pub const stage_role = "L.k4~engram.stage";
++pub const stream_role = "L.k4~ix.stream";
++pub const max_rows = 8064;
++pub const send_capacity = max_rows * 5120 * 2;
++pub const gathered_capacity = max_rows * 6144 * 2;
++pub const total = send_capacity + gathered_capacity;
++pub const marker = "k4_stage";
++const native = "tf_dsv41_attn_cuda_v1.stream_topk";
++const merge = "glue.stream_merge";
++const direct = "tf_dsv41_attn_cuda_v1.stream_view";
++fn producerName(name: []const u8) bool {
++    return std.mem.eql(u8, name, native) or std.mem.eql(u8, name, direct);
++}
++
++pub const Stage = struct { send: u64, gathered: u64 };
++
++fn is(x: calls.Arg, role: []const u8) bool {
++    return x == .t and x.t.role == .buf and std.mem.eql(u8, x.t.role.buf, role);
++}
++fn same(a: calls.Tensor, b: calls.Tensor) bool {
++    return a.dt == .i64 and b.dt == .i64 and a.offset == 0 and b.offset == 0 and a.shape.len == 3 and
++        std.mem.eql(i64, a.shape, b.shape) and std.mem.eql(i64, a.stride, b.stride) and
++        a.shape[0] > 0 and a.shape[0] <= max_rows and a.shape[1] > 0 and a.shape[1] <= 32 and (a.shape[2] == 1024 or a.shape[2] == 512) and
++        std.mem.eql(i64, a.stride, &.{ a.shape[1] * a.shape[2], a.shape[2], 1 }) and a.shape[0] * a.shape[1] <= 32768;
++}
++
++fn references(arg: calls.Arg, role: []const u8) usize {
++    switch (arg) {
++        .list => |args| {
++            var count: usize = 0;
++            for (args) |x| count += references(x, role);
++            return count;
++        },
++        .t, .opaque_table => |v| return @intFromBool(v.role == .buf and std.mem.eql(u8, v.role.buf, role)),
++        else => return 0,
++    }
++}
++fn countRefs(c: *const calls.Call, role: []const u8) usize {
++    var n: usize = 0;
++    for (c.args) |x| n += references(x.arg, role);
++    return n;
++}
++
++fn geometry(arg: calls.Arg, rows: i64, cols: i64, keys: bool) bool {
++    if (arg != .t) return false;
++    const x = arg.t;
++    return x.dt == (if (keys) @as(@TypeOf(x.dt), .i64) else .i32) and
++        std.mem.eql(i64, x.shape, &.{ rows, cols }) and std.mem.eql(i64, x.stride, &.{ cols, 1 });
++}
++
++fn matrix(a: *const calls.Call, b: *const calls.Call) bool {
++    const qi = a.args[0].arg;
++    const buf = a.args[5].arg.t;
++    const rows = buf.shape[0];
++    const packed_out = buf.shape[2] == 512;
++    if (b.args.len != (if (packed_out) @as(usize, 3) else 4)) return false;
++    if (std.mem.eql(u8, a.name, direct)) {
++        if (!packed_out or a.args[2].arg != .t or a.args[4].arg != .none or
++            a.args[6].arg != .i or a.args[6].arg.i != 0) return false;
++        const tiled_keys = a.args[2].arg.t;
++        if (tiled_keys.role != .buf or !std.mem.endsWith(u8, tiled_keys.role.buf, "ix.keys") or
++            tiled_keys.dt != .u8 or tiled_keys.offset != 0 or tiled_keys.shape.len != 2 or
++            tiled_keys.shape[0] < buf.shape[1] * 128 or tiled_keys.shape[0] > 4096 or @mod(tiled_keys.shape[0], 128) != 0 or
++            tiled_keys.shape[1] != 16896 or !std.mem.eql(i64, tiled_keys.stride, &.{ 16896, 1 })) return false;
++    }
++    return qi == .t and qi.t.dt == .bf16 and std.mem.eql(i64, qi.t.shape, &.{ rows, 32, 128 }) and
++        std.mem.eql(i64, qi.t.stride, &.{ 4096, 128, 1 }) and geometry(b.args[1].arg, rows, 512, false) and (packed_out or geometry(b.args[3].arg, rows, buf.shape[1] * 512, true));
++}
++
++/// Require the native four-row producer, which fills the first 512
++/// positions even for empty splits. The merge only reads those positions.
++fn checkStream(cs: []const calls.Call, i: usize, role: []const u8) !void {
++    if (i + 1 >= cs.len) return error.BadStreamStage;
++    const a = cs[i];
++    const b = cs[i + 1];
++    if (!producerName(a.name) or a.glue or a.triton or a.args.len != 9 or a.args[7].arg != .i or a.args[7].arg.i != 16384 or a.args[8].arg != .i or a.args[8].arg.i != 2 or !is(a.args[5].arg, role) or
++        !std.mem.eql(u8, b.name, merge) or !b.glue or b.begin != .none or (b.args.len != 4 and b.args.len != 3) or !is(b.args[0].arg, role) or
++        b.args[2].arg != .i or b.args[2].arg.i != 512 or
++        countRefs(&a, role) != 1 or countRefs(&b, role) != 1 or !same(a.args[5].arg.t, b.args[0].arg.t) or !matrix(&a, &b)) return error.BadStreamStage;
++}
++
++fn hasTagged(x: calls.Arg) bool {
++    return switch (x) {
++        .t, .opaque_table => |v| v.role == .buf and std.mem.indexOf(u8, v.role.buf, "k4~") != null,
++        .list => |args| for (args) |item| {
++            if (hasTagged(item)) break true;
++        } else false,
++        else => false,
++    };
++}
++
++// Called only for a new, ordinary encoder slice in its own arena. Inspect
++// the entire schedule first. Unknown uses keep the ordinary lazy buffer.
++pub fn borrowTail(a: std.mem.Allocator, cs: []calls.Call, capacity: u64) !bool {
++    if (capacity < 128 << 20) return false;
++    const bare = @import("longpf.zig").lazy_role;
++    var operands: usize = 0;
++    var next = false;
++    for (cs, 0..) |*c, i| {
++        for (c.args) |x| if (hasTagged(x.arg)) return false;
++        if (next) {
++            next = false;
++            continue;
++        }
++        if (countRefs(c, bare) == 0) continue;
++        checkStream(cs, i, bare) catch return false;
++        for (cs[i..][0..2]) |q| {
++            if (q.side or q.defer_side or q.fork or q.join or q.wait != 0 or q.mark != 0 or q.defer_join) return false;
++        }
++        next = true;
++        if (c.args[5].arg.t.shape[2] == 1024 and capacity < 256 << 20) return false;
++        operands = try std.math.add(usize, operands, c.args.len + cs[i + 1].args.len);
++    }
++    if (next or operands == 0) return false;
++    // Allocate prior to mutating any caller-visible operand. The two
++    // rewritten descriptors outlive issue and never enter the program cache.
++    const fresh = try a.alloc(calls.Named, operands);
++    var j: usize = 0;
++    for (cs) |*c| {
++        const idx: usize = if (producerName(c.name)) 5 else if (std.mem.eql(u8, c.name, merge)) 0 else continue;
++        if (c.args.len <= idx or !is(c.args[idx].arg, bare)) continue;
++        const args = fresh[j..][0..c.args.len];
++        @memcpy(args, c.args);
++        args[idx].arg.t.role.buf = stream_role;
++        c.args = args;
++        j += args.len;
++    }
++    std.debug.assert(j == fresh.len);
++    return true;
++}
++
++pub fn annotate(a: std.mem.Allocator, cs: []calls.Call) !void {
++    // A single normal CED piece. Graphs and multi-piece emits never use this hook.
++    for (cs, 0..) |*c, i| {
++        const embedding = std.mem.eql(u8, c.name, "glue.embed");
++        if (!embedding and !std.mem.eql(u8, c.name, "glue.engram_rows")) continue;
++        if (!c.glue or c.args.len != 2 or c.side or c.defer_side or c.fork or c.join) return error.BadExchangeStage;
++        if (embedding) {
++            if (i > 2 or !is(c.args[1].arg, "w.k4~recv.moe")) return error.BadExchangeStage;
++        } else if (!is(c.args[0].arg, "L.k4~engram.rows")) return error.BadExchangeStage;
++        const args = try a.alloc(calls.Named, 3);
++        @memcpy(args[0..2], c.args);
++        args[2] = .{ .name = marker, .arg = .{ .t = .{ .role = .{ .buf = stage_role }, .dt = .u8, .shape = &.{total}, .stride = &.{1} } } };
++        c.args = args;
++    }
++}
++
++/// Fail before allocation or first issue. Refuse an unexpected side call,
++/// a bare stream reference, a hidden exchange or a second use of a result.
++pub fn validate(cs: []const calls.Call) !void {
++    const lp = @import("longpf.zig");
++    var expect_merge = false;
++    for (cs, 0..) |*c, i| {
++        const row = cs[i..][0..1];
++        if (lp.names(row, lp.lazy_role)) return error.UnboundStreamStage;
++        if (lp.names(row, stream_role)) {
++            if (!expect_merge) try checkStream(cs, i, stream_role);
++            expect_merge = !expect_merge;
++        } else if (expect_merge) return error.BadStreamStage;
++        const io = std.mem.eql(u8, c.name, "glue.embed") or std.mem.eql(u8, c.name, "glue.engram_rows");
++        if (io != lp.names(row, stage_role) or (io and !valid(c))) return error.BadExchangeStage;
++        if (std.mem.eql(u8, c.name, "glue.exchange_f32")) return error.BadExchangeStage;
++    }
++    if (expect_merge) return error.BadStreamStage;
++}
++
++fn valid(c: *const calls.Call) bool {
++    if (!c.glue or c.side or c.defer_side or c.fork or c.join or c.args.len != 3 or !std.mem.eql(u8, c.args[2].name, marker) or countRefs(c, stage_role) != 1) return false;
++    if (std.mem.eql(u8, c.name, "glue.embed")) {
++        if (!is(c.args[1].arg, "w.k4~recv.moe")) return false;
++    } else if (!std.mem.eql(u8, c.name, "glue.engram_rows") or !is(c.args[0].arg, "L.k4~engram.rows")) return false;
++    const v = c.args[2].arg;
++    return is(v, stage_role) and v.t.dt == .u8 and v.t.offset == 0 and
++        std.mem.eql(i64, v.t.shape, &.{total}) and std.mem.eql(i64, v.t.stride, &.{1});
++}
++
++pub fn view(r: anytype, c: *const calls.Call, send: usize, gathered: usize) !?Stage {
++    if (c.args.len != 3 or !std.mem.eql(u8, c.args[2].name, marker)) return null;
++    if (!valid(c) or send > send_capacity or gathered > gathered_capacity) return error.BadExchangeStage;
++    const base = try r.tensorAddr(c.args[2].arg.t);
++    if (base == 0 or base % 256 != 0 or base > std.math.maxInt(u64) - total) return error.BadExchangeStage;
++    return .{ .send = base, .gathered = base + send_capacity };
++}
++
++const t = std.testing;
++fn buffer(name: []const u8) calls.Named {
++    return .{ .arg = .{ .t = .{ .role = .{ .buf = name }, .dt = .bf16, .shape = &.{1}, .stride = &.{1} } } };
++}
++const Stub = struct {
++    tag: u64,
++    pub fn tensorAddr(self: @This(), v: calls.Tensor) !u64 {
++        if (!std.mem.eql(u8, v.role.buf, stage_role)) return error.UnknownRole;
++        return self.tag;
++    }
++};
++
++test "K4 staging: exchange views bound only to annotated glue and isolated inside the slab" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const names = [_][]const u8{ "glue.embed", "glue.engram_rows" };
++    for (names, 0..) |nm, h| {
++        var args = [_]calls.Named{ buffer("L.k4~engram.rows"), buffer("w.k4~recv.moe") };
++        if (h == 1) args[1] = .{ .arg = .{ .i = 14 } };
++        var cs = [_]calls.Call{.{ .name = nm, .glue = true, .triton = false, .args = &args }};
++        const good = Stub{ .tag = 0x100000000 };
++        try t.expect(try view(good, &cs[0], send_capacity, gathered_capacity) == null);
++        try t.expectError(error.BadExchangeStage, validate(&cs));
++        try annotate(arena.allocator(), &cs);
++        try validate(&cs);
++        try t.expectEqualStrings(marker, cs[0].args[2].name);
++        for (2049..max_rows + 1) |n| {
++            const bytes = if (h == 0) n * 10240 else n * 6144;
++            const gathered = if (h == 0) 0 else n * 12288;
++            const first = (try view(good, &cs[0], bytes, gathered)).?;
++            try t.expectEqual(good.tag, first.send);
++            try t.expect(first.send + bytes <= first.gathered and first.gathered + gathered <= good.tag + total);
++        }
++        for ([_]u64{ 0, 1, 0x100000080, std.math.maxInt(u64) - 255 }) |addr| try t.expectError(error.BadExchangeStage, view(Stub{ .tag = addr }, &cs[0], send_capacity, gathered_capacity));
++        try t.expectError(error.BadExchangeStage, view(good, &cs[0], send_capacity + 1, 0));
++        try t.expectError(error.BadExchangeStage, view(good, &cs[0], 1, gathered_capacity + 1));
++        try t.expectError(error.BadExchangeStage, annotate(arena.allocator(), &cs));
++        var changed = try arena.allocator().dupe(calls.Named, cs[0].args);
++        cs[0].args = changed;
++        changed[2].arg.t.offset = 16;
++        try t.expectError(error.BadExchangeStage, validate(&cs));
++        try t.expectError(error.BadExchangeStage, view(good, &cs[0], 1, 1));
++        changed[2].arg.t.offset = 0;
++        cs[0].name = "glue.unrelated";
++        try t.expectError(error.BadExchangeStage, validate(&cs));
++        cs[0].name = nm;
++        changed[0] = changed[2];
++        try t.expectError(error.BadExchangeStage, validate(&cs));
++    }
++}
++
++test "K4 staging: stock roles cannot accidentally opt in" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    for ([_][]const u8{ "glue.embed", "glue.engram_rows" }) |nm| {
++        var args = [_]calls.Named{ buffer("L.engram.rows"), buffer("w.recv.moe") };
++        var cs = [_]calls.Call{.{ .name = nm, .glue = true, .triton = false, .args = &args }};
++        try t.expectError(error.BadExchangeStage, annotate(arena.allocator(), &cs));
++        try t.expectEqual(@as(usize, 2), cs[0].args.len);
++        args = .{ buffer("L.k4~engram.rows"), buffer("w.k4~recv.moe") };
++        inline for (.{ "side", "defer_side", "fork", "join" }) |key| {
++            @field(cs[0], key) = true;
++            try t.expectError(error.BadExchangeStage, annotate(arena.allocator(), &cs));
++            @field(cs[0], key) = false;
++        }
++    }
++}
++
++test "K4 staging: native first half and immediate exact merge only" {
++    const scratch = @import("prefill_scratch.zig");
++    const b = calls.Arg{ .t = .{ .role = .{ .buf = stream_role }, .dt = .i64, .shape = &.{ 1024, 32, 1024 }, .stride = &.{ 32768, 1024, 1 } } };
++    var producer: [9]calls.Named = @splat(.{ .arg = .none });
++    producer[0] = .{ .arg = .{ .t = .{ .role = .{ .buf = "L.k4~qi" }, .dt = .bf16, .shape = &.{ 1024, 32, 128 }, .stride = &.{ 4096, 128, 1 } } } };
++    producer[5] = .{ .arg = b };
++    producer[7] = .{ .arg = .{ .i = 16384 } };
++    producer[8] = .{ .arg = .{ .i = 2 } };
++    const selection = calls.Named{ .arg = .{ .t = .{ .role = .{ .buf = "w.k4~selection" }, .dt = .i32, .shape = &.{ 1024, 512 }, .stride = &.{ 512, 1 } } } };
++    const merged = calls.Named{ .arg = .{ .t = .{ .role = .{ .buf = "L.k4~ix.keys" }, .dt = .i64, .shape = &.{ 1024, 16384 }, .stride = &.{ 16384, 1 } } } };
++    var consumer = [_]calls.Named{ .{ .arg = b }, selection, .{ .arg = .{ .i = 512 } }, merged };
++    var cs = [_]calls.Call{ .{ .name = native, .triton = false, .args = &producer }, .{ .name = merge, .glue = true, .triton = false, .args = &consumer } };
++    try validate(&cs);
++    try scratch.validateFor(&cs, .staged);
++    try t.expectError(error.BadStreamStage, validate(cs[0..1]));
++    try t.expectError(error.BadStreamStage, validate(cs[1..]));
++    consumer[2].arg.i = 1024;
++    try t.expectError(error.BadStreamStage, validate(&cs));
++    consumer[2].arg.i = 512;
++    consumer[0].arg.t.offset = 8;
++    try t.expectError(error.BadStreamStage, validate(&cs));
++    consumer[0].arg = b;
++    consumer[1].arg = b;
++    try t.expectError(error.BadStreamStage, validate(&cs));
++    consumer[1] = selection;
++    consumer[1].arg.t.shape = &.{ 1025, 512 };
++    try t.expectError(error.BadStreamStage, validate(&cs));
++    consumer[1] = selection;
++    consumer[3].arg.t.stride = &.{ 2, 1 };
++    try t.expectError(error.BadStreamStage, validate(&cs));
++    consumer[3] = merged;
++    producer[0].arg.t.shape = &.{ 1023, 32, 128 };
++    try t.expectError(error.BadStreamStage, validate(&cs));
++    producer[0].arg.t.shape = &.{ 1024, 32, 128 };
++    const opaque_arg = calls.Arg{ .opaque_table = b.t };
++    producer[3].arg = .{ .list = &.{.{ .list = &.{opaque_arg} }} };
++    try t.expectError(error.BadStreamStage, validate(&cs));
++    producer[3].arg = .none;
++    producer[5].arg.t.role.buf = "L.ix.stream";
++    try t.expectError(error.UnboundStreamStage, validate(&cs));
++    producer[5].arg = b;
++    producer[8].arg.i = 4;
++    try t.expectError(error.BadStreamStage, validate(&cs));
++    producer[8].arg.i = 2;
++    cs[1].begin = .layer;
++    try t.expectError(error.BadStreamStage, validate(&cs));
++    cs[1].begin = .none;
++    cs[0].side = true;
++    try t.expectError(error.ScratchAsyncLifetime, scratch.validateFor(&cs, .staged));
++    cs[0].side = false;
++    cs[0].name = "_stream_rb4";
++    try t.expectError(error.BadStreamStage, validate(&cs));
++    cs[0].name = native;
++    var other = [_]calls.Named{buffer("L.k4~o")};
++    const c = calls.Call{ .name = "output", .args = &other, .triton = false };
++    const overlap = [_]calls.Call{ c, cs[0], cs[1], c };
++    try t.expectError(error.ScratchLifetimeOverlap, scratch.validateFor(&overlap, .staged));
++    try scratch.validateFor(overlap[1..], .staged);
++}
++
++test "K4 staging: reserved stream and stage bypass K4 trim, unchanged base binding" {
++    const tier = @import("forward_prefill_k4.zig");
++    const pf = @import("block_prefill.zig");
++    const sc = @import("prefill_scratch.zig");
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var base: buffers.Plan = .{ .a = a };
++    try base.hold("L.ix.stream", 256 << 20);
++    try base.hold("L.tiny", 512);
++    for ([_]sc.Reuse{ .off, .kv, .all, .staged }) |mode| {
++        var wp: buffers.Plan = .{ .a = a };
++        var keep: pf.Keep = .empty;
++        try wp.hold(stream_role, 256 << 20);
++        try wp.hold("L.k4~tiny", 128);
++        try wp.hold("s.k4~ex.z", 495839232);
++        try tier.trimFor(a, &wp, &base, &keep, mode);
++        try t.expect(keep.contains("L.tiny"));
++        try t.expectEqual(mode != .staged, keep.contains("L.ix.stream"));
++        try t.expectEqual(mode == .staged, wp.sizes.contains(stage_role));
++        try t.expectEqual(mode == .staged, wp.sizes.contains(stream_role));
++        try t.expectEqual(@as(u64, 495839232), sc.Layout.initFor(&wp, true, mode).bytes);
++        try t.expectEqual(@as(u64, 256 << 20), base.sizes.get("L.ix.stream").?);
++    }
++}
++
++test "K4 staging: reject hidden untagged readers and implicit exchange scratch" {
++    var extra = buffer("L.ix.stream");
++    var nested = [_]calls.Named{.{ .arg = .{ .list = &.{.{ .opaque_table = extra.arg.t }} } }};
++    var cs = [_]calls.Call{.{ .args = &nested, .name = "other", .triton = false }};
++    try t.expectError(error.UnboundStreamStage, validate(&cs));
++    extra.arg.t.role.buf = stage_role;
++    nested[0].arg = .{ .list = &.{extra.arg} };
++    try t.expectError(error.BadExchangeStage, validate(&cs));
++    cs[0].args = &.{};
++    cs[0].name = "glue.exchange_f32";
++    try t.expectError(error.BadExchangeStage, validate(&cs));
++}
++
++test "K4 staging: tail gets only two redirected operands per pair on its own active slab" {
++    const k4 = @import("forward_prefill_k4.zig");
++    const lp = @import("longpf.zig");
++    var ar = std.heap.ArenaAllocator.init(t.allocator);
++    defer ar.deinit();
++    const a = ar.allocator();
++    var plan = buffers.Plan{ .a = a };
++    try plan.hold(stream_role, 256 << 20);
++    const stream = calls.Arg{ .t = .{ .role = .{ .buf = lp.lazy_role }, .dt = .i64, .shape = &.{ 248, 1, 1024 }, .stride = &.{ 1024, 1024, 1 } } };
++    var prod: [9]calls.Named = @splat(.{ .arg = .none });
++    prod[0] = .{ .arg = .{ .t = .{ .role = .{ .buf = "L.qi" }, .dt = .bf16, .shape = &.{ 248, 32, 128 }, .stride = &.{ 4096, 128, 1 } } } };
++    prod[5] = .{ .arg = stream };
++    prod[7].arg = .{ .i = 16384 };
++    prod[8].arg = .{ .i = 2 };
++    var read = [_]calls.Named{ .{ .arg = stream }, .{ .arg = .{ .t = .{ .role = .{ .buf = "L.ix.sel_part" }, .dt = .i32, .shape = &.{ 248, 512 }, .stride = &.{ 512, 1 } } } }, .{ .arg = .{ .i = 512 } }, .{ .arg = .{ .t = .{ .role = .{ .buf = "L.ix.keys" }, .dt = .i64, .shape = &.{ 248, 512 }, .stride = &.{ 512, 1 } } } } };
++    const c0 = calls.Call{ .name = native, .args = &prod, .triton = false };
++    const c1 = calls.Call{ .name = merge, .args = &read, .glue = true, .triton = false };
++    var cs = [_]calls.Call{ c0, c1, .{ .name = "other", .args = &.{}, .triton = true }, c0, c1 };
++    var base = @as(@import("cuda").DeviceBuffer, undefined);
++    base.len = 3096 << 20;
++    var ws = k4.K4{ .engram_reuse = .staged, .plan = plan, .ready = true, .alias = true, .buf = base, .allocs = 4, .bytes = base.len, .seg_rows = 8064 };
++    var ls = lp.State{ .lazy = .{ .bytes = 256 << 20 } };
++    try t.expect(!try k4.borrowTail(a, &ws, &ls, 3, &cs));
++    try t.expect(!try k4.borrowTail(a, &ws, &ls, 0, &cs));
++    for ([_]@import("prefill_scratch.zig").Reuse{ .off, .kv, .all }) |mode| {
++        ws.engram_reuse = mode;
++        try t.expect(!try k4.borrowTail(a, &ws, &ls, 4, &cs));
++    }
++    ws.engram_reuse = .staged;
++    inline for (.{ "ready", "alias", "using_fallback" }) |field| {
++        @field(ws, field) = !@field(ws, field);
++        try t.expect(!try k4.borrowTail(a, &ws, &ls, 4, &cs));
++        @field(ws, field) = !@field(ws, field);
++    }
++    ws.buf = null;
++    try t.expect(!try k4.borrowTail(a, &ws, &ls, 4, &cs));
++    ws.buf = base;
++    ls.lazy = null;
++    try t.expect(!try k4.borrowTail(a, &ws, &ls, 4, &cs));
++    ls.lazy = .{ .bytes = 256 << 20, .buf = base };
++    try t.expect(!try k4.borrowTail(a, &ws, &ls, 4, &cs));
++    ls.lazy = .{ .bytes = 257 << 20 };
++    try t.expect(!try k4.borrowTail(a, &ws, &ls, 4, &cs));
++    ls.lazy.?.bytes = 256 << 20;
++    try t.expect(!try k4.borrowTail(a, &ws, &ls, 4, cs[0..4]));
++    inline for (.{ "side", "fork", "defer_side", "join", "defer_join" }) |field| {
++        @field(cs[4], field) = true;
++        try t.expect(!try k4.borrowTail(a, &ws, &ls, 4, &cs));
++        @field(cs[4], field) = false;
++    }
++    var bad = [_]calls.Named{buffer("L.k4~o")};
++    cs[2].args = &bad;
++    try t.expect(!try k4.borrowTail(a, &ws, &ls, 4, &cs));
++    bad[0].arg = .{ .list = &.{.{ .opaque_table = stream.t }} };
++    try t.expect(!try k4.borrowTail(a, &ws, &ls, 4, &cs));
++    cs[2].args = &.{};
++    var zero = std.heap.FixedBufferAllocator.init(&.{});
++    try t.expectError(error.OutOfMemory, k4.borrowTail(zero.allocator(), &ws, &ls, 4, &cs));
++    try t.expect(!lp.names(&cs, stream_role));
++    try t.expect(try k4.borrowTail(a, &ws, &ls, 4, &cs));
++    try t.expect(!lp.names(&cs, lp.lazy_role));
++    try t.expect(is(prod[5].arg, lp.lazy_role) and is(read[0].arg, lp.lazy_role));
++    try t.expect(!try k4.borrowTail(a, &ws, &ls, 4, &cs));
++    try t.expect(lp.names(&.{ c0, c1 }, lp.lazy_role));
++    try t.expect(ls.lazy.?.buf == null and ls.lazy.?.allocs == 0);
++    for ([_]usize{ 0, 3 }) |j| try checkStream(&cs, j, stream_role);
++}
++
++test "K4 staging: the bound must hold the matching producer and exact merge arity" {
++    var slab = std.heap.ArenaAllocator.init(t.allocator);
++    defer slab.deinit();
++    const alloc = slab.allocator();
++    const bare = @import("longpf.zig").lazy_role;
++    const tile = calls.Arg{ .t = .{ .role = .{ .buf = "L.ix.keys" }, .dt = .u8, .shape = &.{ 4096, 16896 }, .stride = &.{ 16896, 1 } } };
++    const compact = calls.Arg{ .t = .{ .role = .{ .buf = bare }, .dt = .i64, .shape = &.{ 1024, 32, 512 }, .stride = &.{ 16384, 512, 1 } } };
++    const padded = calls.Arg{ .t = .{ .role = .{ .buf = bare }, .dt = .i64, .shape = &.{ 1024, 32, 1024 }, .stride = &.{ 32768, 1024, 1 } } };
++    var read = [_]calls.Named{
++        .{ .arg = compact },
++        .{ .arg = .{ .t = .{ .role = .{ .buf = "w.sel2" }, .dt = .i32, .shape = &.{ 1024, 512 }, .stride = &.{ 512, 1 } } } },
++        .{ .arg = .{ .i = 512 } },
++        .{ .arg = .{ .t = .{ .role = .{ .buf = "L.ix.keys" }, .dt = .i64, .shape = &.{ 1024, 16384 }, .stride = &.{ 16384, 1 } } } },
++    };
++    var prod: [9]calls.Named = @splat(.{ .arg = .none });
++    prod[0].arg = .{ .t = .{ .role = .{ .buf = "L.qi" }, .dt = .bf16, .shape = &.{ 1024, 32, 128 }, .stride = &.{ 4096, 128, 1 } } };
++    prod[2].arg = tile;
++    prod[5].arg = compact;
++    prod[6].arg = .{ .i = 0 };
++    prod[7].arg = .{ .i = 16384 };
++    prod[8].arg = .{ .i = 2 };
++    const first = calls.Call{ .name = direct, .args = &prod, .triton = false };
++    const last = calls.Call{ .name = merge, .args = read[0..3], .glue = true, .triton = false };
++    var cs = [_]calls.Call{ first, last };
++    try t.expect(!try borrowTail(alloc, &cs, (128 << 20) - 1));
++    cs[1].args = &read;
++    try t.expect(!try borrowTail(alloc, &cs, 256 << 20));
++    cs[1] = last;
++    prod[2].arg.t.shape = &.{ 3968, 16896 };
++    try t.expect(!try borrowTail(alloc, &cs, 128 << 20));
++    prod[2].arg = tile;
++    prod[6].arg.i = 7;
++    try t.expect(!try borrowTail(alloc, &cs, 128 << 20));
++    prod[6].arg.i = 0;
++    try t.expect(try borrowTail(alloc, &cs, 128 << 20));
++    try checkStream(&cs, 0, stream_role);
++    try t.expect(is(prod[5].arg, bare) and is(read[0].arg, bare));
++    var pair = [_]calls.Call{ first, last };
++    pair[0].name = native;
++    prod[2].arg = .none;
++    try t.expect(try borrowTail(alloc, &pair, 128 << 20));
++    try checkStream(&pair, 0, stream_role);
++    var legacy = [_]calls.Call{ first, last };
++    legacy[0].name = native;
++    prod[5].arg = padded;
++    read[0].arg = padded;
++    try t.expect(!try borrowTail(alloc, &legacy, 256 << 20));
++    legacy[1].args = &read;
++    try t.expect(!try borrowTail(alloc, &legacy, 128 << 20));
++    try t.expect(try borrowTail(alloc, &legacy, 256 << 20));
++    try checkStream(&legacy, 0, stream_role);
++}
+diff --git a/zig/src/families/deepseek_v41/mhc_split.zig b/zig/src/families/deepseek_v41/mhc_split.zig
+index 946bcbb9..9692e69e 100644
+--- a/zig/src/families/deepseek_v41/mhc_split.zig
++++ b/zig/src/families/deepseek_v41/mhc_split.zig
+@@ -90,6 +90,9 @@ pub fn combineAgreement(base: ?[32]u8, get: Get) ?[32]u8 {
+     }
+     flags = foldFlag(flags, "TF_DSV41_SHARED16_COMBINE", get("TF_DSV41_SHARED16_COMBINE"));
+     flags = foldFlag(flags, "TF_DSV41_GM_FIXED", get("TF_DSV41_GM_FIXED"));
++    const rkey = "TF_DSV41_PF_ENGRAM_REUSE";
++    const reuse = @import("sys").environment.value(u8, "TF_DSV41_PF_ENGRAM_REUSE", get("TF_DSV41_PF_ENGRAM_REUSE"), 0) catch return foldValue(flags, rkey, "invalid");
++    if (reuse != 0) flags = foldValue(flags, rkey, &.{reuse});
+     const qkey = "TF_DSV41_PF_QK";
+     const qk = @import("sys").environment.value(u8, "TF_DSV41_PF_QK", get("TF_DSV41_PF_QK"), 0) catch return foldValue(flags, qkey, "invalid");
+     if (qk != 0) flags = foldValue(flags, qkey, &.{qk});
+@@ -233,7 +236,7 @@ test "TP agreement gates every bulk prefix geometry input on the opt-in" {
+     }
+ }
+ 
+-test "TP agreement distinguishes all nine preset controls and both active PF_QK modes" {
++test "TP agreement distinguishes all preset controls and both PF_QK and Engram reuse modes" {
+     const Mock = struct {
+         var key: []const u8 = undefined;
+         var raw: ?[]const u8 = null;
+@@ -252,12 +255,13 @@ test "TP agreement distinguishes all nine preset controls and both active PF_QK
+         "TF_DSV41_SHARED16_COMBINE", "TF_DSV41_GM_FIXED", "TF_DSV41_ENGRAM_X8_TP",
+         "TF_DSV41_KV_BULK_PREFIX",   "TF_DSV41_LIN3",     "TF_DSV41_X3LD_ISSUE",
+         "TF_DSV41_DS_HEAD2_WIDE3",   "TF_DSV41_X3LD_T8",  "TF_DSV41_PF_QK",
++        "TF_DSV41_PF_ENGRAM_REUSE",
+     };
+-    var seen: [keys.len + 1][32]u8 = undefined;
++    var seen: [keys.len + 3][32]u8 = undefined;
+     var n: usize = 0;
+     for (keys) |key| {
+         Mock.key = key;
+-        const limit: usize = if (std.mem.endsWith(u8, key, "PF_QK")) 2 else 1;
++        const limit: usize = if (std.mem.endsWith(u8, key, "PF_ENGRAM_REUSE")) 3 else if (std.mem.endsWith(u8, key, "PF_QK")) 2 else 1;
+         try t.expectEqual(null, Mock.digest(null));
+         try t.expectEqual(null, Mock.digest("0"));
+         if (limit > 1) try t.expectEqual(null, Mock.digest(" 00 "));
+diff --git a/zig/src/families/deepseek_v41/prefill_scratch.zig b/zig/src/families/deepseek_v41/prefill_scratch.zig
+index 68c60f5e..7ca3e885 100644
+--- a/zig/src/families/deepseek_v41/prefill_scratch.zig
++++ b/zig/src/families/deepseek_v41/prefill_scratch.zig
+@@ -4,7 +4,41 @@ const buffers = @import("buffers.zig");
+ const calls = @import("block_calls.zig");
+ 
+ pub const members = [_][]const u8{ "L.k4~q", "L.k4~z", "s.k4~ex.xg", "L.k4~o", "s.k4~ex.z" };
+-const groups = [_]usize{ 0, 0, 0, 1, 1 };
++// On the main stream both Engram layers consume kv before attention or
++// expert output. Optionally reuse the query group for the projection
++// input, then the gather buffer. Never alias either with the projection.
++// Every segment checks actual emitted lifetimes before binding a view.
++pub const Reuse = enum(u8) {
++    off,
++    kv,
++    all,
++    staged,
++    fn count(mode: Reuse) usize {
++        return switch (mode) {
++            .off => members.len,
++            .kv => members.len + 1,
++            .all => members.len + 3,
++            .staged => extended.len,
++        };
++    }
++};
++pub const extended = members ++ [_][]const u8{ "L.k4~engram.kv", "L.k4~engram.rows", "L.k4~engram.recv", stage.stage_role, stage.stream_role };
++const stage = @import("k4_stage.zig");
++const groups = [_]usize{ 0, 0, 0, 1, 1, 1, 0, 0, 1, 1 };
++
++pub fn compatible(o: @import("block.zig").Options, rows: u32, replay: bool) bool {
++    return replay and rows == @import("serve_knobs.zig").pf8k_rows and
++        o.world == 2 and !o.pf_tbo and o.format == .exl3 and !o.front_stage and
++        o.gm_fp8 and o.gm_fp8_v2 and o.gm_v2 == .one and o.pf_dense_fp8 and
++        o.attn_pf_cuda and o.mhc_pf_split and o.pf_overlap == 0 and !o.pf_overlap_site;
++}
++
++pub fn reuseEnabled(alias: bool, share: bool, o: @import("block.zig").Options, rows: u32, replay: bool) !Reuse {
++    if (!alias or !share or !compatible(o, rows, replay)) return .off;
++    const mode: Reuse = @fromBackingInt(@intCast(try @import("sys").environment.read(u8, "TF_DSV41_PF_ENGRAM_REUSE", 0)));
++    if (mode == .staged and (o.stream_rb != 4 or o.limit > 1048576 or !o.index_tp_shard)) return .off;
++    return mode;
++}
+ 
+ /// TF_DSV41_PF_SCRATCH_ALIAS=1: the members share their groups' bytes; PF_TBO's overlapped pieces never alias.
+ pub fn enabled(tbo: bool) !bool {
+@@ -15,24 +49,29 @@ pub fn active(raw: ?[]const u8, tbo: bool) !bool {
+     return !tbo and try @import("sys").environment.value(bool, "TF_DSV41_PF_SCRATCH_ALIAS", raw, false);
+ }
+ 
+-fn member(role: []const u8) ?usize {
+-    for (members, 0..) |name, i| if (std.mem.eql(u8, role, name)) return i;
++fn member(role: []const u8, engram_reuse: Reuse) ?usize {
++    for (extended[0..engram_reuse.count()], 0..) |name, i| if (std.mem.eql(u8, role, name)) return i;
+     return null;
+ }
+ 
+ pub const Layout = struct {
+     on: bool,
++    engram_reuse: Reuse = .off,
+     bytes: u64 = 0,
+     at: u64 = 0,
+     size: [2]u64 = @splat(0),
+     base: [2]?u64 = @splat(null),
+ 
+     pub fn init(p: *const buffers.Plan, on: bool) Layout {
+-        var l: Layout = .{ .on = on };
++        return initFor(p, on, .off);
++    }
++
++    pub fn initFor(p: *const buffers.Plan, on: bool, engram_reuse: Reuse) Layout {
++        var l: Layout = .{ .on = on, .engram_reuse = if (on) engram_reuse else .off };
+         for (p.sizes.keys(), p.sizes.values()) |role, bytes| {
+             if (std.mem.indexOf(u8, role, "k4~") == null) continue;
+             const n = std.mem.alignForward(u64, bytes, 256);
+-            if (on) if (member(role)) |i| {
++            if (on) if (member(role, engram_reuse)) |i| {
+                 l.size[groups[i]] = @max(l.size[groups[i]], n);
+                 continue;
+             };
+@@ -44,7 +83,7 @@ pub const Layout = struct {
+ 
+     /// Called in plan order, exactly once per K4 role; off retains every original aligned offset.
+     pub fn next(l: *Layout, role: []const u8, bytes: u64) u64 {
+-        if (l.on) if (member(role)) |i| {
++        if (l.on) if (member(role, l.engram_reuse)) |i| {
+             const g = groups[i];
+             if (l.base[g]) |at| return at;
+             const at = l.at;
+@@ -60,7 +99,7 @@ pub const Layout = struct {
+ 
+ fn touches(x: calls.Arg, i: usize) bool {
+     return switch (x) {
+-        .t, .opaque_table => |t| t.role == .buf and std.mem.eql(u8, t.role.buf, members[i]),
++        .t, .opaque_table => |t| t.role == .buf and std.mem.eql(u8, t.role.buf, extended[i]),
+         .list => |xs| for (xs) |y| {
+             if (touches(y, i)) break true;
+         } else false,
+@@ -68,7 +107,7 @@ fn touches(x: calls.Arg, i: usize) bool {
+     };
+ }
+ 
+-fn disjoint(first: [members.len]?usize, last: [members.len]usize) !void {
++fn disjoint(first: [extended.len]?usize, last: [extended.len]usize) !void {
+     for (first, 0..) |a, i| {
+         const ai = a orelse continue;
+         for (first[i + 1 ..], i + 1..) |b, j| {
+@@ -80,8 +119,13 @@ fn disjoint(first: [members.len]?usize, last: [members.len]usize) !void {
+ 
+ /// Runner.issue sends these members only to main; FIFO device order, not host completion, ends each lifetime.
+ pub fn validate(cs: []const calls.Call) !void {
+-    var first: [members.len]?usize = @splat(null);
+-    var last: [members.len]usize = @splat(0);
++    return validateFor(cs, .off);
++}
++
++pub fn validateFor(cs: []const calls.Call, engram_reuse: Reuse) !void {
++    if (engram_reuse == .staged) try stage.validate(cs);
++    var first: [extended.len]?usize = @splat(null);
++    var last: [extended.len]usize = @splat(0);
+     for (cs, 0..) |c, seq| {
+         // Seg.run sets begin only at the window start and the top of its layer loop.
+         if (c.begin != .none) {
+@@ -89,7 +133,7 @@ pub fn validate(cs: []const calls.Call) !void {
+             first = @splat(null);
+             last = @splat(0);
+         }
+-        for (members, 0..) |_, i| {
++        for (0..engram_reuse.count()) |i| {
+             var used = false;
+             for (c.args) |x| used = used or touches(x.arg, i);
+             if (!used) continue;
+diff --git a/zig/src/families/deepseek_v41/prefill_scratch_test.zig b/zig/src/families/deepseek_v41/prefill_scratch_test.zig
+index de2650ff..732ebe23 100644
+--- a/zig/src/families/deepseek_v41/prefill_scratch_test.zig
++++ b/zig/src/families/deepseek_v41/prefill_scratch_test.zig
+@@ -225,3 +225,136 @@ test "K4 scratch: explicit opt in only, and TBO leaves its in flight namespaces
+     try t.expect(try scratch.active("1", false));
+     try t.expect(!try scratch.active("1", true));
+ }
++
++fn temporary(name: []const u8) calls.Named {
++    return .{ .arg = .{ .t = .{ .role = .{ .buf = name }, .dt = .bf16, .shape = &.{1}, .stride = &.{1} } } };
++}
++
++test "K4 scratch: Engram reuse rejects concurrent roles and asynchronous accesses before workspace reuse" {
++    var state: @import("forward_prefill.zig").State = .{};
++    state.k4ws.ready = true;
++    state.k4ws.alias = true;
++    state.k4ws.engram_reuse = .kv;
++    var f: @import("forward.zig").Forward = undefined;
++    f.prefill_state = &state;
++    const name = "L.k4~engram.kv";
++    for ([_][]const u8{ "s.k4~ex.z", "L.k4~o" }) |conflict| {
++        var args = [_]calls.Named{ temporary(name), temporary(conflict) };
++        var cs = [_]calls.Call{.{ .name = "test", .triton = false, .args = &args }};
++        try t.expectError(error.ScratchLifetimeOverlap, ws.acquireSegment(&f, true, &cs));
++        try scratch.validate(&cs);
++        cs[0].args = args[0..1];
++        try ws.acquireSegment(&f, true, &cs);
++        cs[0].side = true;
++        try t.expectError(error.ScratchAsyncLifetime, ws.acquireSegment(&f, true, &cs));
++        cs[0].side = false;
++        cs[0].defer_side = true;
++        try t.expectError(error.ScratchAsyncLifetime, ws.acquireSegment(&f, true, &cs));
++        cs[0].defer_side = false;
++        cs[0].name = "tf_dsv41_l2p.touch";
++        try t.expectError(error.ScratchAsyncLifetime, ws.acquireSegment(&f, true, &cs));
++        try ws.acquireSegment(&f, false, &cs);
++    }
++}
++
++test "K4 scratch: count Engram once, preserve recv and rows, reject bad lifetimes" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    var p: buffers.Plan = .{ .a = arena.allocator() };
++    const kv = 8064 * 25600 * 2;
++    const roles = [_][]const u8{ "L.k4~engram.rows", "L.k4~engram.kv", "L.k4~engram.recv", "L.k4~o", "s.k4~ex.z", "L.k4~q", "w.k4~other" };
++    const sizes = [_]u64{ 8064 * 6144 * 2, kv, kv, 8064 * 16384 * 2, kv + 256, 1023, 515 };
++    for (roles, sizes) |k, n| try p.hold(k, n);
++    var baseline = scratch.Layout.init(&p, true);
++    var off = scratch.Layout.initFor(&p, true, .off);
++    var trial = scratch.Layout.initFor(&p, true, .kv);
++    try t.expectEqual(@as(u64, kv), baseline.bytes - trial.bytes);
++    try t.expectEqual(baseline.bytes, off.bytes);
++    try t.expectEqual(scratch.Layout.init(&p, false).bytes, scratch.Layout.initFor(&p, false, .kv).bytes);
++    var at: [roles.len]u64 = undefined;
++    for (roles, sizes, 0..) |k, n, i| {
++        at[i] = trial.next(k, n);
++        try t.expectEqual(baseline.next(k, n), off.next(k, n));
++        try t.expect(at[i] % 256 == 0 and at[i] + n <= trial.bytes);
++        for (0..i) |j| {
++            if (j == 1 and (i == 3 or i == 4) or (i == 4 and j == 3)) {
++                try t.expectEqual(at[i], at[j]);
++            } else try t.expect(at[i] >= at[j] + sizes[j] or at[i] + n <= at[j]);
++        }
++    }
++    try t.expectEqual(trial.at, trial.bytes);
++    var args = [_]calls.Named{ temporary(roles[1]), temporary(roles[3]), temporary(roles[1]) };
++    var cs: [3]calls.Call = undefined;
++    for (&cs, 0..) |*c, i| c.* = .{ .name = "test", .triton = false, .args = args[i..][0..1] };
++    try scratch.validateFor(cs[0..2], .kv);
++    try t.expectError(error.ScratchLifetimeOverlap, scratch.validateFor(&cs, .kv));
++}
++
++test "K4 scratch: Engram reuse limited to replay 8064 without overlap" {
++    var o: block.Options = .{ .world = 2, .gm_fp8 = true, .gm_fp8_v2 = true, .gm_v2 = .one, .pf_dense_fp8 = true, .attn_pf_cuda = true, .mhc_pf_split = true };
++    try t.expect(scratch.compatible(o, 8064, true));
++    for ([_]u32{ 2048, 4096, 16256 }) |rows| try t.expect(!scratch.compatible(o, rows, true));
++    try t.expect(!scratch.compatible(o, 8064, false));
++    try t.expect(try scratch.reuseEnabled(false, true, o, 8064, true) == .off);
++    try t.expect(try scratch.reuseEnabled(true, false, o, 8064, true) == .off);
++    inline for (.{ "pf_tbo", "front_stage", "pf_overlap_site" }) |field| {
++        @field(o, field) = true;
++        try t.expect(!scratch.compatible(o, 8064, true));
++        @field(o, field) = false;
++    }
++    inline for (.{ "gm_fp8", "gm_fp8_v2", "pf_dense_fp8", "attn_pf_cuda", "mhc_pf_split" }) |field| {
++        @field(o, field) = false;
++        try t.expect(!scratch.compatible(o, 8064, true));
++        @field(o, field) = true;
++    }
++    o.world = 1;
++    try t.expect(!scratch.compatible(o, 8064, true));
++    o.world = 2;
++    o.pf_overlap = 4;
++    try t.expect(!scratch.compatible(o, 8064, true));
++}
++
++test "K4 scratch: exact optional row and receive aliases, out of order lookups and missing receive" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const roles = [_][]const u8{ "L.k4~engram.recv", "L.k4~engram.rows", "L.k4~engram.kv", "L.k4~q", "L.k4~o", "s.k4~ex.z", "s.k4~unrelated" };
++    const lengths = [_]u64{ 412876800, 99090432, 412876800, 264241152, 264241152, 495839232, 122 };
++    for ([_]bool{ false, true }) |has_recv| for (0..roles.len) |start| {
++        var p: buffers.Plan = .{ .a = arena.allocator() };
++        for (0..roles.len) |d| {
++            const i = (start + d) % roles.len;
++            if (i != 0 or has_recv) try p.hold(roles[i], lengths[i]);
++        }
++        var full = scratch.Layout.initFor(&p, true, .all);
++        const baseline = scratch.Layout.init(&p, true);
++        try t.expectEqual(@as(u64, if (has_recv) 776208384 else 511967232), baseline.bytes - full.bytes);
++        var offsets: [roles.len]?u64 = @splat(null);
++        for (0..roles.len) |d| {
++            const i = (start + d) % roles.len;
++            if (i == 0 and !has_recv) continue;
++            const pos = full.next(roles[i], lengths[i]);
++            try t.expect(pos % 256 == 0 and pos + lengths[i] <= full.bytes);
++            offsets[i] = pos;
++        }
++        try t.expectEqual(full.at, full.bytes);
++        if (has_recv) try t.expectEqual(offsets[0], offsets[3]);
++        try t.expectEqual(offsets[1], offsets[3]);
++        try t.expectEqual(offsets[2], offsets[4]);
++        try t.expectEqual(offsets[2], offsets[5]);
++        try t.expect(offsets[2] != offsets[3] and offsets[2] != offsets[6] and offsets[3] != offsets[6]);
++    };
++    for (roles[0..2]) |r| for ([_][]const u8{ roles[3], "L.k4~z", "s.k4~ex.xg" }) |other| {
++        var args = [_]calls.Named{ temporary(r), temporary(other) };
++        var cs = [_]calls.Call{.{ .name = "test", .triton = false, .args = &args }};
++        try scratch.validateFor(&cs, .kv);
++        try t.expectError(error.ScratchLifetimeOverlap, scratch.validateFor(&cs, .all));
++        args[1] = temporary(roles[2]);
++        try scratch.validateFor(&cs, .all);
++        cs[0].side = true;
++        try t.expectError(error.ScratchAsyncLifetime, scratch.validateFor(&cs, .all));
++    };
++    var args = [_]calls.Named{ temporary(roles[0]), temporary(roles[1]) };
++    const cs = [_]calls.Call{.{ .name = "test", .triton = false, .args = &args }};
++    try t.expectError(error.ScratchLifetimeOverlap, scratch.validateFor(&cs, .all));
++    try scratch.validateFor(&cs, .kv);
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 8bd096bc..137f992b 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -89,6 +89,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_IDX_IOTA", .scope = .dsv41, .kind = .flag, .trim = " ", .blank_default = false, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROT_FOLD", .scope = .dsv41, .kind = .word, .trim = " \t\r\n", .words = &.{ "0", "1", "2", "3" }, .forms = "0, 1, 2 or 3 (bit 0 wo_a -> wo_b, bit 1 attention -> wo_a)" },
+     .{ .name = "TF_DSV41_PF_SCRATCH_ALIAS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_PF_ENGRAM_REUSE", .scope = .dsv41, .kind = .u32, .max = 3, .trim = " \t", .forms = "0 (off), 1 (kv), 2 (kv, rows and receive), 3 (also exchange and stream scratch)" },
+     .{ .name = "TF_DSV41_PREFILL_ADAPT", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_R1", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_AHEAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },

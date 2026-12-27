@@ -158,13 +158,13 @@ case "$PROFILE" in
     GM_FP8="${GM_FP8:-1}"
     GM_FP8_V2="${GM_FP8_V2:-1}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-4}"
-    X3LD_EPI="${X3LD_EPI:-0}"
+    X3LD_EPI="${X3LD_EPI:-1}"
     COEF_LATE="${COEF_LATE:-0}"
-    ATTN_WRITE="${ATTN_WRITE:-0}"
-    ATTN_WRITE_FEW="${ATTN_WRITE_FEW:-0}"
-    ROUTER_WIDE="${ROUTER_WIDE:-0}"
-    ROUTER_ROUND="${ROUTER_ROUND:-0}"
-    ROUTER_OWN="${ROUTER_OWN:-0}"
+    ATTN_WRITE="${ATTN_WRITE:-1}"
+    ATTN_WRITE_FEW="${ATTN_WRITE_FEW:-1}"
+    ROUTER_WIDE="${ROUTER_WIDE:-1}"
+    ROUTER_ROUND="${ROUTER_ROUND:-1}"
+    ROUTER_OWN="${ROUTER_OWN:-1}"
     IX_WP_KERNEL="${IX_WP_KERNEL:-0}"
     SEARCH_FIRST="${SEARCH_FIRST:-0}"
     ENDING_FIRST="${ENDING_FIRST:-1}"
@@ -174,6 +174,7 @@ case "$PROFILE" in
     ENC_CQSP64_START="${ENC_CQSP64_START:-${TF_DSV41_ENC_CQSP64_START:-4}}"
     LIN2_ROT="${LIN2_ROT:-${TF_DSV41_LIN2_ROT:-1}}"
     X3LD_COMPACT_TILES="${X3LD_COMPACT_TILES:-${TF_DSV41_X3LD_COMPACT_TILES:-1}}"
+    HYBRID_FULL_HISTORY="${HYBRID_FULL_HISTORY:-${TF_DSV41_HYBRID_FULL_HISTORY:-1}}"
     GRAPHS_PRIME="${GRAPHS_PRIME:-${TF_DSV41_GRAPHS_PRIME:-1}}"
     PLAN_DRAW="${PLAN_DRAW:-1}"
     ENGRAM_CPU="${ENGRAM_CPU:-auto}"
@@ -186,7 +187,7 @@ case "$PROFILE" in
     PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-192}"
     PREFILL_SHARE="${PREFILL_SHARE:-0.50}"
     BATCH_SHORT="${BATCH_SHORT:-2048}"
-    ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-15}}"
+    ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-3}}"
     ENGRAM_SPIN_US="${ENGRAM_SPIN_US:-5000}"
     SERVE_DIP_GIB="${SERVE_DIP_GIB:-1.2}"
     ROCE_CPU="${ROCE_CPU:-18}"
@@ -267,7 +268,7 @@ case "$PROFILE" in
     MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-1}}"
     ;;
   quality)
-    GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-32}}"
+    GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-48}}"
     MHC_PF_FP8_COMM="${MHC_PF_FP8_COMM:-${TF_DSV41_MHC_PF_FP8_COMM:-0}}"
     FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-1.4}"
     ;;
@@ -395,7 +396,7 @@ SESSIONS="${SESSIONS:-1}"
 SESSION_SLOTS="${SESSION_SLOTS:-1}"
 # Optional limit on idle session state in the KV pool (GiB; unset = unlimited, 0 = none idle).
 SESSION_RESIDENT_GIB="${SESSION_RESIDENT_GIB:-${TF_DSV41_SESSION_RESIDENT_GIB:-}}"
-SESSION_RAM_MIB="${SESSION_RAM_MIB:-64}"
+SESSION_RAM_MIB="${SESSION_RAM_MIB:-128}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-1}"
 # 0223 (v1.3.0): minimum prefill rows (16..1024) using router_tc.cuh instead of FP64 Triton _plain (default unset -> 1024; test 64)
@@ -411,8 +412,8 @@ if [[ "$SESSION_DISK" == 1 ]]; then
 else
   SESSION_ASYNC=0
 fi
-# Host-side retention is opt-in. Never prune a cache merely because a new image was installed.
-SESSION_DISK_KEEP="${SESSION_DISK_KEEP:-all}"
+# Keep the 2 newest NVMe session caches on startup (active locked caches are always preserved; set 'all' to disable).
+SESSION_DISK_KEEP="${SESSION_DISK_KEEP:-2}"
 # 0241: leave the engine's 8 GiB reserve in effect unless explicitly overridden.
 SESSION_DISK_FLOOR_GIB="${SESSION_DISK_FLOOR_GIB:-${TF_DSV41_SESSION_DISK_FLOOR_GIB:-}}"
 # NVMe session write-amp reducers (default 1: skip covered turns & write deltas)
@@ -682,9 +683,11 @@ LOG_MAX_FILE="${LOG_MAX_FILE:-3}"
 HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 
 # Resolve the preset after its dependencies. A short name overrides its engine alias, including an explicit 0.
-_WAVE_FLAGS=(SHARED16_COMBINE GM_FIXED ENGRAM_X8_TP KV_BULK_PREFIX LIN3 X3LD_ISSUE
-             DS_HEAD2_WIDE3 X3LD_T8)
-_WAVE_KNOBS=("${_WAVE_FLAGS[@]}" PF_QK)
+_WAVE_FLAGS=(SHARED16_COMBINE SHARED16_DUAL PF_TABLE GM_FIXED
+             CED_DRAFT_VALID CED_DEVICE DENSE_PDL QKV_COLS
+             ENGRAM_X8_TP KV_BULK_PREFIX LIN3 X3LD_ISSUE
+             DS_HEAD2_WIDE3 X3LD_T8 X3LD_MIX8)
+_WAVE_KNOBS=("${_WAVE_FLAGS[@]}" PF_QK PF_PIPE PF_ENGRAM_REUSE STREAM_LAYOUT)
 
 wave_bulk_ready() {
   [[ "$COMM_BACKEND" == roce && "$ROCE_BULK" == 1 && "$ROCE_CHUNKED_KB" == 0 ]]
@@ -695,11 +698,12 @@ wave_kv_ready() {
 }
 
 wave_defaults() {
-  local name alias
+  local name alias eff_qk eff_tbl eff_issue
   local -A defaults=()
   case "$PROFILE" in
     quality|rb-quality)
       defaults[SHARED16_COMBINE]=1
+      defaults[SHARED16_DUAL]="${SHARED16_COMBINE:-${TF_DSV41_SHARED16_COMBINE:-1}}"
       defaults[GM_FIXED]=1
       if [[ "$DS_HEAD2" == 1 && "$DS_HEAD2_MAX_ROWS" == 40 ]]; then
         defaults[DS_HEAD2_WIDE3]=1
@@ -709,12 +713,30 @@ wave_defaults() {
       [[ "$ENGRAM_X8" != 1 ]] || defaults[ENGRAM_X8_TP]=1
       ;;
   esac
-  [[ "$ATTN_PF_CUDA" != 1 ]] || defaults[PF_QK]=2
+  if [[ "$ATTN_PF_CUDA" == 1 ]]; then
+    defaults[PF_QK]=2
+    eff_qk="${PF_QK:-${TF_DSV41_PF_QK:-2}}"
+    if [[ "$eff_qk" == 2 ]]; then
+      defaults[PF_TABLE]=1
+      eff_tbl="${PF_TABLE:-${TF_DSV41_PF_TABLE:-1}}"
+      if [[ "$eff_tbl" == 1 ]]; then defaults[PF_PIPE]=2; fi
+    fi
+    if [[ "$STREAM_RB" == 4 ]]; then defaults[STREAM_LAYOUT]=4; fi
+  fi
+  if [[ "$PF_16K" == 0 && "$PF_8K" == 1 ]]; then defaults[PF_ENGRAM_REUSE]=2; fi
+  defaults[CED_DRAFT_VALID]=1
+  defaults[CED_DEVICE]=1
+  [[ "$DENSE3_MINB4" != 1 ]] || defaults[DENSE_PDL]=1
+  if [[ "$R1" == 1 && "$KV_NORM_STORE" == 1 && "$DENSE3_MINB4" == 1 ]]; then defaults[QKV_COLS]=1; fi
   [[ "$LIN2" != 1 && "$LIN2" != 2 ]] || defaults[LIN3]=1
   if [[ "$X3LD_EPI" == 1 ]]; then
     defaults[X3LD_ISSUE]=1
-    # Respect either spelling of the issue override before enabling the dependent kernel.
-    defaults[X3LD_T8]="${X3LD_ISSUE:-${TF_DSV41_X3LD_ISSUE:-1}}"
+    # Respect either spelling of the issue/t8 overrides before enabling dependent kernels.
+    eff_issue="${X3LD_ISSUE:-${TF_DSV41_X3LD_ISSUE:-1}}"
+    defaults[X3LD_T8]="$eff_issue"
+    if [[ "$eff_issue" == 1 ]]; then
+      defaults[X3LD_MIX8]="${X3LD_T8:-${TF_DSV41_X3LD_T8:-1}}"
+    fi
   fi
   if [[ "$PROFILE" != sprint ]] && wave_kv_ready; then defaults[KV_BULK_PREFIX]=1; fi
   for name in "${_WAVE_KNOBS[@]}"; do
@@ -834,8 +856,18 @@ check_wave_knobs() {
   for name in "${_WAVE_FLAGS[@]}"; do
     [[ "${!name}" =~ ^[01]$ ]] || die "$name must be 0 or 1"
   done
+  [[ "$SHARED16_DUAL" == 0 || "$SHARED16_COMBINE" == 1 ]] || die "SHARED16_DUAL requires SHARED16_COMBINE=1"
   [[ "$PF_QK" =~ ^[012]$ ]] || die "PF_QK must be 0, 1 or 2"
   [[ "$PF_QK" == 0 || "$ATTN_PF_CUDA" == 1 ]] || die "PF_QK requires ATTN_PF_CUDA=1"
+  [[ "$PF_TABLE" == 0 || "$ATTN_PF_CUDA" == 1 ]] || die "PF_TABLE requires ATTN_PF_CUDA=1"
+  [[ "$PF_TABLE" == 0 || "$PF_QK" == 2 ]] || die "PF_TABLE requires PF_QK=2"
+  [[ "$PF_PIPE" =~ ^[012]$ ]] || die "PF_PIPE must be 0, 1 or 2"
+  [[ "$PF_PIPE" == 0 || "$PF_TABLE" == 1 ]] || die "PF_PIPE requires PF_TABLE=1"
+  [[ "$PF_ENGRAM_REUSE" =~ ^[0123]$ ]] || die "PF_ENGRAM_REUSE must be 0, 1, 2 or 3"
+  [[ "$STREAM_LAYOUT" =~ ^[012345]$ ]] || die "STREAM_LAYOUT must be 0..5"
+  [[ "$DENSE_PDL" == 0 || "$DENSE3_MINB4" == 1 ]] || die "DENSE_PDL requires DENSE3_MINB4=1"
+  [[ "$QKV_COLS" == 0 || ( "$R1" == 1 && "$KV_NORM_STORE" == 1 && "$DENSE3_MINB4" == 1 ) ]] ||
+    die "QKV_COLS requires R1=1 KV_NORM_STORE=1 DENSE3_MINB4=1"
   [[ "$ENGRAM_X8_TP" == 0 || "$ENGRAM_X8" == 1 ]] || die "ENGRAM_X8_TP requires ENGRAM_X8=1"
   [[ "$KV_BULK_PREFIX" == 0 ]] || wave_kv_ready ||
     die "KV_BULK_PREFIX requires compact, deduplicated split KV and unchunked bulk RoCE"
@@ -843,6 +875,7 @@ check_wave_knobs() {
   [[ "$X3LD_ISSUE" == 0 || "$X3LD_EPI" == 1 ]] || die "X3LD_ISSUE requires X3LD_EPI=1"
   [[ "$X3LD_T8" == 0 || ( "$X3LD_ISSUE" == 1 && "$X3LD_EPI" == 1 ) ]] ||
     die "X3LD_T8 requires X3LD_ISSUE=1 and X3LD_EPI=1"
+  [[ "$X3LD_MIX8" == 0 || "$X3LD_T8" == 1 ]] || die "X3LD_MIX8 requires X3LD_T8=1"
   [[ "$DS_HEAD2_WIDE3" == 0 || "$DS_HEAD2" == 1 ]] || die "DS_HEAD2_WIDE3 requires DS_HEAD2=1"
 }
 

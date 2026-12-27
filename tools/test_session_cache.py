@@ -148,8 +148,9 @@ class Startup(unittest.TestCase):
         return result.stdout.splitlines()
 
     def test_safe_default_disabled_and_dry_runs(self):
-        self.assertEqual(self.commands(), ["all 1"])
-        self.assertEqual(self.commands(SESSION_DISK_KEEP="", SESSION_DISK="0"), ["all 0"])
+        self.assertEqual(self.commands(SESSION_DISK_KEEP="all"), ["all 1"])
+        self.assertEqual(self.commands(SESSION_DISK_KEEP="", SESSION_DISK="0"), ["2 0"])
+        self.assertEqual(len(self.commands()), 3)
         for setting in (dict(DRY_RUN="1"), dict(SESSIONS="0"), dict(SESSION_DISK="0"), dict(PROFILE="sprint"),
                         dict(PROFILE="rb-quality")):
             self.assertEqual(len(self.commands(SESSION_DISK_KEEP="1", **setting)), 1)

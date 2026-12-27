@@ -1,0 +1,467 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sun, 27 Dec 2026 15:37:29 -0500
+Subject: [PATCH 277/277] dsv41: narrow R1..8 QKV column split avoiding R1
+ transposes (QKV_COLS)
+
+# Conflicts:
+#	zig/src/families/deepseek_v41/env_validate_test.zig
+#	zig/src/families/deepseek_v41/mhc_split.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 5933d132..c666cdbb 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -623,6 +623,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_PROMPT_PROF` | tool, test | logs |
+ | `TF_DSV41_PROMPT_TAIL` | tool, test | other |
+ | `TF_DSV41_PRUNE_KIT` | tool, test | other |
++| `TF_DSV41_QKV_COLS` | tool, test | other |
+ | `TF_DSV41_R1` | tool, test | other |
+ | `TF_DSV41_RELEASE_PREVIEW` | tool, test | other |
+ | `TF_DSV41_REPLAY_RUNS` | tool, test | other |
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index e05a0925..ba9479f8 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -118,6 +118,7 @@ pub const Options = struct {
+     /// Project plain Engram WKV only for the rows the split text segment fuses on this rank.
+     engram_own_pf: bool = false,
+     engram_x8_tp: bool = false,
++    qkv_cols: bool = false,
+     /// TF_DSV41_ATTN_PF_CUDA (0 / 1, default 0): native CUDA CSA2/SWA prefill attention (attn_pf.cuh)
+     attn_pf_cuda: bool = false,
+     pf_table: bool = false, // certify bounded prefill counts for the batched index lookup
+@@ -431,6 +432,13 @@ pub const Emitter = struct {
+     pub const Rot = block_fused.Rot;
+     pub const fusedRot = block_fused.fusedRot;
+ 
++    // Both the consumer and the side-stream table must select the same logical layer.
++    pub fn qkvCols(e: *const Emitter, L: u32) bool {
++        if (!e.o.qkv_cols or !e.o.rows or e.n < 1 or e.n > 8 or !e.cfg.isBackbone(L)) return false;
++        const md = e.cfg.mode(L);
++        return md != .full and md != .reindex;
++    }
++
+     pub fn sms(e: *const Emitter) usize {
+         return @intCast(@max(e.o.sms, 1));
+     }
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index d80e131a..44cdc67e 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -170,9 +170,11 @@ pub fn kvNormStoreOn(e: *const Emitter) bool {
+ }
+ 
+ pub fn normStore(e: *Emitter, x: Arg, w: Arg, v: Arg, s: Arg, p: Arg, sl: Arg, ring: i64, rows: bool) !void {
++    const joined = e.o.qkv_cols and x.t.role == .buf and @import("std").mem.eql(u8, x.t.role.buf, "L.x.joined");
++    const ld: i64 = if (joined) x.t.stride[0] else 512;
+     try e.ext("tf_dsv41_kv_glue_v1.norm_store", &.{
+         x,              w,            try e.ropeTable(), v,           s,                     p,                        sl,
+-        .{ .i = 512 },  .{ .i = 64 }, .{ .i = 576 },     .{ .i = 8 }, .{ .f = 1.0 / 512.0 }, .{ .f = dec(e.cfg.eps) }, .{ .i = ring },
++        .{ .i = ld },   .{ .i = 64 }, .{ .i = 576 },     .{ .i = 8 }, .{ .f = 1.0 / 512.0 }, .{ .f = dec(e.cfg.eps) }, .{ .i = ring },
+         .{ .b = rows },
+     });
+ }
+@@ -307,8 +309,8 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     if (indexer and !first) e.fork();
+     if (indexer and !first) try headWeights(e, L, x, iw);
+     e.onMain();
+-    const qa = try e.buf("L.qa", .{}, .bf16, &.{ n, e.cfg.q_lora });
+-    const kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
++    var qa = try e.buf("L.qa", .{}, .bf16, &.{ n, e.cfg.q_lora });
++    var kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
+     const cw: i64 = if (ratio == 2) 2 * hd else hd;
+     // a KV source's compressor projection outlives its layer: keep() carries the accepted row (ratio 2)
+     const comp = if (ratio == 2) try e.buf("w.L{d}.comp", .{L}, .bf16, &.{ n, cw }) else try e.buf("L.comp", .{}, .bf16, &.{ n, cw });
+@@ -347,6 +349,30 @@ pub fn attention(e: *Emitter, L: u32) !void {
+         fused_n += 1;
+     }
+     if (fused_n > 0) try e.fused("x", ps[0..fused_n]);
++    if (e.qkvCols(L)) {
++        // Keep the full input rotation and both weight roles. Slice only complete output blocks in replay.
++        if (e.o.world != 2 or e.o.rank >= 2 or e.o.format != .exl3 or !e.o.r1 or !e.kvNormStoreOn() or
++            e.sms() != 48 or D != 5120 or hd != 512 or e.cfg.q_lora != 1280 or
++            xg.ws.len != 2 or fused_n != 2) return error.UnsupportedQkvCols;
++        const k2 = try e.w.k2(ps[0].w);
++        if ((k2 != 8 and k2 != 10 and k2 != 16) or try e.w.k2(ps[1].w) != k2) return error.UnsupportedQkvCols;
++        const lin = &e.out.items[e.out.items.len - 1];
++        if (!@import("std").mem.eql(u8, lin.name, "tf_dsv41_dense3_v1.linear") or lin.args.len != 12 or lin.side)
++            return error.UnsupportedQkvCols;
++        const part = try e.buf("L.x.part", .{}, .bf16, &.{ n, 896 });
++        const joined = try e.buf("L.x.joined", .{}, .bf16, &.{ n, 1792 });
++        lin.name = "tf_dsv41_dense3_v1.qkv_cols";
++        try e.appendLast(&.{ part, .{ .i = e.o.rank } });
++        // Rank order is [QA 0..896] [QA 896..1280, KV 0..512]. Finish before the SWA fork.
++        if (n == 1) {
++            try e.glue("qkv_one", &.{ part, joined });
++        } else {
++            const recv = try e.buf("L.x.recv", .{}, .bf16, &.{ 2, n, 896 });
++            try e.glue("engram_gather", &.{ part, recv, joined });
++        }
++        qa = try e.view(joined.t.role, .bf16, &.{ n, 1280 }, &.{ 1792, 1 }, 0);
++        kv = try e.view(joined.t.role, .bf16, &.{ n, 512 }, &.{ 1792, 1 }, 2 * 1280);
++    }
+     const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
+     const kvn = try e.buf("L.kvn", .{}, .bf16, &.{ n, hd });
+     // `r1` (RMS_FOLD): no launch here; q_norm runs in its consumers' rot_in, kv_norm beside the SWA store
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index 74f2b5df..2a9e9547 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -111,5 +111,6 @@ pub fn prefetchF(e: *Emitter, L: u32) !void {
+ /// Site "x" of the block before `nxt` (after its MoE): `nxt`'s x group, then its q group.
+ pub fn prefetchX(e: *Emitter, nxt: u32) !void {
+     if (e.o.format == .release_fp8) return;
+-    try e.paced(try e.fmt("s.L{d}.pf.x", .{nxt}), e.take(try e.srcSizes(try e.l2pfSources(nxt, .x))));
++    const role = if (e.qkvCols(nxt)) try e.fmt("s.L{d}.pf.xc", .{nxt}) else try e.fmt("s.L{d}.pf.x", .{nxt});
++    try e.paced(role, e.take(try e.srcSizes(try e.l2pfSources(nxt, .x))));
+ }
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index c4d67ff3..985672ae 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -210,6 +210,7 @@ pub fn pricing(gpa: Allocator, io: std.Io, m: *model.Model, dir: []const u8, con
+         .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)),
+         .ds_head2_max_rows = try @import("sys").environment.read(u32, "TF_DSV41_DS_HEAD2_MAX_ROWS", 16),
+         .engram_x8_tp = try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_X8_TP", false),
++        .qkv_cols = try @import("sys").environment.read(bool, "TF_DSV41_QKV_COLS", false),
+         .kv_bulk_prefix = try @import("sys").environment.read(bool, "TF_DSV41_KV_BULK_PREFIX", false),
+         .lin3 = try @import("sys").environment.read(bool, "TF_DSV41_LIN3", false),
+         .x3ld_issue = try @import("sys").environment.read(bool, "TF_DSV41_X3LD_ISSUE", false),
+diff --git a/zig/src/families/deepseek_v41/dense_pdl.zig b/zig/src/families/deepseek_v41/dense_pdl.zig
+index 9b91383a..1fc6490e 100644
+--- a/zig/src/families/deepseek_v41/dense_pdl.zig
++++ b/zig/src/families/deepseek_v41/dense_pdl.zig
+@@ -37,8 +37,12 @@ fn weights(v: Arg, k2: i64) bool {
+ }
+ /// A pair stays on one stream. The first grid is an unmodified producer, never a secondary itself.
+ pub fn accepts(prev: Call, c: Call, rows: i64) bool {
++    // The sliced variant appends part and rank. Reuse the original dependency proof only for its input rotation.
++    const cols = eq(c.name, "tf_dsv41_dense3_v1.qkv_cols");
++    if (cols and (!eq(prev.name, rot) or c.args.len != 14)) return false;
++    if (!cols and (!eq(c.name, lin) or c.args.len != 12)) return false;
+     if (rows < 1 or rows > 8 or !mainStream(prev) or !mainStream(c) or c.begin != .none or
+-        !eq(c.name, lin) or c.args.len != 12 or !value(c.args[9].arg, 4) or
++        !value(c.args[9].arg, 4) or
+         !value(c.args[10].arg, 3) or !disabled(c.args[11].arg)) return false;
+     const k2 = c.args[8].arg;
+     if (!value(k2, 8) and !value(k2, 10) and !value(k2, 12) and !value(k2, 16)) return false;
+@@ -46,6 +50,7 @@ pub fn accepts(prev: Call, c: Call, rows: i64) bool {
+     const xh = c.args[0].arg;
+     if (eq(prev.name, rot) and prev.args.len == 5 and disabled(prev.args[4].arg)) {
+         for ([_]i64{ 2, 3, 4 }) |count| {
++            if (cols and count != 2) continue;
+             const n = rows * 5120 * count;
+             if (input(xh, "L.x.xh", n) and input(prev.args[2].arg, "L.x.xh", n)) return true;
+         }
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index 7181d4ab..711fcf20 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -19,6 +19,7 @@ pub const Shape = struct {
+     id: u64 = 0,
+     ds_head2_max_rows: u32 = 16,
+     engram_x8_tp: bool = false,
++    qkv_cols: bool = false,
+     kv_bulk_prefix: bool = false,
+     lin3: bool = false,
+     x3ld_issue: bool = false,
+@@ -154,6 +155,7 @@ pub fn pickOf(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, engine:
+         if (m.shape.world != want.world or m.shape.slots < want.slots or m.shape.dspark != want.dspark or m.shape.id != want.id) continue;
+         if (m.shape.ds_head2_max_rows != want.ds_head2_max_rows or m.shape.lin2_rot != want.lin2_rot) continue;
+         if (m.shape.engram_x8_tp != want.engram_x8_tp) continue;
++        if (m.shape.qkv_cols != want.qkv_cols) continue;
+         if (m.shape.kv_bulk_prefix != want.kv_bulk_prefix) continue;
+         if (m.shape.lin3 != want.lin3) continue;
+         if (m.shape.x3ld_issue != want.x3ld_issue) continue;
+@@ -188,6 +190,7 @@ pub fn zigName(buf: []u8, want: Shape) ![]const u8 {
+     if (want.ds_head2_max_rows != 16 or want.lin2_rot)
+         try w.print(" ds_head2_max_rows={d} lin2_rot={d}", .{ want.ds_head2_max_rows, @intFromBool(want.lin2_rot) });
+     if (want.engram_x8_tp) try w.writeAll(" engram_x8_tp=1");
++    if (want.qkv_cols) try w.writeAll(" qkv_cols=1");
+     if (want.kv_bulk_prefix) try w.writeAll(" kv_bulk_prefix=1");
+     if (want.lin3) try w.writeAll(" lin3=1");
+     if (want.x3ld_issue) try w.writeAll(" x3ld_issue=1");
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env_test.zig b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+index ddf231db..260bc5f8 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env_test.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+@@ -418,7 +418,7 @@ test "CUDA draft costs separate every decode combination and reload the matching
+     const knobs: calib_env.Knobs = .{ .mode = "zig", .dir = root };
+     var costs = try costs_mod.defaults(gpa, 64);
+     defer costs.deinit(gpa);
+-    const count = 1 << 7;
++    const count = 1 << 8;
+     var names: [count][64]u8 = undefined;
+     var seen: std.StringHashMapUnmanaged(void) = .empty;
+     defer seen.deinit(gpa);
+@@ -430,6 +430,7 @@ test "CUDA draft costs separate every decode combination and reload the matching
+             .dspark = true,
+             .context = 1048576,
+             .lin2_rot = true,
++            .qkv_cols = n & 128 != 0,
+             .engram_x8_tp = n & 1 != 0,
+             .kv_bulk_prefix = n & 2 != 0,
+             .lin3 = n & 4 != 0,
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 61c39123..43c70141 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 163, 79, 39, 61 }, counts);
++    try t.expectEqual([4]usize{ 164, 79, 39, 61 }, counts);
+     for ([_][]const u8{ "0", "1", "2", "3", "4", "5" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, true);
+     for ([_][]const u8{ "-1", "6", "one", "1.0" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, false);
+     for ([_][]const u8{ "0", "1", "2", "3", " 03 " }) |raw| try check("TF_DSV41_PF_ENGRAM_REUSE", raw, true);
+@@ -61,6 +61,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+     for ([_][]const u8{ "2", "-1", "table" }) |raw| try check("TF_DSV41_PF_TABLE", raw, false);
+     for ([_][]const u8{ "0", "1", " 1 " }) |raw| try check("TF_DSV41_SHARED16_DUAL", raw, true);
+     for ([_][]const u8{ "-1", "2", "dual" }) |raw| try check("TF_DSV41_SHARED16_DUAL", raw, false);
++    for ([_][]const u8{ "0", "1" }) |raw| try check("TF_DSV41_QKV_COLS", raw, true);
++    for ([_][]const u8{ "-1", "2", "own", " 1 " }) |raw| try check("TF_DSV41_QKV_COLS", raw, false);
+     try check("TF_DSV41_CED_DRAFT_VALID", " 1 ", true);
+     try check("TF_DSV41_CED_DRAFT_VALID", "0", true);
+     try check("TF_DSV41_CED_DRAFT_VALID", "2", false);
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index b6c97e96..4c2d5705 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -67,6 +67,15 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+     const s = r.stream.handle;
+     const k = r.kernels.others(r.stream);
+     if (try selectionGlue(k, r, c, step)) return;
++    // A single row is already in rank order. Leave the exchange markers for mHC untouched.
++    if (std.mem.eql(u8, step, "qkv_one")) {
++        if (!f.opts.qkv_cols or f.comm.world() != 2 or c.args.len != 2) return error.BadGlue;
++        const send = c.args[0].arg.t;
++        const out = c.args[1].arg.t;
++        if (send.dt != .bf16 or out.dt != .bf16 or !std.mem.eql(i64, send.shape, &.{ 1, 896 }) or
++            !std.mem.eql(i64, out.shape, &.{ 1, 1792 })) return error.BadGlue;
++        return f.comm.allGather(try r.tensorAddr(send), try r.tensorAddr(out), 896, .bf16, s);
++    }
+     if (std.mem.eql(u8, step, "engram_gather")) {
+         const send = c.args[0].arg.t;
+         const recv = c.args[1].arg.t;
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index 650d6bae..d9b87929 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -43,6 +43,51 @@ pub fn linearExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []co
+     return false;
+ }
+ 
++// The input arguments remain full-sized, so forms and scratch planning keep the stock extents.
++fn colsBuffer(t: replay.Tensor, dt: replay.DType, shape: []const i64) bool {
++    if (t.ptr == 0 or t.ptr % 16 != 0 or t.dtype != dt or !std.mem.eql(i64, t.shape, shape) or
++        t.stride.len != shape.len) return false;
++    var i = shape.len;
++    var pitch: i64 = 1;
++    while (i != 0) {
++        i -= 1;
++        if (t.stride[i] != pitch) return false;
++        pitch *= shape[i];
++    }
++    return true;
++}
++
++fn checkCols(c: Call) !void {
++    if (c.args.len != 14 or c.kwargs.len != 0 or c.args[13] != .int or
++        (try c.int(13) != 0 and try c.int(13) != 1)) return error.WrongArgument;
++    const part = try c.tensor(12);
++    if (part.shape.len != 2 or part.shape[0] < 1 or part.shape[0] > 8) return error.WrongArgument;
++    const m = part.shape[0];
++    if (!colsBuffer(part, .bf16, &.{ m, 896 }) or !colsBuffer(try c.tensor(0), .f16, &.{2 * m * 5120}) or
++        !colsBuffer(try c.tensor(4), .f32, &.{8 * m * 1792}) or !colsBuffer(try c.tensor(5), .i32, &.{112}) or
++        try c.int(7) != 112 or try c.int(9) != 4 or try c.int(10) != 3 or c.args[11] != .boolean)
++        return error.WrongArgument;
++    const k2 = try c.int(8);
++    if (k2 != 8 and k2 != 10 and k2 != 16) return error.WrongArgument;
++    const st = dense.strides(5120, @intCast(k2));
++    const want = [_]i64{
++        5120, 1280, 8, 4, st[0], st[1], 0,        0,            0,  0, 0,
++        5120, 512,  8, 4, st[0], st[1], 5120 * m, 8 * m * 1280, 80, 0, 80,
++    };
++    const meta = try c.list(6);
++    if (meta.len != want.len) return error.WrongArgument;
++    for (meta, want) |v, x| if (v != .int or v.int != x) return error.WrongArgument;
++    const words = try c.list(1);
++    const svh = try c.list(2);
++    const ys = try c.list(3);
++    if (words.len != 2 or svh.len != 2 or ys.len != 2) return error.WrongArgument;
++    for (words, svh, ys, [_]i64{ 1280, 512 }) |w, s, y, n| {
++        if (w != .tensor or s != .tensor or y != .tensor or
++            !colsBuffer(w.tensor, .i32, &.{ @divExact(n, 128), 320, 8, 4 * k2 }) or
++            !colsBuffer(s.tensor, .f16, &.{n}) or !colsBuffer(y.tensor, .bf16, &.{ m, n })) return error.WrongArgument;
++    }
++}
++
+ // tf_dsv41_x3seg_v3 / tf_dsv41_dense3_v1 (x3seg.cpp, dense3.cpp): the tables built as dsv41_*_linear_cuda builds them
+ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw, lanes: bool) !bool {
+     if (is(func, "rot_in") and !lanes) {
+@@ -81,8 +126,13 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
+         try o.segRotIn(tab, M, try c.boolean(4, false));
+         return true;
+     }
+-    if (is(func, "linear")) {
++    const sliced = lanes and is(func, "qkv_cols");
++    if (sliced or is(func, "linear")) {
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "svh", "ys", "Z", "counters", "meta", "programs", "K2", "WK", "minb", "pdl", "rxh", "rsuh", "rld" } };
++        if (sliced) {
++            if (o.f.lanes_m8 == null) return error.Unsupported;
++            try checkCols(c);
++        }
+         const T = try c.list(1);
+         const svh = try c.list(2);
+         const ys = try c.list(3);
+@@ -130,6 +180,25 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
+         const wk = try c.usz(9);
+         const minb = try c.u(10);
+         const pdl = try c.boolean(11, false);
++        if (sliced) {
++            const part = try c.ptr(12);
++            tab.s[0].y = part;
++            tab.s[0].ld = 896;
++            if (try c.int(13) == 0) {
++                tab.n = 1;
++                tab.s[0].N = 896;
++            } else {
++                // T strides count i32 words. Scale and output pointers count bytes.
++                tab.s[0].T += 7 * 4 * @as(u64, @intCast(tab.s[0].stride_nb));
++                tab.s[0].svh += 2 * 896;
++                tab.s[0].N = 384;
++                tab.s[1].p0 = 24;
++                tab.s[1].y = part + 2 * 384;
++                tab.s[1].ld = 896;
++            }
++            try o.lanesLinearRaw(tab, y_dtype, M, 56, k2, wk, minb, pdl);
++            return true;
++        }
+         // TF_DSV41_ROT_FOLD: each segment's rows also rotated into rxh at its own column (y's row is rxh's k)
+         if ((try c.opt(12)) != null) {
+             const rld = try c.usz(14);
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+index c1200e46..1734e413 100644
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -147,6 +147,33 @@ pub fn install(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Wei
+     };
+ }
+ 
++// Clip the packed x spans after take(). Never backfill with additional wq_b bytes.
++// Leave the scales and query spans intact. A zero-sized row costs no paced pieces.
++pub fn clipCols(words: []i64, srcs: []const block.Emitter.L2Src, at: []const ?Located, rank: u32) !void {
++    if (rank >= 2 or srcs.len < 6 or srcs.len != at.len or words.len % 2 != 0 or
++        words.len / 2 > srcs.len or srcs[4].kind != .words or srcs[5].kind != .words or
++        !std.mem.endsWith(u8, srcs[4].name, ".attn.wq_a") or !std.mem.endsWith(u8, srcs[5].name, ".attn.wkv"))
++        return error.L2pfTable;
++    const unit = srcs[4].bytes / 10;
++    if (unit * 10 != srcs[4].bytes or unit * 4 != srcs[5].bytes or
++        (unit != 327680 and unit != 409600 and unit != 655360)) return error.L2pfTable;
++    for (4..6) |i| {
++        if (i >= words.len / 2) break;
++        const loc = at[i] orelse return error.L2pfTable;
++        const addr = &words[2 * i];
++        const size = &words[2 * i + 1];
++        if (addr.* < 0 or addr.* != loc.addr or @mod(addr.*, 16) != 0 or size.* < 0 or @mod(size.*, 16) != 0 or
++            size.* > srcs[i].bytes or loc.addr > loc.end or size.* > loc.end - loc.addr) return error.L2pfTable;
++        if (rank == 0) {
++            size.* = if (i == 4) @min(size.*, @as(i64, @intCast(7 * unit))) else 0;
++        } else if (i == 4) {
++            const skip = @min(size.*, @as(i64, @intCast(7 * unit)));
++            addr.* += skip;
++            size.* -= skip;
++        }
++    }
++}
++
+ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s: Settings) !*L2pf {
+     const r = f.runner;
+     var la = std.heap.ArenaAllocator.init(gpa);
+@@ -160,7 +187,12 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+     var nb: [64]u8 = undefined;
+     for (try f.backbone(a)) |L| for (std.enums.values(block.Emitter.L2Site)) |site| {
+         const role = try std.fmt.bufPrint(&nb, "s.L{d}.pf.{t}", .{ L, site });
+-        const table = r.addressOf(role) orelse continue;
++        const table = r.addressOf(role);
++        const cols = if (f.opts.qkv_cols and site == .x)
++            r.addressOf(try std.fmt.allocPrint(a, "s.L{d}.pf.xc", .{L}))
++        else
++            null;
++        if (table == null and cols == null) continue;
+         const srcs = try e.l2pfSources(L, site);
+         const at = try a.alloc(?Located, srcs.len);
+         for (srcs, at) |x, *y| y.* = try locate(r, weights, x);
+@@ -175,10 +207,18 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+         for (spans.items, 0..) |sp, i| {
+             words[2 * i] = @intCast(sp.addr);
+             words[2 * i + 1] = @intCast(sp.bytes);
+-            p.bytes[@backingInt(site)] += sp.bytes;
+         }
+-        try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
+-        p.tables += 1;
++        if (table) |ptr| {
++            for (spans.items) |sp| p.bytes[@backingInt(site)] += sp.bytes;
++            try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = ptr, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
++            p.tables += 1;
++        }
++        if (cols) |ptr| {
++            try clipCols(words, srcs, at, f.opts.rank);
++            for (0..spans.items.len) |i| p.bytes[@backingInt(site)] += @intCast(words[2 * i + 1]);
++            try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = ptr, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
++            p.tables += 1;
++        }
+     };
+     r.l2pf = &p.side;
+     log.info("l2pf: bulk, {d:.1} MiB a site, {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ mib(f.opts.l2pf_budget), p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
+diff --git a/zig/src/families/deepseek_v41/mhc_split.zig b/zig/src/families/deepseek_v41/mhc_split.zig
+index 28bff5c1..71e93ea5 100644
+--- a/zig/src/families/deepseek_v41/mhc_split.zig
++++ b/zig/src/families/deepseek_v41/mhc_split.zig
+@@ -69,6 +69,7 @@ pub fn combineAgreement(base: ?[32]u8, get: Get) ?[32]u8 {
+     flags = foldFlag(flags, short_join_name, get("TF_DSV41_SHORT_JOIN"));
+     flags = foldFlag(flags, "TF_DSV41_ENGRAM_OWN_PF", get("TF_DSV41_ENGRAM_OWN_PF"));
+     flags = foldFlag(flags, "TF_DSV41_ENGRAM_X8_TP", get("TF_DSV41_ENGRAM_X8_TP"));
++    flags = foldFlag(flags, "TF_DSV41_QKV_COLS", get("TF_DSV41_QKV_COLS"));
+     flags = foldFlag(flags, "TF_DSV41_KV_BULK_PREFIX", get("TF_DSV41_KV_BULK_PREFIX"));
+     if (get("TF_DSV41_STREAM_LAYOUT")) |v| flags = foldValue(flags, "TF_DSV41_STREAM_LAYOUT", v);
+     const prefix = "TF_DSV41_KV_BULK_PREFIX";
+@@ -268,6 +269,7 @@ test "TP agreement distinguishes all preset controls, table/pipe, PF_QK and Engr
+     };
+     const t = std.testing;
+     const keys = [_][]const u8{
++        "TF_DSV41_QKV_COLS",
+         "TF_DSV41_SHARED16_DUAL",    "TF_DSV41_SHARED16_COMBINE", "TF_DSV41_GM_FIXED",         "TF_DSV41_CED_DRAFT_VALID",
+         "TF_DSV41_CED_DEVICE",       "TF_DSV41_ENGRAM_X8_TP",     "TF_DSV41_KV_BULK_PREFIX",   "TF_DSV41_LIN3",
+         "TF_DSV41_X3LD_ISSUE",       "TF_DSV41_DS_HEAD2_WIDE3",   "TF_DSV41_X3LD_T8",          "TF_DSV41_PF_QK",
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 0988ea9f..af77fe4c 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -45,6 +45,11 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+         if (f.opts.world != 2 or f.opts.format != .exl3 or f.runner.kernels.dense.lanes_m8 == null) return error.UnsupportedDensePdl;
+         f.opts.dense_pdl = true;
+     }
++    if (try @import("sys").environment.read(bool, "TF_DSV41_QKV_COLS", false)) {
++        if (f.opts.world != 2 or f.opts.format != .exl3 or !f.opts.r1 or !f.opts.kv_norm_store or
++            f.runner.kernels.dense.lanes_m8 == null) return error.UnsupportedQkvCols;
++        f.opts.qkv_cols = true;
++    }
+     f.opts.attn_split_rows = try @import("block_index.zig").attnSplitRowsEnv();
+     f.opts.attn_split_swa_rows = try @import("block_index.zig").attnSplitSwaRowsEnv();
+     f.opts.draft_attn_split_rows = try @import("block_index.zig").draftAttnSplitRowsEnv();
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 5d9fc939..a8c70c28 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -77,6 +77,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_DEDUP", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_OWN_PF", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_X8_TP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_QKV_COLS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_BULK_PREFIX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_X8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (engram.wkv also held in 8 bits, every weight and every output byte unchanged, for windows of 2-16 rows; default 0)" },
+     .{ .name = "TF_DSV41_IX_WP_KERNEL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (the search's head weights by our own kernel for 2-12 rows where cuBLASLt sums in one chain, cuBLASLt elsewhere; default 0)" },

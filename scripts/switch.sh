@@ -22,6 +22,9 @@ Options:
   --derisked 0|1     Optionally set DERISKED=0 (stock 1214, default) or DERISKED=1 (DERISKED)
   --no-restart       Update scripts/local.sh without restarting the cluster
   -h, --help         Show this help
+
+Disk reclaim tip: once prepared tensors are built in PREPARED_DIR, set PREPARED_ONLY=1 in scripts/local.sh
+to boot directly from verified prepared images and reclaim ~199 GiB per Spark of raw safetensors shards.
 EOF
 }
 
@@ -115,8 +118,10 @@ PREFILL_DECODE_ROWS BATCH_SHORT GM_GU2 MHC_PROJ_MIN_ROWS CALIB ROCE_CPU
 NCCL_MAX_NCHANNELS SERVE_DIP_GIB
 """.split())
 wave = """
-SHARED16_COMBINE PF_QK GM_FIXED ENGRAM_X8_TP KV_BULK_PREFIX LIN3 X3LD_ISSUE
-DS_HEAD2_WIDE3 X3LD_T8
+SHARED16_COMBINE SHARED16_DUAL PF_QK PF_TABLE PF_PIPE PF_ENGRAM_REUSE STREAM_LAYOUT
+GM_FIXED CED_DRAFT_VALID CED_DEVICE DENSE_PDL QKV_COLS
+ENGRAM_X8_TP KV_BULK_PREFIX LIN3 X3LD_ISSUE
+DS_HEAD2_WIDE3 X3LD_T8 X3LD_MIX8
 """.split()
 managed.update(wave)
 managed.update("TF_DSV41_" + key for key in wave)

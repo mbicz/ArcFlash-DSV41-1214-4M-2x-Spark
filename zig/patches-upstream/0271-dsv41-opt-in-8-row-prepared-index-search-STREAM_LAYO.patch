@@ -1,0 +1,600 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Robert Wojciechowski <robert@wojo.net>
+Date: Sun, 27 Dec 2026 13:56:40 -0500
+Subject: [PATCH 271/277] dsv41: opt-in 8-row prepared index search
+ (STREAM_LAYOUT=4..5)
+
+
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+index 94a2e980..7b3c1dba 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -427,6 +427,7 @@ cudaError_t launch_one(const Args& a, cudaStream_t stream) {
+ #include "attn_wr.cuh"
+ #include "attn_wh.cuh"
+ #include "attn_pf_stream.cuh"
++#include "attn_pf_stream8.cuh"
+ #include "attn_rms2.cuh"
+ 
+ template <int KW, bool ROWS, bool HAS_HI, int P>
+@@ -590,6 +591,12 @@ extern "C" __global__ void __launch_bounds__(dsv41_attn::ST_NT, 1) tf_dsv41_stre
+ extern "C" __global__ void __launch_bounds__(dsv41_attn::ST_NT, 1) tf_dsv41_stream_topk_rb4_view(dsv41_attn::StreamArgs a) {
+     dsv41_attn::stream_topk_body<2>(a);
+ }
++extern "C" __global__ void __launch_bounds__(dsv41_attn::ST_NT, 1) tf_dsv41_stream_topk_rb8_view(dsv41_attn::StreamArgs a) {
++    dsv41_attn::st8::search<false>(a);
++}
++extern "C" __global__ void __launch_bounds__(dsv41_attn::ST_NT, 1) tf_dsv41_stream_topk_rb8_once(dsv41_attn::StreamArgs a) {
++    dsv41_attn::st8::search<true>(a);
++}
+ extern "C" __global__ void __launch_bounds__(dsv41_attn::ST_NT, 1) tf_dsv41_stream_topk_rb4_once(dsv41_attn::StreamArgs a) {
+     dsv41_attn::stream_topk_body<3>(a);
+ }
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_pf_stream8.cuh b/zig/kernels/cuda/deepseek_v41/attn_pf_stream8.cuh
+new file mode 100644
+index 00000000..bacfde17
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/attn_pf_stream8.cuh
+@@ -0,0 +1,344 @@
++// Direct FP8 view, 8 query rows per CTA, 2 ordered groups of 4.
++// StreamArgs, the tile producer and the 512-key merge are shared with RB4.
++// The caller requires a native prepared view, ratio 2 and split_keys <= 65536.
++#pragma once
++namespace st8 {
++constexpr int Rows = 8;
++constexpr uint32_t Ping = 0, Pong = ST_VIEW_WORDS * 4;
++constexpr uint32_t Hist = 2 * Pong;
++constexpr uint32_t Scores = Hist + Rows * 1024;
++constexpr uint32_t Places = Scores + Rows * ST_CAP * 4;
++constexpr uint32_t Weights = Places + Rows * ST_CAP * 2;
++constexpr uint32_t Meta = Weights + Rows * ST_H * 4;
++constexpr uint32_t Shared = Meta + Rows * 64;
++constexpr uint32_t SharedPrivate = Shared + Rows * 1024;
++static_assert(Pong == 16896 && ST_SM_IKSC + ST_BT * 4 == Pong);
++static_assert(ST_RB * ST_H * ST_D <= Pong && Scores + ST_RB * ST_H * ST_D <= Places);
++static_assert(Shared == 92672 && SharedPrivate == 100864 && SharedPrivate <= 101376);
++static_assert((Shared | SharedPrivate | Hist | Scores | Places | Weights | Meta) % 128 == 0);
++
++__device__ __forceinline__ uint32_t load16(uint32_t a) {
++    uint32_t v;
++    asm volatile("ld.shared.u16 %0, [%1];" : "=r"(v) : "r"(a));
++    return v;
++}
++
++__device__ __forceinline__ void store16(uint32_t a, uint32_t v) {
++    asm volatile("st.shared.u16 [%0], %1;" :: "r"(a), "r"(v) : "memory");
++}
++
++// Local position order is 65535 - (j - lo). Restore the public word at emission.
++// The top two bytes are zero throughout selection.
++__device__ __forceinline__ void compact16(uint32_t sm_base, int r, int rtid, uint32_t& n, uint32_t& thr_s,
++                                           uint32_t& thr_p) {
++    const uint32_t bs = sm_base + Scores + static_cast<uint32_t>(r * ST_CAP * 4);
++    const uint32_t bp = sm_base + Places + static_cast<uint32_t>(r * ST_CAP * 2);
++    const uint32_t hist = sm_base + Hist + static_cast<uint32_t>(r * 1024);
++    const uint32_t meta = sm_base + Meta + static_cast<uint32_t>(r * 64);
++
++    uint32_t pref_s = 0u, mask_s = 0u, need = static_cast<uint32_t>(ST_K);
++    bool exact = false;
++#pragma unroll 1
++    for (int shift = 24; shift >= 0; shift -= 8) {
++        pf_sts32(hist + static_cast<uint32_t>(rtid * 4), 0u);
++        pf_sts32(hist + static_cast<uint32_t>((rtid + 128) * 4), 0u);
++        st_bar(r);
++        for (int k = 0; k < 8; ++k) {
++            const uint32_t i = static_cast<uint32_t>(k * 128 + rtid);
++            if (i < n) {
++                const uint32_t u = pf_lds32(bs + i * 4u);
++                if ((u & mask_s) == pref_s) st_sm_inc(hist + ((u >> shift) & 255u) * 4u);
++            }
++        }
++        st_bar(r);
++        uint32_t d = 0u, rem = 0u;
++        st_radix_pick(hist, meta, r, rtid, need, d, rem, exact);
++        pref_s |= d << shift;
++        mask_s |= 255u << shift;
++        need = rem;
++        if (exact) break;
++    }
++
++    uint32_t pref_p = 0u, mask_p = 0u;
++    if (!exact) {
++#pragma unroll 1
++        for (int shift = 8; shift >= 0; shift -= 8) {
++            pf_sts32(hist + static_cast<uint32_t>(rtid * 4), 0u);
++            pf_sts32(hist + static_cast<uint32_t>((rtid + 128) * 4), 0u);
++            st_bar(r);
++            for (int k = 0; k < 8; ++k) {
++                const uint32_t i = static_cast<uint32_t>(k * 128 + rtid);
++                if (i < n && pf_lds32(bs + i * 4u) == pref_s) {
++                    const uint32_t p = load16(bp + i * 2u);
++                    if ((p & mask_p) == pref_p) st_sm_inc(hist + ((p >> shift) & 255u) * 4u);
++                }
++            }
++            st_bar(r);
++            uint32_t d = 0u, rem = 0u;
++            bool ex_p = false;
++            st_radix_pick(hist, meta, r, rtid, need, d, rem, ex_p);
++            pref_p |= d << shift;
++            mask_p |= 255u << shift;
++            need = rem;
++            if (ex_p) break;
++        }
++    }
++
++    // Load into registers (dots is dead) before overwriting sm_bufs/sm_bufp[0..512) in place.
++    uint32_t us[8], up[8];
++    uint32_t kmask = 0u;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        const uint32_t i = static_cast<uint32_t>(k * 128 + rtid);
++        if (i < n) {
++            const uint32_t u = pf_lds32(bs + i * 4u);
++            const uint32_t p = load16(bp + i * 2u);
++            us[k] = u;
++            up[k] = p;
++            if ((u > pref_s) || (u == pref_s && p >= pref_p)) kmask |= 1u << k;
++        } else {
++            us[k] = 0u;
++            up[k] = 0u;
++        }
++    }
++    uint32_t tot = 0u;
++    uint32_t dst = st_scan128(meta, r, rtid, static_cast<uint32_t>(__popc(kmask)), tot);
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        if ((kmask >> k) & 1u) {
++            pf_sts32(bs + dst * 4u, us[k]);
++            store16(bp + dst * 2u, up[k]);
++            ++dst;
++        }
++    }
++    st_bar(r);
++    n = static_cast<uint32_t>(ST_K);
++    thr_s = pref_s;
++    thr_p = pref_p;
++}
++
++template <bool Private>
++__device__ __forceinline__ void search(StreamArgs a) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    constexpr int Group = 2;
++    constexpr uint32_t partial = Private ? Shared : Hist;
++    extern __shared__ __align__(16) uint4 sm_raw[];
++    const uint32_t sm_base = static_cast<uint32_t>(__cvta_generic_to_shared(sm_raw));
++    const int r0 = static_cast<int>(blockIdx.x) * Rows;
++    const int c = static_cast<int>(blockIdx.y);
++    const int q0 = a.pos[0] + r0;
++    const int lo = c * a.split_keys, split_end = lo + a.split_keys;
++    const int hi = min(split_end, (q0 + min(Rows, a.R - r0)) / 2);
++    if (hi > lo) {
++        st_read_view(a, sm_base + Pong, lo);
++        tf_common::cp_commit();
++    }
++
++    // Stage the two quantized query groups in Ping and the unused Scores.
++    // The first key tile has its own Pong range. Retire both Q views together.
++    uint32_t qf[2][4][4];
++    if (hi > lo) {
++        const uint64_t evict_pol = tf_common::l2_evict_first_policy();
++        const int ft = pf_ftid();
++        const int r_in = ft >> 4, cc = ft & 15;
++        const float ws = __int_as_float(0x3E3504F3); // 1 / sqrt(32)
++        const float ds = __int_as_float(0x3DB504F3); // 1 / sqrt(128)
++#pragma unroll
++        for (int blk = 0; blk < 8; ++blk) {
++            const int mr = blk * 32 + r_in;
++            const int rg = min(r0 + (mr >> 5), a.R - 1);
++            const uint4* q4 = reinterpret_cast<const uint4*>(
++                a.qi + (static_cast<long long>(rg) * ST_H + (mr & 31)) * ST_D);
++            const uint4 u = tf_common::ld_global_l2(q4 + cc, evict_pol);
++            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
++            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
++            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
++            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
++            float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
++            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
++#pragma unroll
++            for (int off = 8; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(FULL, amax, off));
++            const float q_sc = __fdiv_rn(fmaxf(amax, 1e-12f), 448.0f);
++            const float q_inv = __frcp_rn(q_sc);
++            const uint32_t q0 = pf_e4m3x4(__fmul_rn(f0.x, q_inv), __fmul_rn(f0.y, q_inv),
++                                          __fmul_rn(f1.x, q_inv), __fmul_rn(f1.y, q_inv));
++            const uint32_t q1 = pf_e4m3x4(__fmul_rn(f2.x, q_inv), __fmul_rn(f2.y, q_inv),
++                                          __fmul_rn(f3.x, q_inv), __fmul_rn(f3.y, q_inv));
++            pf_sts64(sm_base + (mr < 128 ? Ping : Scores) + st_swz128b(mr & 127, cc >> 1) + static_cast<uint32_t>((cc & 1) * 8),
++                     make_uint2(q0, q1));
++            if (cc == 0) {
++                const float wv = a.w[static_cast<long long>(rg) * a.w_stride + (mr & 31)];
++                pf_stsf32(sm_base + Weights + static_cast<uint32_t>(mr * 4),
++                          __fmul_rn(__fmul_rn(wv, ws), __fmul_rn(q_sc, ds)));
++            }
++        }
++        __syncthreads();
++        const int fw = ft >> 5, fl = ft & 31;
++        const int wm = fw >> 1;
++        const int qr = 16 * wm + ((fl >> 3) & 1) * 8 + (fl & 7);
++        const int q_sub = fl >> 4;
++#pragma unroll
++        for (int s = 0; s < 4; ++s) {
++            qmm_frag::ldmatrix4(qf[0][s], sm_base + Ping + st_swz128b(qr, s * 2 + q_sub));
++            qmm_frag::ldmatrix4(qf[1][s], sm_base + Scores + st_swz128b(qr, s * 2 + q_sub));
++        }
++        tf_common::cp_wait<0>();
++        asm volatile("" ::: "memory");
++        __syncthreads();
++    }
++
++    uint32_t counts[2] = {}, cut_s[2] = {}, cut_p[2] = {};
++#pragma unroll 1
++    for (int t0 = lo; t0 < hi; t0 += ST_BT) {
++        const bool has_nxt = (t0 + ST_BT < hi);
++        const uint32_t bank = ((t0 - lo) & ST_BT) == 0 ? Pong : Ping;
++        if (has_nxt) {
++            st_read_view(a, sm_base + (Pong - bank), t0 + ST_BT);
++            tf_common::cp_commit();
++        }
++
++        // Read each 16-key fragment once for both independent row groups.
++        // Group limits live accumulators to 16, 32 or 64 floats.
++        const int ft0 = pf_ftid(), fw = ft0 >> 5, fl = ft0 & 31;
++        const int wn = fw & 1;
++        const int kr_lo = (fl >> 4) * 8 + (fl & 7);
++        const int k_sub = (fl >> 3) & 1;
++        const int wm = fw >> 1, half_head = wm & 1;
++        const int g = fl >> 2, tq = fl & 3;
++        const uint32_t ks_base = sm_base + bank + ST_SM_IKSC + static_cast<uint32_t>((wn * 64 + 2 * tq) * 4);
++        float weights[2][2];
++#pragma unroll
++        for (int wave = 0; wave < 2; ++wave) {
++            const int rr = (wm >> 1) + 4 * wave;
++            const uint32_t wa = sm_base + Weights + static_cast<uint32_t>((rr * 32 + half_head * 16 + g) * 4);
++            weights[wave][0] = pf_ldsf32(wa);
++            weights[wave][1] = pf_ldsf32(wa + 32u);
++        }
++#pragma unroll
++        for (int pack = 0; pack < 4; pack += Group) {
++            float dots[2][Group * 2][4];
++#pragma unroll
++            for (int s = 0; s < 4; ++s) {
++#pragma unroll
++                for (int m = 0; m < Group; ++m) {
++                    uint32_t kb[4];
++                    const int krow = wn * 64 + (pack + m) * 16 + kr_lo;
++                    qmm_frag::ldmatrix4(kb, sm_base + bank + st_swz128b(krow, s * 2 + k_sub));
++#pragma unroll
++                    for (int wave = 0; wave < 2; ++wave) {
++                        if (s == 0) {
++                            tf_common::mma0_e4m3(dots[wave][2 * m], qf[wave][s], kb[0], kb[1]);
++                            tf_common::mma0_e4m3(dots[wave][2 * m + 1], qf[wave][s], kb[2], kb[3]);
++                        } else {
++                            tf_common::mma_e4m3(dots[wave][2 * m], qf[wave][s], kb[0], kb[1]);
++                            tf_common::mma_e4m3(dots[wave][2 * m + 1], qf[wave][s], kb[2], kb[3]);
++                        }
++                    }
++                }
++            }
++#pragma unroll
++            for (int m = 0; m < 2 * Group; ++m) {
++                const int n8 = 2 * pack + m;
++                const float2 ks = st_lds2f(ks_base + static_cast<uint32_t>(n8 * 32));
++                const float sc0 = ks.x, sc1 = ks.y;
++#pragma unroll
++                for (int wave = 0; wave < 2; ++wave) {
++                    const int rr = (wm >> 1) + 4 * wave;
++                    const uint32_t s_row = sm_base + partial + static_cast<uint32_t>((rr * 2 + half_head) * 512 + (wn * 64 + 2 * tq) * 4);
++                    const float w0 = weights[wave][0], w1 = weights[wave][1];
++                    float v0 = __fadd_rn(__fmul_rn(w0, fmaxf(__fmul_rn(dots[wave][m][0], sc0), 0.0f)),
++                                         __fmul_rn(w1, fmaxf(__fmul_rn(dots[wave][m][2], sc0), 0.0f)));
++                    float v1 = __fadd_rn(__fmul_rn(w0, fmaxf(__fmul_rn(dots[wave][m][1], sc1), 0.0f)),
++                                         __fmul_rn(w1, fmaxf(__fmul_rn(dots[wave][m][3], sc1), 0.0f)));
++#pragma unroll
++                    for (int off = 16; off >= 4; off >>= 1) {
++                        v0 = __fadd_rn(v0, __shfl_xor_sync(FULL, v0, off));
++                        v1 = __fadd_rn(v1, __shfl_xor_sync(FULL, v1, off));
++                    }
++                    if (g == 0) {
++                        pf_sts64(s_row + static_cast<uint32_t>(n8 * 32),
++                                 make_uint2(__float_as_uint(v0), __float_as_uint(v1)));
++                    }
++                }
++            }
++        }
++        if (has_nxt) {
++            tf_common::cp_wait<0>();
++            asm volatile("" ::: "memory");
++        }
++        __syncthreads();
++
++#pragma unroll
++        for (int wave = 0; wave < 2; ++wave) {
++            const int my_r = (pf_ftid() >> 7) + 4 * wave;
++            const int my_hi = min(split_end, (q0 + my_r + 1) / 2);
++            uint32_t& n = counts[wave];
++            uint32_t& thr_s = cut_s[wave];
++            uint32_t& thr_p = cut_p[wave];
++            if (r0 + my_r >= a.R) continue;
++            const int ft = pf_ftid(), r = my_r, rtid = ft & 127;
++            const int j = t0 + rtid;
++            const bool ok = (j < my_hi);
++            const uint32_t s_base = sm_base + partial + static_cast<uint32_t>(r * 1024 + rtid * 4);
++            const float sv = ok ? __fadd_rn(pf_ldsf32(s_base), pf_ldsf32(s_base + 512u)) : -INFINITY;
++            uint32_t us = 0u, up = 0u;
++            st_score_key(sv, static_cast<uint32_t>(j), us, up);
++            up = 65535u - static_cast<uint32_t>(j - lo);
++            const uint32_t meta = sm_base + Meta + static_cast<uint32_t>(r * 64);
++            bool m = ok && st_gt(us, up, thr_s, thr_p);
++            uint32_t cnt = 0u;
++            uint32_t off = st_vote128(meta, r, rtid, m, cnt);
++            if (n + cnt > static_cast<uint32_t>(ST_CAP)) {
++                compact16(sm_base, r, rtid, n, thr_s, thr_p);
++                m = ok && st_gt(us, up, thr_s, thr_p);
++                off = st_vote128(meta, r, rtid, m, cnt);
++            }
++            if (cnt > 0u) {
++                if (m) {
++                    const uint32_t idx = (n + off) * 4u;
++                    pf_sts32(sm_base + Scores + static_cast<uint32_t>(r * ST_CAP * 4) + idx, us);
++                    store16(sm_base + Places + static_cast<uint32_t>(r * ST_CAP * 2) + idx / 2u, up);
++                }
++                n += cnt;
++            }
++        }
++        // In the private layout each row's first vote fences all partial
++        // reads. The next CTA barrier retires the preceding appends.
++        if constexpr (!Private) {
++            if (has_nxt) __syncthreads();
++        }
++    }
++
++#pragma unroll
++    for (int wave = 0; wave < 2; ++wave) {
++        const int my_r = (pf_ftid() >> 7) + 4 * wave;
++        uint32_t& n = counts[wave];
++        uint32_t& thr_s = cut_s[wave];
++        uint32_t& thr_p = cut_p[wave];
++        if (r0 + my_r >= a.R) continue;
++        const int ft = pf_ftid(), r = my_r, rtid = ft & 127;
++        st_bar(r);
++        if (n > static_cast<uint32_t>(ST_K)) compact16(sm_base, r, rtid, n, thr_s, thr_p);
++        long long* dst = a.buf + (static_cast<long long>(r0 + r) * a.nsplit + c) * ST_K;
++        const uint32_t bs = sm_base + Scores + static_cast<uint32_t>(r * ST_CAP * 4);
++        const uint32_t bp = sm_base + Places + static_cast<uint32_t>(r * ST_CAP * 2);
++        const uint32_t keep_n = n;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const uint32_t i = static_cast<uint32_t>(k * 128 + rtid);
++            if (i < keep_n) {
++                const uint32_t u = pf_lds32(bs + i * 4u);
++                const uint32_t p = load16(bp + i * 2u) + 0x7FFF0000u - static_cast<uint32_t>(lo);
++                dst[i] = static_cast<long long>((static_cast<unsigned long long>(u ^ 0x80000000u) << 32) |
++                                                static_cast<unsigned long long>(p));
++            } else {
++                dst[i] = ST_KEY_NONE;
++            }
++        }
++    }
++#else
++    // An RB8 entry must never be selected without native FP8 MMA support.
++    asm volatile("trap;");
++#endif
++}
++}  // namespace st8
+diff --git a/zig/src/core/contract/dsv41_spark_pending.zig b/zig/src/core/contract/dsv41_spark_pending.zig
+index 653bf447..f2d30788 100644
+--- a/zig/src/core/contract/dsv41_spark_pending.zig
++++ b/zig/src/core/contract/dsv41_spark_pending.zig
+@@ -54,6 +54,8 @@ pub const records = [_]registry.CudaRecord{
+     pending("dsv41_attn", "tf_dsv41_stream_topk_rb4_packed", 512, 87296, 1, true),
+     pending("dsv41_attn", "tf_dsv41_stream_topk_rb4_view", 512, 87296, 1, true),
+     pending("dsv41_attn", "tf_dsv41_stream_topk_rb4_once", 512, 87296, 1, true),
++    pending("dsv41_attn", "tf_dsv41_stream_topk_rb8_view", 512, 92672, 1, true),
++    pending("dsv41_attn", "tf_dsv41_stream_topk_rb8_once", 512, 100864, 1, true),
+     pending("dsv41_attn", "tf_dsv41_stream_topk_rb4_prepare", 512, 0, 1, false),
+     pending("dsv41_glue", "dsv41_ds_head2_wide24x3", 256, 69120, 1, true),
+     pending("dsv41_glue", "dsv41_ds_head2_wide40x3", 256, 80640, 1, true),
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index 2f6c07e6..cfd56c8c 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -112,7 +112,7 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
+     @import("catalog_geometry.zig").attnRot(try dk.attn_rot.Rot.resolve(m[7], 262144));
+     @import("catalog_geometry.zig").attnPf(try dk.attn_pf.Set.resolve(m[7], 262144));
+-    for ([_]u32{ 2, 3 }) |layout| @import("catalog_geometry.zig").attnPf(try dk.attn_pf.Set.resolveLayout(m[7], 262144, layout));
++    for ([_]u32{ 2, 3, 4, 5 }) |layout| @import("catalog_geometry.zig").attnPf(try dk.attn_pf.Set.resolveLayout(m[7], 262144, layout));
+     @import("catalog_geometry.zig").attnWr(try dk.attn_wr.Set.resolve(m[7], 262144), try dk.attn_wr.few.Set.resolve(m[7], 262144));
+     const fixed = try dk.gm_fp8.Set.resolveModes(m[24], 262144, true, false, true, true);
+     if (fixed.gu_fixed5 == null or fixed.gu_fixed6 == null or fixed.dn_fixed6 == null) return error.MissingCatalogVariant;
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index bf69266e..ef0c86e3 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -154,6 +154,7 @@ pub fn attnPf(f: dk.attn_pf.Set) void {
+     note(f.stream, dk.attn_pf.stream.NT, dk.attn_pf.stream.smem, 1);
+     if (f.stream_packed) |fun| note(fun, dk.attn_pf.stream.NT, dk.attn_pf.stream.smem, 1);
+     if (f.stream_view) |fun| note(fun, dk.attn_pf.stream.NT, dk.attn_pf.stream.smem, 1);
++    if (f.stream_wide) |fun| note(fun, dk.attn_pf.stream.NT, dk.attn_pf.stream.wideBytes(f.stream_layout), 1);
+     if (f.stream_prepare) |fun| note(fun, dk.attn_pf.stream.NT, 0, 1);
+     note(f.rms2, dk.attn_pf.rms2.NT, dk.attn_pf.rms2.smem, 1);
+ }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index e05fa9d4..bfa7fcda 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -51,8 +51,8 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         counts[@backingInt(group(r))] += 1;
+     };
+     try t.expectEqual([4]usize{ 157, 78, 39, 61 }, counts);
+-    for ([_][]const u8{ "0", "1", "2", "3" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, true);
+-    for ([_][]const u8{ "-1", "4", "one", "1.0" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, false);
++    for ([_][]const u8{ "0", "1", "2", "3", "4", "5" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, true);
++    for ([_][]const u8{ "-1", "6", "one", "1.0" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, false);
+     for ([_][]const u8{ "0", "1", "2", "3", " 03 " }) |raw| try check("TF_DSV41_PF_ENGRAM_REUSE", raw, true);
+     for ([_][]const u8{ "4", "-1", "yes", "1\r" }) |raw| try check("TF_DSV41_PF_ENGRAM_REUSE", raw, false);
+     for ([_][]const u8{ "0", "1", " 1 " }) |raw| try check("TF_DSV41_X3LD_T8", raw, true);
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index eaa7fa13..506c2f82 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -195,6 +195,9 @@ pub const Kernels = struct {
+         if (try gm_fp8.knob(env(gm_fp8.name))) k.gm_fp8 = try gm_fp8.Set.resolve(m[24], optin, try gm_fp8.v2Knob(env(gm_fp8.v2_name)), fp8_acc16, try gm_fp8.aheadKnob(env(gm_fp8.ahead_name)));
+         // TF_DSV41_ATTN_PF_CUDA: native CUDA prefill attention resolved only when set (an older image still loads)
+         if (try attn_pf.knob(env(attn_pf.name))) k.attn_pf = try attn_pf.Set.resolve(m[7], optin);
++        if (k.attn_pf) |pf| {
++            if (pf.stream_layout >= 4 and try ctx.capability() != 121) return error.DeepSeekReleaseRequiresSm121;
++        }
+         const qk_mode = try @import("sys").environment.value(u8, attn_pf.qk_name, env(attn_pf.qk_name), 0);
+         if (qk_mode != 0) {
+             const pf = if (k.attn_pf) |*set| set else return error.AttnPfNotLoaded;
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_pf.zig b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+index 69b27b34..16b5455d 100644
+--- a/zig/src/families/deepseek_v41/kernels_attn_pf.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_pf.zig
+@@ -75,6 +75,7 @@ pub const Set = struct {
+     stream_layout: u8 = 0,
+     stream_packed: ?cuda.Function = null,
+     stream_view: ?cuda.Function = null,
++    stream_wide: ?cuda.Function = null,
+     stream_prepare: ?cuda.Function = null,
+     rms2: cuda.Function,
+ 
+@@ -88,17 +89,23 @@ pub const Set = struct {
+         const comp = try m_attn.function(comp_symbol);
+         if (!try fitShared(comp, comp_symbol, smem, optin)) return error.SharedMemoryTooSmall;
+         var s: Set = .{ .swa = swa, .comp = comp, .stream = try stream.resolve(m_attn, optin), .rms2 = try rms2.resolve(m_attn) };
+-        if (layout > 3) return error.BadKnob;
++        if (layout > 5) return error.BadKnob;
+         if (layout != 0) {
+             const packed_fun = try m_attn.function(stream.packed_symbol);
+             if (!try fitShared(packed_fun, stream.packed_symbol, stream.smem, optin)) return error.SharedMemoryTooSmall;
+             s.stream_packed = packed_fun;
+             if (layout >= 2) {
+-                const sym = if (layout == 2) stream.view_symbol else stream.once_symbol;
++                const sym = if (layout == 2 or layout == 4) stream.view_symbol else stream.once_symbol;
+                 const fun = try m_attn.function(sym);
+                 if (!try fitShared(fun, sym, stream.smem, optin)) return error.SharedMemoryTooSmall;
+                 s.stream_view = fun;
+                 s.stream_prepare = try m_attn.function(stream.prepare_symbol);
++                if (layout >= 4) {
++                    const wide_sym = if (layout == 4) stream.wide_symbol else stream.wide_once_symbol;
++                    const wide = try m_attn.function(wide_sym);
++                    if (!try fitShared(wide, wide_sym, stream.wideBytes(@intCast(layout)), optin)) return error.SharedMemoryTooSmall;
++                    s.stream_wide = wide;
++                }
+             }
+             s.stream_layout = @intCast(layout);
+         }
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_stream.zig b/zig/src/families/deepseek_v41/kernels_attn_stream.zig
+index 8c04556f..04fa807e 100644
+--- a/zig/src/families/deepseek_v41/kernels_attn_stream.zig
++++ b/zig/src/families/deepseek_v41/kernels_attn_stream.zig
+@@ -9,6 +9,8 @@ pub const symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb4";
+ pub const packed_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb4_packed";
+ pub const view_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb4_view";
+ pub const once_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb4_once";
++pub const wide_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb8_view";
++pub const wide_once_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb8_once";
+ pub const prepare_symbol: [:0]const u8 = "tf_dsv41_stream_topk_rb4_prepare";
+ pub const tile_bytes: usize = 16896;
+ pub const NT: u32 = 512;
+@@ -113,3 +115,55 @@ test "attn_pf_stream: ABI layout, SMEM bound, symbol and argument validation" {
+     bad.ratio = 0;
+     try t.expectError(error.Shape, validate(bad));
+ }
++
++pub fn wideBytes(layout: u8) u32 {
++    std.debug.assert(layout == 4 or layout == 5);
++    return if (layout == 4) 92672 else 100864;
++}
++
++/// RB8 consumes only complete 16K prepared splits on a sufficiently large grid.
++/// Keep the product bounded before computing the number of blocks.
++pub fn wideShape(a: Args) bool {
++    if (a.R < 640 or a.R > 32768 or a.nsplit < 2 or a.nsplit > 32) return false;
++    return a.pt == 0 and a.psh == 0 and a.ratio == 2 and a.split_keys == 16384 and
++        (a.ik & 15) == 0 and a.R * a.nsplit <= 32768 and @divTrunc(a.R + 7, 8) * a.nsplit >= 768;
++}
++
++pub fn launchWide(o: ops.Ops, fun: cuda.Function, layout: u8, a: Args) !void {
++    try validate(a);
++    if (!wideShape(a) or (layout != 4 and layout != 5)) return error.Shape;
++    var args: cuda.Args = .{};
++    args.add(a);
++    const rows: usize = @intCast(a.R);
++    const ns: usize = @intCast(a.nsplit);
++    try o.go(fun, .{ (rows + 7) / 8, ns, 1 }, NT, wideBytes(layout), null, &args);
++}
++
++test "stream RB8 guard and boundary CTAs" {
++    const t = std.testing;
++    const a: Args = .{ .R = 640, .nsplit = 10, .ik = 16, .split_keys = 16384, .ratio = 2 };
++    try t.expect(wideShape(a));
++    try t.expectEqual(@as(u32, 92672), wideBytes(4));
++    try t.expectEqual(@as(u32, 100864), wideBytes(5));
++    var b = a;
++    b.R = 639;
++    try t.expect(!wideShape(b));
++    b = a;
++    b.nsplit = 8;
++    b.R = 760;
++    try t.expect(!wideShape(b));
++    b.R = 761;
++    try t.expect(wideShape(b));
++    b.nsplit = 32;
++    b.R = 1024;
++    try t.expect(wideShape(b));
++    b.R = 1025;
++    try t.expect(!wideShape(b));
++    b.R = std.math.maxInt(c_int);
++    try t.expect(!wideShape(b));
++    inline for (.{ "pt", "psh", "ratio", "ik", "split_keys", "nsplit" }) |field| {
++        b = a;
++        @field(b, field) = 1;
++        try t.expect(!wideShape(b));
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 992bcac8..0d22bfdc 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -266,7 +266,12 @@ pub fn streamTopkExt(view: bool, o: ops.Ops, set: ?attn_pf.Set, args: []const Ar
+         if (view) break :blk s.stream_view orelse return error.AttnPfNotLoaded;
+         break :blk s.stream_packed orelse return error.AttnPfNotLoaded;
+     } else if (cap == st.CAP) s.stream else return error.WrongArgument;
+-    try st.launch(o, fun, .{ .qi = tp(qi), .w = tp(w), .ik = tp(ik), .pos = tp(pos), .pt = try c.ptrOrNull(4), .buf = tp(buf), .w_stride = w.stride[0], .R = @intCast(R), .nsplit = @intCast(try dim(buf, 1)), .psh = @intCast(try c.int(6)), .split_keys = @intCast(try c.int(7)), .ratio = @intCast(try c.int(8)) });
++    const params: st.Args = .{ .qi = tp(qi), .w = tp(w), .ik = tp(ik), .pos = tp(pos), .pt = try c.ptrOrNull(4), .buf = tp(buf), .w_stride = w.stride[0], .R = @intCast(R), .nsplit = @intCast(try dim(buf, 1)), .psh = @intCast(try c.int(6)), .split_keys = @intCast(try c.int(7)), .ratio = @intCast(try c.int(8)) };
++    if (view and s.stream_layout >= 4 and st.wideShape(params)) {
++        try st.launchWide(o, s.stream_wide orelse return error.AttnPfNotLoaded, s.stream_layout, params);
++    } else {
++        try st.launch(o, fun, params);
++    }
+     return true;
+ }
+ 
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index ed10ea0d..c4c98f4f 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -98,7 +98,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_PF_OVERLAP", .scope = .dsv41, .kind = .u64, .max = 8, .trim = " ", .forms = "a whole count 0..8 (default 0)" },
+             .{ .name = "TF_DSV41_MHC_SITE_ROWS", .scope = .dsv41, .kind = .u64, .min = 256, .max = 4096, .step = 16, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 256..4096, a multiple of 16 (default 0)" },
+             .{ .name = "TF_DSV41_PF_TBO_GM_SMS", .scope = .dsv41, .kind = .u32, .min = 8, .max = 256, .zero_ok = true, .trim = " ", .forms = "a whole count 0 or 8..256 (default 0)" },
+-            .{ .name = "TF_DSV41_STREAM_LAYOUT", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3 }, .forms = "0 padded, 1 packed, 2 tiled index, 3 tiled single wait (default 0)" },
++            .{ .name = "TF_DSV41_STREAM_LAYOUT", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5 }, .forms = "0 padded, 1 packed, 2 tiled index, 3 tiled single wait, 4 and 5 guarded eight-row versions of 2 and 3 for sm121 (default 0)" },
+             .{ .name = "TF_DSV41_STREAM_RB", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 4 }, .trim = " ", .forms = "a whole count 0 / 1 / 2 / 4 (default 0)" },
+             .{ .name = "TF_DSV41_MHC_PFDEC", .scope = .dsv41, .kind = .u64, .max = 64, .trim = " \t", .forms = "a whole count 0..64 (default 0)" },
+             .{ .name = "TF_DSV41_PREFILL", .scope = .dsv41, .kind = .word, .words = &.{ "full", "replay" }, .fold = false, .trim = " ", .forms = "full or replay" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 23fdee5f..52726521 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -113,6 +113,8 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_PF_TBO_GM_SMS", "8" },
+         .{ "TF_DSV41_STREAM_RB", "0" },
+         .{ "TF_DSV41_STREAM_LAYOUT", "2" },
++        .{ "TF_DSV41_STREAM_LAYOUT", "4" },
++        .{ "TF_DSV41_STREAM_LAYOUT", "5" },
+         .{ "TF_DSV41_MHC_PFDEC", "1" },
+         .{ "TF_DSV41_PREFILL", "full" },
+         .{ "TF_DSV41_PROMPT_TAIL", "verify" },
