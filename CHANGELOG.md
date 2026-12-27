@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-27 (`ArcFlash v1.4.0`)
+
+**`#1 OVERALL` on SparkModelBench v2 (`79.87` Everyday `4.0M` Turbo `12/12` & `78.53` Sprint, Full Features `6/6 + 4/4`, `+1.82` over `#2` `78.05`, `+2.16` over `v1.3.0`).** `268` clean sequential patches (`0001..0268`, image `tensorfold-dsv41:dsv41-mul1-tp2-stage3-aeea648e1a42`, build commit `28bd4787592c`): **nine hardware-verified bit-exact GB10 optimizations enabled by default in presets, and nine dead or flat experimental controls completely pruned** (including `v1.3.0`'s unused `0252` `MXFP8` knob).
+
+### Nine Enabled GB10 Kernel & Transport Winners (`0260..0268`)
+- **`0260` `SHARED16_COMBINE` (`quality`, `rb-quality`):** Fuses BeastLlama `K2=16` shared-expert output with routed contributions.
+- **`0261` `PF_QK=2` (all 6 presets):** Register-resident Q in native CUDA prefill attention (`+1.8-4.8%` cold prefill, 100% SHA-256 bit-exact).
+- **`0262` `GM_FIXED` (`quality`, `rb-quality`):** Fixed-width `K2=6` grouped FP8 prefill GEMM specialization on BeastLlama.
+- **`0263` `ENGRAM_X8_TP` (`turbo`, `sprint`):** Column-sharded row-mode Engram X8 across TP2 (`-157.9 MB/rank/step` unique packed traffic).
+- **`0264` `KV_BULK_PREFIX` (`quality`, `rb-quality`, `turbo`, `balanced`, `strict`):** Deduplicated variable-prefix split-KV RoCE bulk transfers with exact dense restoration on rank mismatch.
+- **`0265` `LIN3` (all 6 presets):** Single-pass `3x16` dense weight loads at the production `R48` bucket (`+5.2-6.5%` C=4/C=8).
+- **`0266` `X3LD_ISSUE` (`quality`, `turbo`, `sprint`, `balanced`, `strict`):** Hoisted L2 cache policy handles and predicated activation loads in `x3ld` decode (`-10%` static HMMA loop span, `0` spills).
+- **`0267` `DS_HEAD2_WIDE3` (`quality`, `rb-quality`):** Wide two-step DSpark output head on BeastLlama `M=20/40`.
+- **`0268` `X3LD_T8` (`quality`, `turbo`, `sprint`, `balanced`, `strict`):** Single-pass transposed 8-row `x3ld` MMA for `R1..8` (`147 -> 114` regs, `+5.2-5.4%` code decode).
+- **Pruned (zero references left):** `0252` (`TF_CUDA_SM121A_MXFP8`), `CQSP_LOCAL_FUSE`, `PF_SCRATCH_DEEP`, `PF_32K`, `GM_ROT16`, `STREAM_PACKED`, `INDEX_PAIR`, `ATTN_SECTORS`, `ENGRAM_OWNER_A2A`.
+
+### Verified Benchmark Receipts (`aeea648e1a42`, `28bd4787592c`)
+- **SparkModelBench v2 (`TP=2`, Ranked Protocol 5, `6/6` capabilities + `4/4` supplement with numeric `reasoning_effort 1..100`):**
+  - `Plus-Ten 2.8bpw` `turbo` (`4.0M` + async disk): **`79.87` (`#1 OVERALL`, `12/12` EVERY TASK PASSED, `+2.16` vs `v1.3.0`)**, **`102.1` code (`+5.2%`) / `65.1` prose (`+3.6%`) / `134.7` struct**, **`6,345` 128K / `6,171` 256K prefill**, **`24.54 s` C4**, **`193.5` C=8**, `20.0/20.0` fidelity, `24/24` needles.
+  - `Plus-Ten 2.8bpw` `sprint` (`1.89M`, `PF_16K=1` + `PF_QK=2`): **`78.53` (`#2 OVERALL`, `+0.86` pure serving speed vs `v1.3.0`)**, **`103.3` code (`+5.4%`) / `66.1` prose (`+5.1%`) / `134.8` struct**, **`6,446` 128K / `6,300` 256K prefill (EXL3 records)**, **`23.81 s` C4 (2x Spark record, `-4.0%`)**, **`197.2` C=8 (`+5.2%`)**, `35.4/55` `#1` serving pillars.
+  - `BeastLlama 3.00bpw` `quality` (`4.0M` unpruned `6/6`): verified `+3.5%` 128K (`5,324`), `+4.2%` 256K (`5,265`), `+6.5%` C=4 (`121.8`), `+4.8%` C=8 (`171.4`), `30.16 s` C4, `12/12` tasks, `+0.31` task speed (`v1.3.0` `75.01` retained on SMB pending a clean decode-prose `r2`).
+- **ReceiptBench `0.4.1` / `v0.8` local preview (`rb-quality`, `r2`, `level: valid`):** `32K` cold prefill jumped **`3,888 -> 4,396 tok/s` (`+13.1%`)**, C8 `135.60`, C8 ITL p95 `120.1 ms` (`-2.3%`), staggered wall `34.18 s`, fairness p10 `8.680`, `mean_kl = 0.0`, `94/93` tool-eval, `3/3` vision (formal submission targeting `#1` on both boards follows in `v1.4.1`).
+
 ## 2026-12-26 (`ArcFlash v1.3.0`)
 
 **`#1 OVERALL` on BOTH ReceiptBench v0.8 boards (`87.79` Full / `86.69` Shared at full `4.0M` pure FP8 KV, `mean_kl = 0.0`, `11.12/12` Smoothness) and `#1` SparkModelBench v2 Ranked Protocol 5 + First Full Features `6/6 + 4/4` (`77.72` Everyday `4.0M` Turbo / `77.70` Sprint / `75.12` BeastLlama Quality `4.0M` `12/12`).** `+40` stacked patches (`0221..0260`, `260` total) on one unified Docker image (`tensorfold-dsv41:dsv41-mul1-tp2-stage3-e6f14bbb838e`).

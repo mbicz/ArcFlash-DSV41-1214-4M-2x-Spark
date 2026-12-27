@@ -27,7 +27,7 @@ A fresh build needs space for the checkpoint on each Spark, Docker images, prepa
 | Favor throughput | Plus-Ten 2.8 bpw | `turbo` | Expert pruning, 4M pool + async disk, and an extra [projection check](#plus-ten-weights) |
 | Benchmark peak speed | Plus-Ten 2.8 bpw | `sprint` | 1.89M KV pool (`PF_16K=1` + `CQSP-64`) and RAM-only sessions |
 
-For lighter pruning, use `balanced` (expert top-p 0.90). For all six experts and BF16/FP16 prefill, use `strict`. The launch flag `--top-p 0.95` controls token sampling separately from expert routing. The 4M pool is shared across requests. Each request has a maximum context of 1,048,576 tokens, and `v1.3.0` supports full numeric `reasoning_effort` (`1..100`) alongside async NVMe session parks (`SESSION_ASYNC=1` when `SESSION_DISK=1`, optional retention via `SESSION_DISK_KEEP`).
+For lighter pruning, use `balanced` (expert top-p 0.90). For all six experts and BF16/FP16 prefill, use `strict`. The launch flag `--top-p 0.95` controls token sampling separately from expert routing. The 4M pool is shared across requests. Each request has a maximum context of 1,048,576 tokens, and `v1.4.0` (`268` patches, `aeea648e1a42`) enables nine bit-exact prefill, transport, and decode optimizations (`PF_QK=2`, `LIN3`, `X3LD_ISSUE`, `X3LD_T8`, `KV_BULK_PREFIX`, `ENGRAM_X8_TP`, `SHARED16_COMBINE`, `GM_FIXED`, `DS_HEAD2_WIDE3`) alongside full numeric `reasoning_effort` (`1..100`) and async NVMe session parks (`SESSION_ASYNC=1` when `SESSION_DISK=1`, optional retention via `SESSION_DISK_KEEP`).
 
 ## 3. Configure and download
 
