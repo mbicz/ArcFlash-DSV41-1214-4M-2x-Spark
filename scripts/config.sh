@@ -703,9 +703,9 @@ wave_ced_image_ready() {
      ( "$PARALLEL" == 1 || "$SESSION_SLOTS" == 1 ) ]]
 }
 
-# State.initWays supports one or eight allocated slots, independent of active clients.
+# Match the allocated slot count checked in start.sh. Replay banks are configured separately.
 wave_ced_device_ready() {
-  wave_ced_image_ready && [[ "$PREFILL_PIECES" == 1 && ( "$PARALLEL" == 1 || "$PARALLEL" == 8 ) ]]
+  wave_ced_image_ready && [[ "$PREFILL_PIECES" == 1 && "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]]
 }
 
 wave_defaults() {
@@ -1057,6 +1057,13 @@ check_wave_knobs() {
   local name extra
   # Reject duplicate settings before a restart can stop either rank.
   for extra in ${EXTRA_TF_ENV:-}; do
+    if [[ "$CED_DEVICE" == 1 ]]; then
+      case "$extra" in
+        TF_DSV41_SLOTS="$PARALLEL"|TF_DSV41_DRAFTS=1|TF_DSV41_SESSIONS=1|TF_DSV41_SESSION_SLOTS="$SESSION_SLOTS"|TF_DSV41_PREFILL=replay|TF_DSV41_PREFILL_PIECES=1) ;;
+        TF_DSV41_SLOTS=*|TF_DSV41_DRAFTS=*|TF_DSV41_SESSIONS=*|TF_DSV41_SESSION_SLOTS=*|TF_DSV41_PREFILL=*|TF_DSV41_PREFILL_PIECES=*)
+          die "CED_DEVICE conflicts with ${extra%%=*} in EXTRA_TF_ENV. Set the layout directly" ;;
+      esac
+    fi
     for name in "${_WAVE_KNOBS[@]}"; do
       [[ "${extra%%=*}" != "TF_DSV41_$name" ]] || die "Set $name directly so both ranks validate it"
     done
@@ -1071,7 +1078,7 @@ check_wave_knobs() {
     wave_ced_image_ready || die "CED_DEVICE and CED_REPLAY_IMAGE need DRAFTS=1 SESSIONS=1 PREFILL_MODE=replay and SESSION_SLOTS=1 for multiple slots"
   fi
   if [[ "$CED_DEVICE" == 1 ]]; then
-    wave_ced_device_ready || die "CED_DEVICE needs PREFILL_PIECES=1 and PARALLEL=1 or 8"
+    wave_ced_device_ready || die "CED_DEVICE needs PREFILL_PIECES=1 and PARALLEL=1..16"
   fi
   if [[ "$CED_CHAT" != 0 || "$CED_FINAL" == 1 || "$CED_DEVICE_WAYS" != 1 ]]; then
     [[ "$CED_DRAFT_VALID" == 1 && "$CED_DEVICE" == 1 ]] || die "Chat, final or multi-entry replay requires CED_DRAFT_VALID=1 CED_DEVICE=1"

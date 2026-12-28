@@ -134,13 +134,37 @@ class Profiles(unittest.TestCase):
                             self.engine(PROFILE="quality", **options, **{prefix + key: "1"})
 
         check(dict(PARALLEL="1", SESSION_SLOTS="0"), True, True)
-        check(dict(PARALLEL="8"), True, True)
+        for slots in range(1, 17):
+            with self.subTest(slots=slots):
+                check(dict(PARALLEL=str(slots)), True, True)
+        for slots in ("0", "01", "17", "32"):
+            check(dict(PARALLEL=slots), False, True)
         for knobs in (dict(DRAFTS="0"), dict(PREFILL_MODE="full"), dict(SESSIONS="0"),
                       dict(PARALLEL="8", SESSION_SLOTS="0")):
             check(knobs, False, False)
-        for knobs in (dict(PARALLEL="4"), dict(PREFILL_PIECES="0"),
+        for knobs in (dict(PREFILL_PIECES="0"),
                       dict(CED_DRAFT_VALID="0"), dict(TF_DSV41_CED_DRAFT_VALID="0")):
             check(knobs, False, True)
+
+    def test_ced_slot_and_bank_limits(self):
+        for slots in ("2", "4", "9", "16"):
+            for prefix in ("", "TF_DSV41_"):
+                cfg = dict(PROFILE="quality", PARALLEL=slots)
+                args = self.engine(**cfg, **{prefix + "CED_DEVICE_WAYS": "8"})
+                self.assertIn("TF_DSV41_SLOTS=" + slots, args)
+                self.assertIn("TF_DSV41_CED_DEVICE_WAYS=8", args)
+                old = self.engine(**cfg, **{prefix + "CED_DEVICE": "0"})
+                self.assertEqual([x for x in old if x.startswith("TF_DSV41_CED_")],
+                                 [x for x in args if x.startswith(("TF_DSV41_CED_DRAFT_VALID=",
+                                                                  "TF_DSV41_CED_REPLAY_IMAGE="))])
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.engine(**cfg, **{prefix + "CED_DEVICE_WAYS": "9"})
+
+        for override in ("SLOTS=8", "DRAFTS=0", "SESSIONS=0", "SESSION_SLOTS=0",
+                         "PREFILL=full", "PREFILL_PIECES=0"):
+            with self.subTest(override=override), self.assertRaises(subprocess.CalledProcessError):
+                self.engine(PROFILE="quality", PARALLEL="16", EXTRA_TF_ENV="TF_DSV41_" + override)
+        self.engine(PROFILE="quality", PARALLEL="16", EXTRA_TF_ENV="TF_DSV41_SLOTS=16")
 
     def test_wave_prerequisites(self):
         for key, overrides in (

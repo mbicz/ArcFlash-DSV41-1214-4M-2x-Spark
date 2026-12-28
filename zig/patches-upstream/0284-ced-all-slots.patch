@@ -1,0 +1,373 @@
+diff --git a/zig/src/families/deepseek_v41/ced_command.zig b/zig/src/families/deepseek_v41/ced_command.zig
+--- a/zig/src/families/deepseek_v41/ced_command.zig
++++ b/zig/src/families/deepseek_v41/ced_command.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const guard = error.TerminalFailed;
+ pub const op: i64 = 91;
++pub const max_slots = @min(16, @import("draft/iface.zig").max_slots);
+ pub const Phase = enum(u8) { save = 1, restore = 2 };
+ pub const Key = struct {
+     slot: u32,
+@@ -23,7 +24,7 @@
+         return m;
+     }
+     pub fn decode(m: []const i64) !Cmd {
+-        if (m.len != words or m[0] != op or m[2] == 0 or m[3] < 0 or m[3] >= 8 or
++        if (m.len != words or m[0] != op or m[2] == 0 or m[3] < 0 or m[3] >= max_slots or
+             m[4] < 127 or m[4] >= 1048576) return guard;
+         const phase: Phase = switch (m[1]) {
+             1, 5 => .save,
+@@ -44,3 +45,27 @@
+         return v;
+     }
+ };
++
++test "CED slots: all slot indices round trip, malformed frames fail closed" {
++    const t = std.testing;
++    try t.expectEqual(16, max_slots);
++    for (0..max_slots) |slot| {
++        for ([_]Phase{ .save, .restore }) |phase| {
++            for ([_]?u64{ null, 0, std.math.maxInt(u64) }) |salt| {
++                const c: Cmd = .{ .phase = phase, .epoch = 1, .key = .{ .p = 511, .slot = @intCast(slot), .salt = salt } };
++                const frame = c.encode();
++                try t.expectEqualDeep(c, try Cmd.decode(&frame));
++            }
++        }
++    }
++    const valid: Cmd = .{ .phase = .save, .epoch = 1, .key = .{ .p = 128, .slot = 0, .salt = null } };
++    var data = valid.encode();
++    for ([_]i64{ -1, max_slots, 32, std.math.maxInt(i64) }) |bad| {
++        data[3] = bad;
++        try t.expectError(guard, Cmd.decode(&data));
++    }
++    data = valid.encode();
++    try t.expectError(guard, Cmd.decode(data[0..21]));
++    data[7] = 1;
++    try t.expectError(guard, Cmd.decode(&data));
++}
+diff --git a/zig/src/families/deepseek_v41/ced_reuse.zig b/zig/src/families/deepseek_v41/ced_reuse.zig
+--- a/zig/src/families/deepseek_v41/ced_reuse.zig
++++ b/zig/src/families/deepseek_v41/ced_reuse.zig
+@@ -12,8 +12,9 @@
+ const guard = error.TerminalFailed;
+ pub const op = ced_frame.op;
+ const tail = 127;
+-const ring = 256;
+-const sites = 46; // (L20..39 SWA + L40..42 draft) * (value + scale)
++const rings = @import("ced_rings.zig");
++const ring = rings.ring;
++const sites = rings.sites;
+ pub const payload = (20 + 3) * tail * (576 + 8);
+ const ced_frame = @import("ced_command.zig");
+ const Phase = ced_frame.Phase;
+@@ -36,6 +37,7 @@
+ const Stamp = struct { ptr: *Snap, slot: u32, phase: Phase };
+ pub const State = struct {
+     const max_ways = 8;
++    layout: rings.Layout,
+     buf: cuda.DeviceBuffer,
+     current: ?Stamp = null,
+     // An entry is reachable only while its ordinary RAM snapshot lives.
+@@ -165,6 +167,8 @@
+         const h = x.live[x.finalBank() orelse return error.BadBlob].?;
+         const e = x.final_entry orelse return error.BadBlob;
+         const p = h.key.p;
++        // The encoder may follow a scheduler reassignment. Only a matching slot may reuse the decoder.
++        if (h.key.slot >= s.hist.len or !x.layout.active(s, s.cur())) return error.BadBlob;
+         if (!x.owns(s, e) or e.id != id or snap != e.ptr or snap.pos != p or e.epoch != x.epoch or
+             h.epoch != e.epoch or h.parent.pos != p - p % ced.grid or
+             h.parent.owner != s or s.salts[s.cur()] != h.key.salt or s.store.entry(id).salt != h.key.salt or
+@@ -236,7 +240,7 @@
+         const h = x.live[x.finalBank() orelse return null].?;
+         const e = x.final_entry orelse return null;
+         const k = h.key;
+-        if (!x.final_on or !s.f.leads() or s.f.opts.trace or s.f.multi != null or (salt == null and x.chat != 2) or salt != k.salt or
++        if (k.slot >= s.hist.len or !x.final_on or !s.f.leads() or s.f.opts.trace or s.f.multi != null or (salt == null and x.chat != 2) or salt != k.salt or
+             x.epoch != h.epoch or h.epoch != e.epoch or k.p + 1 != ids.len or k.p < tail or k.p % ced.grid == 0 or
+             s.store.pending.items.len != 0 or !x.owns(s, e) or k.p != e.ptr.pos or s.store.entry(e.id).salt != salt)
+             return null;
+@@ -336,31 +340,36 @@
+     pub fn init(s: *Session, plan: *const @import("buffers.zig").Plan) !*State {
+         return initWays(s, plan, 1);
+     }
++    pub fn initDevice(
++        s: *Session,
++        plan: *const @import("buffers.zig").Plan,
++        ways: usize,
++        slots: u32,
++        set: ?*@import("slots.zig").SlotSet,
++        pass: ?*@import("dspark_slots.zig").SlotPass,
++    ) !*State {
++        if (slots != s.hist.len or set != s.slot_set) return guard;
++        if (slots > 1) {
++            const ds = pass orelse return guard;
++            if (set == null or ds.f != s.f or ds.nslots != slots or ds.valid.len != slots) return guard;
++        } else if (pass != null) return guard;
++        return initWays(s, plan, ways);
++    }
+     pub fn initWays(s: *Session, plan: *const @import("buffers.zig").Plan, ways: usize) !*State {
+         if (ways == 0 or ways > max_ways) return guard;
+-        const slots = s.hist.len;
+-        if ((slots != 1 and slots != 8) or s.kx.world != 2 or s.ds_rings or s.measure.ds_blocks != 3 or
++        if (s.kx.world != 2 or s.ds_rings or s.measure.ds_blocks != 3 or
+             s.f.cfg.layers != 40 or s.f.cfg.mtp_layers != 3 or s.f.cfg.window != 128 or
+             s.f.cfg.dspark_block != 5 or ced.keep != tail or !s.measure.replay) return guard;
+-        for (0..sites) |i| {
+-            var name: [64]u8 = undefined;
+-            const k = try role(i, &name);
+-            const width = if (i % 2 == 0) @as(usize, 576) else 8;
+-            if ((plan.sizes.get(k) orelse return guard) != ring * width * slots or s.f.runner.addressOf(k) == null) return guard;
+-        }
++        const layout = try rings.Layout.init(s, plan);
+         const x = try s.gpa.create(State);
+         errdefer s.gpa.destroy(x);
+-        x.* = .{ .ways = ways, .buf = try cuda.DeviceBuffer.alloc(s.f.runner.d, ways * payload) };
++        x.* = .{ .layout = layout, .ways = ways, .buf = try cuda.DeviceBuffer.alloc(s.f.runner.d, ways * payload) };
+         return x;
+     }
+     pub fn deinit(x: *State, gpa: std.mem.Allocator) void {
+         if (x.extra) |*e| e.free();
+         x.buf.free();
+         gpa.destroy(x);
+-    }
+-    fn role(i: usize, b: []u8) ![]const u8 {
+-        const layer = 20 + i / 2;
+-        return std.fmt.bufPrint(b, "s.L{d}.{s}.{s}", .{ layer, if (layer < 40) "swa" else "ring", if (i % 2 == 0) "v" else "s" });
+     }
+     // Only the store owner calls release. A park may read ordinary blobs but cannot see this buffer.
+     pub fn watch(x: *State, s: *Session, b: *Bounded) void {
+@@ -399,15 +408,12 @@
+         const st = x.current orelse return null;
+         const sl = s.cur();
+         const p = s.f.slot.pos;
+-        if (sl >= s.hist.len or sl != st.slot or sl >= s.salts.len or (s.salts[sl] == null and x.chat != 2) or p < tail or p >= 1048576 or
++        if (!x.layout.active(s, sl) or sl != st.slot or (s.salts[sl] == null and x.chat != 2) or p < tail or p >= 1048576 or
+             st.ptr.owner != s or (st.ptr.pos != p - p % 16 and !(st.ptr.pos == p and x.finalParent(st))) or
+             s.hist[sl].items.len != p or
+             s.f.slot.pending != null or s.f.slot.ced.hi != p or !s.f.slot.ced.covers(p - tail, p) or s.store.pending.items.len != 0 or
+             s.ds_set == null or s.ds_set.?.get == null or s.f.opts.trace or s.f.multi != null or pf.state(s.f).mode != .replay or
+             (sl < s.image_keys.len and s.image_keys[sl].items.len != 0) or last > std.math.maxInt(i32)) return null;
+-        if (s.slot_set) |ss| {
+-            if (ss.active != sl or (ss.swapped.items.len != 0 and ss.owner != sl)) return null;
+-        } else if (sl != 0 or s.hist.len != 1) return null;
+         var k: Key = .{ .slot = sl, .p = p, .salt = s.salts[sl] };
+         for (s.hist[sl].items[p - p % 16 ..], 0..) |v, i| {
+             if (v < 0) return null;
+@@ -423,6 +429,8 @@
+         return null;
+     }
+     fn select(x: *State, s: *Session, c: Cmd) ?usize {
++        // In-range wire IDs can still exceed this allocation. Decline at the first vote on both ranks.
++        if (c.key.slot >= s.hist.len or c.key.slot != s.cur()) return null;
+         if (x.ways == 0 or x.ways > max_ways or x.buf.len != x.ways * payload or
+             x.buf.ptr == 0 or x.buf.ptr > std.math.maxInt(u64) - x.buf.len or
+             x.tick == std.math.maxInt(u64) or x.epoch == std.math.maxInt(u64)) return null;
+@@ -448,27 +456,14 @@
+     }
+
+     // Target ring addresses have already been rebased by SlotSet. Draft rings have not.
+-    fn ranges(s: *Session, k: Key) !Ranges {
++    fn ranges(x: *const State, s: *Session, k: Key) !Ranges {
++        if (!x.layout.active(s, k.slot) or k.p < tail or k.p >= 1048576) return guard;
+         var rs: Ranges = .{};
+         const off = (k.p - tail) % ring;
+         const n = @min(tail, ring - off);
+         for (0..sites) |i| {
+-            var tmp: [64]u8 = undefined;
+-            const key = try role(i, &tmp);
+-            const width = if (i % 2 == 0) @as(usize, 576) else 8;
+-            const span = ring * width;
+-            const a = s.f.runner.addressOf(key) orelse return guard;
+-            var p = a;
+-            if (s.slot_set) |ss| {
+-                const move = span * k.slot;
+-                if (i < 40) {
+-                    const b = ss.base(key) orelse return guard;
+-                    if (b.bytes != span or b.base + move != a) return guard;
+-                } else {
+-                    if (ss.base(key) != null) return guard;
+-                    p += move;
+-                }
+-            }
++            const width = rings.width(i);
++            const p = try x.layout.address(s, i, k.slot);
+             try rs.append(p + width * off, width * n);
+             if (n < tail) try rs.append(p, width * (tail - n));
+         }
+@@ -507,7 +502,7 @@
+             // Transport or DMA failure is fatal. Nothing can point into the failed arena.
+         }
+         const bank = x.select(s, c);
+-        var maybe: ?Ranges = if (bank != null) ranges(s, c.key) catch null else null;
++        var maybe: ?Ranges = if (bank != null) x.ranges(s, c.key) catch null else null;
+         if (maybe) |rs| {
+             for (rs.items[0..rs.n]) |v| {
+                 if (v.ptr < x.buf.ptr + x.buf.len and x.buf.ptr < v.ptr + v.len) {
+diff --git a/zig/src/families/deepseek_v41/ced_rings.zig b/zig/src/families/deepseek_v41/ced_rings.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/ced_rings.zig
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: Apache-2.0
++
++//! Checked device views for the decoder and DSpark rings. Slots and replay banks have different limits.
++const std = @import("std");
++const Session = @import("sessions_gpu.zig").Sessions;
++const Plan = @import("buffers.zig").Plan;
++const guard = error.TerminalFailed;
++const max_slots = @import("ced_command.zig").max_slots;
++pub const ring = 256;
++pub const sites = (20 + 3) * 2;
++
++pub fn width(i: usize) usize {
++    return if (i % 2 == 0) 576 else 8;
++}
++
++fn role(i: usize, b: []u8) ![]const u8 {
++    const l = 20 + i / 2;
++    return std.fmt.bufPrint(b, "s.L{d}.{s}.{s}", .{ l, if (l < 40) "swa" else "ring", if (i % 2 == 0) "v" else "s" });
++}
++
++fn consistent(s: *const Session, n: usize) bool {
++    if (n == 0 or n > max_slots or s.hist.len != n or s.salts.len != n or s.ds_valid.len != n or
++        s.image_keys.len != n or s.kx.slots.len != n or s.f.kv != s.kx) return false;
++    const ss = s.slot_set orelse return n == 1;
++    return n > 1 and ss.f == s.f and ss.n == n and ss.states.len == n and ss.transactions.len == n and
++        ss.swapped.items.len == @import("ced.zig").roles.len;
++}
++
++pub const Layout = struct {
++    count: usize,
++    bases: [sites]u64,
++
++    pub fn active(x: *const Layout, s: *const Session, slot: u32) bool {
++        if (!consistent(s, x.count) or slot >= x.count or s.cur() != slot or s.kx.slots[slot] != s.kx.slot)
++            return false;
++        const ss = s.slot_set orelse return slot == 0;
++        return ss.active == slot and ss.owner == slot;
++    }
++
++    pub fn init(s: *const Session, plan: *const Plan) !Layout {
++        var x: Layout = .{ .count = s.hist.len, .bases = undefined };
++        if (!consistent(s, x.count)) return guard;
++        // SlotSet may still be at the stacked bases during startup.
++        const sl = if (s.slot_set) |ss| ss.active else @as(?u32, 0);
++        if (sl) |slot| if (!x.active(s, slot)) return guard;
++        for (&x.bases, 0..) |*base, i| {
++            var tmp: [64]u8 = undefined;
++            const key = try role(i, &tmp);
++            const len = ring * width(i) * x.count;
++            if ((plan.sizes.get(key) orelse return guard) != len) return guard;
++            const addr = s.f.runner.addressOf(key) orelse return guard;
++            base.* = addr;
++            if (s.slot_set) |ss| {
++                if (i < 40) {
++                    const b = ss.base(key) orelse return guard;
++                    if (b.bytes != ring * width(i)) return guard;
++                    base.* = b.base;
++                } else if (ss.base(key) != null) return guard;
++            }
++            if (base.* == 0 or base.* > std.math.maxInt(u64) - len or
++                addr != base.* + (if (i < 40) (sl orelse 0) * ring * width(i) else 0)) return guard;
++            for (x.bases[0..i], 0..) |prior, j| {
++                if (prior < base.* + len and base.* < prior + ring * width(j) * x.count) return guard;
++            }
++        }
++        return x;
++    }
++
++    // SlotSet shifts the 40 backbone views. DSpark keeps six unshifted bases.
++    pub fn address(x: *const Layout, s: *const Session, i: usize, slot: u32) !u64 {
++        if (i >= sites or slot >= x.count) return guard;
++        const span = ring * width(i);
++        const base = x.bases[i];
++        const ptr = base + slot * span;
++        var tmp: [64]u8 = undefined;
++        const key = try role(i, &tmp);
++        const addr = s.f.runner.addressOf(key) orelse return guard;
++        if (addr != (if (i < 40) ptr else base)) return guard;
++        if (s.slot_set) |ss| {
++            if (i < 40) {
++                const b = ss.base(key) orelse return guard;
++                if (b.base != base or b.bytes != span) return guard;
++            } else if (ss.base(key) != null) return guard;
++        }
++        return ptr;
++    }
++};
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -485,8 +485,8 @@
+         const ced_compact = try @import("sys").environment.read(bool, "TF_DSV41_CED_REPLAY_IMAGE", false);
+         if (try @import("sys").environment.read(bool, "TF_DSV41_CED_DEVICE", false)) {
+             const ss = m.sessions orelse return error.TerminalFailed;
+-            if (m.session.fate == null or m.supervisor == null or m.f.replay_valid == null or (m.slots != 1 and m.slot_pass == null) or !try piecesEnv() or m.f.opts.trace) return error.TerminalFailed;
+-            ss.reuse = try @import("ced_reuse.zig").State.initWays(ss, &bp, ced_ways);
++            if (m.session.fate == null or m.supervisor == null or m.f.replay_valid == null or !try piecesEnv() or m.f.opts.trace) return error.TerminalFailed;
++            ss.reuse = try @import("ced_reuse.zig").State.initDevice(ss, &bp, ced_ways, m.slots, m.slot_set, m.slot_pass);
+             ss.reuse.?.chat = ced_chat;
+             if (ced_final) try ss.reuse.?.enableFinal(ss);
+             m.f.sess.?.companion = @import("ced_reuse.zig").State.follower;
+diff --git a/zig/src/families/deepseek_v41/mhc_split.zig b/zig/src/families/deepseek_v41/mhc_split.zig
+--- a/zig/src/families/deepseek_v41/mhc_split.zig
++++ b/zig/src/families/deepseek_v41/mhc_split.zig
+@@ -104,7 +104,17 @@
+     const pipe = @import("sys").environment.value(u8, "TF_DSV41_PF_PIPE", get("TF_DSV41_PF_PIPE"), 0) catch return foldValue(flags, pkey, "invalid");
+     if (pipe != 0) flags = foldValue(flags, pkey, &.{pipe});
+     flags = foldFlag(flags, "TF_DSV41_CED_DRAFT_VALID", get("TF_DSV41_CED_DRAFT_VALID"));
+-    flags = foldFlag(flags, "TF_DSV41_CED_DEVICE", get("TF_DSV41_CED_DEVICE"));
++    const device = @import("sys").environment.value(bool, "TF_DSV41_CED_DEVICE", get("TF_DSV41_CED_DEVICE"), false) catch
++        return foldValue(flags, "TF_DSV41_CED_DEVICE", "invalid");
++    if (device) {
++        flags = foldValue(flags, "TF_DSV41_CED_DEVICE", "1");
++        // The bulk agreement already includes the slot count.
++        if (!bulk) {
++            const count = @import("sys").environment.value(u32, "TF_DSV41_SLOTS", get("TF_DSV41_SLOTS"), 1) catch
++                return foldValue(flags, "TF_DSV41_SLOTS", "invalid");
++            flags = foldValue(flags, "TF_DSV41_SLOTS", &.{@intCast(count)});
++        }
++    }
+     flags = foldFlag(flags, "TF_DSV41_CED_FINAL", get("TF_DSV41_CED_FINAL"));
+     flags = foldFlag(flags, "TF_DSV41_CED_REPLAY_IMAGE", get("TF_DSV41_CED_REPLAY_IMAGE"));
+     const chat_key = "TF_DSV41_CED_CHAT";
+@@ -381,3 +391,38 @@
+     }
+     for (all) |actual| try t.expect(!std.meta.eql(Mock.signature("0").?, actual));
+ }
++
++test "TP agreement includes the CED slot count with and without bulk KV" {
++    const Mock = struct {
++        var slots: ?[]const u8 = null;
++        var bulk: bool = false;
++        var device: bool = true;
++        fn get(k: []const u8) ?[]const u8 {
++            if (std.mem.eql(u8, k, "TF_DSV41_SLOTS")) return slots;
++            if (std.mem.eql(u8, k, "TF_DSV41_CED_DEVICE")) return if (device) "1" else null;
++            if (std.mem.eql(u8, k, "TF_DSV41_KV_BULK_PREFIX")) return if (bulk) "1" else null;
++            return null;
++        }
++    };
++    var seen: [16][32]u8 = undefined;
++    for ([_]bool{ false, true }) |on| {
++        Mock.bulk = on;
++        for (0..seen.len) |i| {
++            var tmp: [2]u8 = undefined;
++            Mock.slots = try std.fmt.bufPrint(&tmp, "{d}", .{i + 1});
++            const tag = combineAgreement(null, &Mock.get).?;
++            for (seen[0..i]) |old| try std.testing.expect(!std.mem.eql(u8, &old, &tag));
++            seen[i] = tag;
++        }
++    }
++    Mock.bulk = false;
++    Mock.slots = null;
++    const default = combineAgreement(null, &Mock.get).?;
++    Mock.slots = "1";
++    try std.testing.expectEqual(default, combineAgreement(null, &Mock.get).?);
++    Mock.slots = "0";
++    try std.testing.expect(!std.meta.eql(default, combineAgreement(null, &Mock.get).?));
++    Mock.device = false;
++    Mock.slots = "16";
++    try std.testing.expectEqual(null, combineAgreement(null, &Mock.get));
++}

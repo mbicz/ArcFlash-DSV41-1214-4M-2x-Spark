@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-28 (`ArcFlash v1.6.1`)
+
+**Native `PARALLEL=1..16` support for `CED_DEVICE` warm replay (`0284-ced-all-slots`, `284` patches total, image `tensorfold-dsv41:dsv41-mul1-tp2-stage3-d02d492c92ef`).**
+
+- **`0284-ced-all-slots.patch`:** Extends `ced_reuse.zig` (`State.initWays` + `Cmd.decode` + ring base & slot-set verification + rank slot-count agreement) to support **every `PARALLEL` slot count from `1` through `16`** (slot IDs `0..15`) instead of restricting `CED_DEVICE` to `1` or `8`. Wrong-slot vetoes fire before any decoder DMA copy; reassigned encoders gracefully fall back on decoder replay without errors.
+- **Launcher & tests:** Updated `scripts/config.sh` (`wave_ced_device_ready`) and `tools/test_profiles.py` so all `PARALLEL=1..16` configurations enable `CED_DEVICE` cleanly while retaining fail-fast validation for missing `DRAFTS`/`SESSIONS`/`PREFILL_MODE=replay`/`PREFILL_PIECES`/`SESSION_SLOTS` prerequisites.
+- **Verification:** `117/117` native Linux Bash 5 unit tests (`38.1s`), `279` Zig tests + `4,752` paired host-rank scenarios (`144` wrong-slot injections), and **5 live 2x DGX Spark hardware arms** (`BeastLlama 3.00bpw 4.0M quality`, `CQSP-64` on both ranks): `PARALLEL=4` (`CED_DEVICE=0` control `216.6 ms` -> `CED_DEVICE=1` **`49.7 ms`**, `4.4x` faster, `ROT 4x16K 208.5 -> 100.4 ms`), `PARALLEL=2` (`49.4 ms`), `PARALLEL=16` (`50.7 ms` on full `4.0M` KV!), and `PARALLEL=8` (`49.9 ms`) all hit `saves=9 hits=8 final_hits=4 declines=0`, `0/0` cross-salt leakage, and `100%` bit-exact `token_sha256` matching the `CED_DEVICE=0` control.
+
 ## 2026-12-28 (`ArcFlash v1.6.0`)
 
 **`#1 OVERALL` on BOTH ReceiptBench `v0.8` boards on FULL-TILT `4.0M` Pure FP8 KV (`86.922` Shared / `88.221` Full, `191.56 ms` staggered gap record; plus `86.970 / 88.306` on `1.0M` Pure FP8) AND `#1 OVERALL` SparkModelBench v2 (`76.92` Sprint `12/12`, `6,810` 128K / `6,705` 256K cold prefill, `61 ms` / `4.31M tok/s` warm 256K chat replay, `206.1` C=8).** `283` clean sequential patches (`0001..0283`, image `tensorfold-dsv41:dsv41-mul1-tp2-stage3-36ebb0c9b72d`, build commit `b5e9a032546215e0a0f809e5399a1691fb726e67`).

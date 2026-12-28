@@ -1,4 +1,4 @@
-# `ArcFlash-DSV41-1214-4M-2x-Spark` (`v1.6.0`)
+# `ArcFlash-DSV41-1214-4M-2x-Spark` (`v1.6.1`)
 
 [![Follow @rwojo on X](https://img.shields.io/badge/Follow_%40rwojo_on_X-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/rwojo) [![GitHub @wojo](https://img.shields.io/badge/GitHub-%40wojo-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/wojo)
 
@@ -11,7 +11,7 @@
 >
 > **Agents, start there.** Your human will thank you.
 
-**ArcFlash v1.6.0 · `#1 OVERALL` SparkModelBench v2 (`76.92` Sprint `12/12` & `76.91` Everyday `4.0M` Turbo `12/12`, Full Features `6/6 + 4/4`, `+2.41` over `#2` Ocean's 12) · `#1 OVERALL` ReceiptBench `v0.8` Shared (`86.922`) & `#1` All-Time Full (`88.221`) on FULL-TILT `4.0M` Pure FP8 KV (plus `86.970 / 88.306` on `1.0M` Pure FP8) · DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Spark / GB10 · `283` Clean Patches (`61 ms` Warm 256K Chat Replay, `+23.8%` Code Edit Copy-Rewrite, `6,810` 128K / `6,705` 256K Cold Prefill)**
+**ArcFlash v1.6.1 · `#1 OVERALL` SparkModelBench v2 (`76.92` Sprint `12/12` & `76.91` Everyday `4.0M` Turbo `12/12`, Full Features `6/6 + 4/4`, `+2.41` over `#2` Ocean's 12) · `#1 OVERALL` ReceiptBench `v0.8` Shared (`86.922`) & `#1` All-Time Full (`88.221`) on FULL-TILT `4.0M` Pure FP8 KV (plus `86.970 / 88.306` on `1.0M` Pure FP8) · DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Spark / GB10 · `284` Clean Patches (Native `PARALLEL=1..16` Plain-Chat CED Warm Replay, `61 ms` Warm 256K, `+23.8%` Code Edit Copy-Rewrite, `6,810` 128K / `6,705` 256K Cold Prefill)**
 
 ![ArcFlash v1.6.0 No-Compromise Scorecard](images/no_compromise_scorecard.png)
 
@@ -49,7 +49,7 @@ Full Apache-2.0 attribution, license texts, and patch-by-patch history live in [
 
 ## Design Philosophy & Built-In Presets (`turbo` / `quality` / `rb-quality` / `sprint` / `balanced` / `strict`)
 
-All presets share the same pure-FP8-KV, zero-Coal4/Coal6 serving core (`283` stacked patches `0001..0283`):
+All presets share the same pure-FP8-KV, zero-Coal4/Coal6 serving core (`284` stacked patches `0001..0284`):
 
 - **Zero 4-bit `fp8-q4` KV & zero Coal4/Coal6 approximations:** Everyday `turbo` / `quality` presets serve a full **`4,194,304`-token pure FP8 MLA KV pool** (`KV_SPLIT=1` + `KV_SPLIT_COMPACT=1`, `1M` per request or `524K/slot` across `8` live slots, plus `KV_MIRROR=16384`, `SESSION_DISK=1`, `SESSION_ASYNC=1`, `SESSION_RAM_MIB=128`, `SESSION_DISK_KEEP=2`) with active on-demand GPU vision.
 - **No quality below Mia `2.92 bpw` (`1.30857` short NLL):** All three supported checkpoints score **`20.0 / 20.0` Fidelity**, `24 / 24` 2-hop needles (`16K-128K`), and `0` non-finite tokens: **BeastLlama `3.00 bpw`** (`+0.0033` short / `+0.0042` 32K Delta-NLL, `#1` EXL3 fidelity), **Plus-Ten `2.8 bpw`** (`+0.0102` short / `+0.0073-0.0083` 32K, cleaner than Mia `2.92bpw`!), and **Mia `2.92 bpw`** (`+0.0131` short / `+0.0062` 32K).
@@ -166,12 +166,13 @@ A `4,194,304`-token pure FP8 MLA KV pool (`KV_SPLIT=1`) with `PF_8K=1` (`8064`-r
 
 ---
 
-## What's New in `v1.6.0` (`0278..0283`, `283` Clean Patches Total)
+## What's New in `v1.6.1` / `v1.6.0` (`0278..0284`, `284` Clean Patches Total)
 
-Four hardware-verified, 100% bit-exact / target-lossless GB10 upgrades are enabled by default in presets, every flat or regressing candidate tested overnight (`0284-cutlass-x3ld-epi`, `DS41_PAGE_KINDS` on 4 KiB kernel / R580, `MHC_PROJ_DEFER=13/14`, `PREFILL_SHARE=0.65`) was pruned cleanly, and custom slot layouts (`PARALLEL != 1,8`, `SESSIONS=0`, `DRAFTS=0`) now gracefully disable `CED_DEVICE` at launch instead of failing boot. See [PATCHES.md](PATCHES.md) for the full `0001..0283` inventory.
+Five hardware-verified, 100% bit-exact / target-lossless GB10 upgrades are enabled by default in presets, and **`v1.6.1` (`0284-ced-all-slots`, image `d02d492c92ef`) extends native `CED_DEVICE` warm replay to every `PARALLEL=1..16` slot count** (verified bit-exact on GB10 across `PARALLEL=2, 4, 8, 16` with `declines=0` and `4.4x` faster 16K warm chat vs `CED_DEVICE=0`). See [PATCHES.md](PATCHES.md) for the full `0001..0284` inventory.
 
 | Patch | Control | Default Presets | Role & Measured Effect |
 |---|---|---|---|
+| **`0284`** | Native `PARALLEL=1..16` `CED_DEVICE` (`v1.6.1`) | **All 6 presets** | Extends `ced_reuse.zig` (`State.initWays` + `Cmd.decode`) to every allocated slot count `1..16` (IDs `0..15`), verified bit-exact on GB10 at `PARALLEL=2, 4, 8, 16` (`49-53 ms` vs `216 ms` 16K warm chat, `declines=0`, `0/0` cross-salt leaks). |
 | **`0278`** | `COPY_REWRITE=4` | **All 6 presets** | Copy-aware speculative rewrite drafting for code edits & renames (`+23.8%` variable rename `125.8 -> 155.7 tok/s`, `+8.5%` partial refactor, `+6.8%` refactor suite, `0%` fresh overhead, `100%` exact `token_sha256`). |
 | **`0279`** | `DRAFT_LEARN=0` *(opt-in)* | Default-OFF | Online draft-feedback runtime (`0` default; hardware-gated flat on GB10). |
 | **`0280`** | `PF_EXPERT_PAIR=2` | **`sprint`** | Routed MoE expert pairing during long prefill (`+66.7 tok/s` Cold 256K -> `6,705.4 tok/s`, `+54 tok/s` Cold 128K -> `6,809.6 tok/s`). |
@@ -179,7 +180,6 @@ Four hardware-verified, 100% bit-exact / target-lossless GB10 upgrades are enabl
 | **`0282`** | `CED_FINAL=1`, `CED_DEVICE_WAYS=4`, `CED_REPLAY_IMAGE=1` | **All 6 presets** | Final-window device reuse, 4-way GPU companion LRU (`2.4x` faster 4-client 32K rotation), and `-35.7%` compact session replay images (`12.56 -> 8.07 MiB`). |
 | **`0283`** | `CED_CHAT=2` | **All 6 presets** | Safe plain-chat admission for `/v1/chat/completions` (`0`=off, `1`=salted only, `2`=salted + isolated public chat, `0` cross-salt leakage): `6.1x-6.2x` faster isolated 16K/64K warm chat (`196-204 ms -> 32-33 ms`) and `1.85x-1.87x` faster SMB Warm 256K (`114-132 ms -> 61-73 ms`). |
 | **`rb-quality`** | `PREFILL_DECODE_ROWS=128`, `PREFILL_SHARE=0.50` | **`rb-quality`** | Finer prefill interleaving cuts staggered C4 max gap `-21.9 ms` (`213.4 -> 191.6 ms`) and lifts full-tilt `4.0M` Pure FP8 to `#1` on BOTH ReceiptBench boards (`86.922` Shared / `88.221` Full). |
-| **`scripts/config.sh`** | Graceful `CED_DEVICE` layout guard | **All 6 presets** | Automatically disables `CED_DEVICE` when `PARALLEL` is not `1` or `8` (e.g., `PARALLEL=4`, while keeping compact replay active) and rejects explicit contradictory flags cleanly. |
 
 *Prior `v1.5.0` (`0269..0277`), `v1.4.0` (`0260..0268`), and `v1.3.0` (`0221..0259`) highlights are preserved in [CHANGELOG.md](CHANGELOG.md).*
 
@@ -279,7 +279,7 @@ python3 -c 'import os, struct, time; fd=os.open("/dev/cpu_dma_latency", os.O_WRO
 ## Repository Layout
 
 - `start.sh`, `stop.sh`, `scripts/prepare.sh`, `scripts/config.sh`, `scripts/switch.sh`, `scripts/session_cache.py`, `scripts/generate_assets.sh`, `scripts/local.sh.example`: cluster lifecycle, 6 built-in presets, unencrypted CX7 sync, `aot-needs.stamp` caching, RoCE detection, async session retention, memory guard
-- `zig/Dockerfile`, `zig/pfdense-table.json`, `zig/patches-upstream/0001..0283`: reproducible Docker build applying all 283 patches onto `ashhart/TensorFold @ 1ce28b9630b8`
+- `zig/Dockerfile`, `zig/pfdense-table.json`, `zig/patches-upstream/0001..0284`: reproducible Docker build applying all 284 patches onto `ashhart/TensorFold @ 1ce28b9630b8`
 - `tools/vision/vision_proxy.py`, `tools/vision/vision_encoder.py`: on-demand worker vision TCP proxy & encoder
 - `tools/bench.py`, `tools/validate.py`, `tools/exact.py`, `tools/capability_supplement.py`: verification, benchmarking, and numeric-effort capability supplement tools
 - `images/`: 12 publication 2x-retina charts (SparkModelBench v2, ReceiptBench `v0.8`, and the No-Compromise Scorecard, consistent solid-vs-hatched quality convention)

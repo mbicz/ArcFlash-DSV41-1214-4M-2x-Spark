@@ -1,8 +1,8 @@
-# Patch Inventory (`zig/patches-upstream/0001..0283`)
+# Patch Inventory (`zig/patches-upstream/0001..0284`)
 
-All **283 patches** apply in order using `git apply --index` on [ashhart/TensorFold](https://github.com/ashhart/TensorFold) at `1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`. Patches `0001..0277` preserve the `v1.5.0` series verbatim; patches `0278..0283` add `v1.6.0` copy-rewrite drafting, prefill expert pairing, and multi-way compact plain-chat CED warm replay.
+All **284 patches** apply in order using `git apply --index` on [ashhart/TensorFold](https://github.com/ashhart/TensorFold) at `1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`. Patches `0001..0283` preserve the `v1.6.0` series verbatim; patch `0284` adds native `PARALLEL=1..16` `CED_DEVICE` warm replay support (`v1.6.1`).
 
-The default `v1.6.0` `image_hash()` is `36ebb0c9b72d`.
+The default `v1.6.1` `image_hash()` is `d02d492c92ef`.
 
 ---
 
@@ -182,6 +182,7 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 | `0281-fitted-dspark.patch` | ArcFlash | `v1.6.0` | `DRAFT_CENSUS=0` (opt-in, default-OFF): offline draft census & fitted DSpark runtime. |
 | `0282-ced-warm-replay.patch` | ArcFlash | `v1.6.0` | `CED_FINAL=1`, `CED_DEVICE_WAYS=4`, `CED_REPLAY_IMAGE=1` (all 6 presets): final-window device reuse, 4-way GPU companion LRU, and `-35.7%` compact session replay images (`8.07 MiB` vs `12.56 MiB`). |
 | `0283-ced-plain-chat.patch` | ArcFlash | `v1.6.0` | `CED_CHAT=2` (all 6 presets): safe `/v1/chat/completions` admission (`0`=off, `1`=salted, `2`=salted + isolated public chat, `0` cross-salt leakage; `6.1x-6.2x` faster isolated 16K/64K warm chat, `61-73 ms` SMB Warm 256K). |
+| `0284-ced-all-slots.patch` | ArcFlash | `v1.6.1` | Native `PARALLEL=1..16` `CED_DEVICE` support (slot IDs `0..15`, ring base & slot-set verification, wrong-slot veto before decoder DMA, rank slot-count agreement). |
 
 The `prefill-phase-profile` line reports main-stream milliseconds, including waits for overlapping work. For two ranks, `removable_cqsp64_est` divides half the replicated projection time through RMS2 plus the attention swap time by the number of measured layers. This estimate excludes head-sharded projections, core attention, mHC computation and any new communication cost. It is not a measured speedup.
 
@@ -193,9 +194,9 @@ The `prefill-phase-profile` line reports main-stream milliseconds, including wai
 - **Shared family `ASSETS_DIR` & `RUNTIME_CACHE_DIR` + `aot-needs.stamp` (`scripts/generate_assets.sh`):** Shares `assets-dsv41-1214-ctx${CONTEXT}` and `cache-dsv41-1214` across `DERISKED=0` and `DERISKED=1` (keeping `PREPARED_DIR` and `SESSIONS_DIR` strictly per-checkpoint) and hashes `(IMAGE, sigs.json, CONTEXT, POOL_TOKENS, PARALLEL, DRAFTS, sorted AOT_ENV)` into `aot-needs.stamp` to skip redundant 22-minute AOT re-enumeration (`FORCE_AOT=1` bypasses).
 - **`tools/vision/vision_proxy.py` & `HOME=/cache`:** Pure-stdlib worker TCP proxy (`~9.5–12 MiB` idle RSS, reaps PyTorch after `60s` idle) and persistent `/cache` digest/NV cache for `~3.2×` faster warm restarts.
 
-### Preset controls and overrides (`v1.4.0` + `v1.5.0` + `v1.6.0`)
+### Preset controls and overrides (`v1.4.0` + `v1.5.0` + `v1.6.0` + `v1.6.1`)
 
-The table shows all wave controls enabled by default in `v1.6.0` (`0260..0283`). Zero disables a control and omits its engine entry. Each short name accepts a `TF_DSV41_` alias. An explicit short name takes priority, including `0`. For custom `PARALLEL` values other than `1` or `8`, `scripts/config.sh` automatically disables `CED_DEVICE` (and cascades off `CED_FINAL`, `CED_DEVICE_WAYS`, `CED_CHAT`) while retaining `CED_REPLAY_IMAGE=1`.
+The table shows all wave controls enabled by default in `v1.6.1` (`0260..0284`). Zero disables a control and omits its engine entry. Each short name accepts a `TF_DSV41_` alias. An explicit short name takes priority, including `0`. All allocated `PARALLEL` counts from `1` through `16` support `CED_DEVICE` natively; if prerequisites (`DRAFTS=1`, `SESSIONS=1`, `PREFILL_MODE=replay`, `PREFILL_PIECES=1`, `SESSION_SLOTS=1` for `PARALLEL>1`) are turned off, `scripts/config.sh` gracefully disables `CED_DEVICE` (and rejects explicit contradictory flags up front).
 
 | Control | quality | rb-quality | turbo | sprint | balanced | strict |
 |---|---:|---:|---:|---:|---:|---:|
