@@ -545,6 +545,57 @@ class Profiles(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.bash("-euc", cmd, **{**pinned, driver: "580.196.07"})
 
+    def test_quality_engram_auto_by_checkpoint_format(self):
+        plain_dir = self.root / "plain-model"
+        plain_dir.mkdir()
+        (plain_dir / "model.safetensors.index.json").write_text(
+            '{"weight_map":{"layers.1.engram.wkv.weight":"a.safetensors","layers.14.engram.wkv.weight":"b.safetensors"}}'
+        )
+        exl3_dir = self.root / "exl3-model"
+        exl3_dir.mkdir()
+        (exl3_dir / "model.safetensors.index.json").write_text(
+            '{"weight_map":{"layers.1.engram.wkv.trellis":"a.safetensors","layers.1.engram.wkv.suh":"a.safetensors"}}'
+        )
+        fp8_dir = self.root / "fp8-model"
+        fp8_dir.mkdir()
+        (fp8_dir / "model.safetensors.index.json").write_text(
+            '{"weight_map":{"layers.1.engram.wkv.weight":"a.safetensors","layers.1.engram.wkv.scale":"a.safetensors"}}'
+        )
+
+        # Plain-BF16 engram.wkv (Mia 2.92bpw / Plus-Ten 2.8bpw): auto-enables bit-exact X8 + TP shard + own prefill
+        # while keeping quality's fidelity and memory guardrails intact.
+        plain = self.engine(PROFILE="quality", MODEL_DIR=str(plain_dir))
+        for flag in (
+            "TF_DSV41_ENGRAM_X8=1",
+            "TF_DSV41_ENGRAM_X8_TP=1",
+            "TF_DSV41_ENGRAM_OWN_PF=1",
+            "TF_DSV41_MHC_PF_FP8_COMM=0",
+            "TF_DSV41_ENC_CQSP64_START=4",
+            "TF_DSV41_PREFILL_DECODE_ROWS=4096",
+            "TF_DSV41_PREFILL_SHARE=0.92",
+        ):
+            self.assertIn(flag, plain)
+        self.assertFalse(any(a.startswith("TF_DSV41_EXPERT_TOPP=") for a in plain))
+
+        # EXL3 (BeastLlama 3.00bpw), FP8, and absent index stay off (zero change to BeastLlama quality).
+        for model_dir in (str(exl3_dir), str(fp8_dir), str(self.root / "missing-model")):
+            args = self.engine(PROFILE="quality", MODEL_DIR=model_dir)
+            for flag in ("TF_DSV41_ENGRAM_X8=1", "TF_DSV41_ENGRAM_X8_TP=1", "TF_DSV41_ENGRAM_OWN_PF=1"):
+                self.assertNotIn(flag, args, model_dir)
+
+        # rb-quality stays unchanged even on a plain-BF16 checkpoint.
+        rb = self.engine(PROFILE="rb-quality", MODEL_DIR=str(plain_dir))
+        for flag in ("TF_DSV41_ENGRAM_X8=1", "TF_DSV41_ENGRAM_X8_TP=1", "TF_DSV41_ENGRAM_OWN_PF=1"):
+            self.assertNotIn(flag, rb)
+
+        # Explicit overrides always beat auto on a plain-BF16 checkpoint.
+        off = self.engine(PROFILE="quality", MODEL_DIR=str(plain_dir), ENGRAM_X8="0", ENGRAM_OWN_PF="0")
+        for flag in ("TF_DSV41_ENGRAM_X8=1", "TF_DSV41_ENGRAM_X8_TP=1", "TF_DSV41_ENGRAM_OWN_PF=1"):
+            self.assertNotIn(flag, off)
+        no_tp = self.engine(PROFILE="quality", MODEL_DIR=str(plain_dir), ENGRAM_X8_TP="0")
+        self.assertIn("TF_DSV41_ENGRAM_X8=1", no_tp)
+        self.assertNotIn("TF_DSV41_ENGRAM_X8_TP=1", no_tp)
+
     def test_switch_clears_all_preset_keys(self):
         config = (self.root / "scripts/config.sh").read_text().split('case "$PROFILE" in')[1].split("esac")[0]
         keys = set(re.findall(r"^    ([A-Z0-9_]+)=", config, re.M))

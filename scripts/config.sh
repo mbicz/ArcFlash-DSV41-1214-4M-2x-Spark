@@ -111,7 +111,7 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 # ---------------------------------------------------------------- serving
 # Preset profiles (override any individual knob in scripts/local.sh or the environment):
 #   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 (L0..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_EVEN_ROWS=2048, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
-#   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ENC_CQSP64=2 (L4..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_SHARE=0.92, PREFILL_DECODE_ROWS=4096, GRAPHS_MAX=32, PF_WS_FLOOR_GIB=1.4  (4.0M KV_SPLIT=1, unpruned 6/6 experts, MHC_PF_FP8_COMM=0)
+#   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=auto (+ ENGRAM_X8_TP=1 & ENGRAM_OWN_PF=auto on plain-BF16 engram.wkv checkpoints), ENC_CQSP64=2 (L4..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_SHARE=0.92, PREFILL_DECODE_ROWS=4096, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4  (4.0M KV_SPLIT=1, unpruned 6/6 experts, MHC_PF_FP8_COMM=0)
 #   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, exact r3 target kernels + bit-exact ENC_CQSP64=2 L4..19, LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, GRAPHS_PRIME=1, 128/0.50, BATCH_SHORT=2048, ADMIT_COALESCE_MS=3, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
 #   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 4.0M KV_SPLIT=1)
 #   PROFILE=strict            : EXPERT_TOPP="",   PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4  (unpruned 6/6 experts + pure BF16/FP16 prefill)
@@ -142,6 +142,8 @@ case "$PROFILE" in
     GM_FP8="${GM_FP8:-1}"
     GM_FP8_V2="${GM_FP8_V2:-1}"
     ADAPT_BYPASS="${ADAPT_BYPASS:-4}"
+    ENGRAM_X8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-auto}}"
+    ENGRAM_OWN_PF="${ENGRAM_OWN_PF:-${TF_DSV41_ENGRAM_OWN_PF:-auto}}"
     ENC_CQSP64="${ENC_CQSP64:-${TF_DSV41_ENC_CQSP64:-2}}"
     ENC_CQSP64_START="${ENC_CQSP64_START:-${TF_DSV41_ENC_CQSP64_START:-4}}"
     LIN2_ROT="${LIN2_ROT:-${TF_DSV41_LIN2_ROT:-1}}"
@@ -424,9 +426,33 @@ CUDA_FUSE_DEC="${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-1}}"
 # 0197/0201: bit-exact L2 weight prefetch hints in x3gm v3 (<1024 rows) and x3gm_fp8 v2 (>=1024 rows)
 GM_AHEAD="${GM_AHEAD:-${TF_DSV41_GM_AHEAD:-1}}"
 GM_FP8_AHEAD="${GM_FP8_AHEAD:-${TF_DSV41_GM_FP8_AHEAD:-1}}"
-# 0198: bit-exact 8-bit engram.wkv for 2..16-row decode windows (Mia 2.92bpw float-linear engram.wkv ONLY; keep 0 on BeastLlama 3.00bpw)
+# 0198: bit-exact 8-bit engram.wkv for 2..16-row decode windows (float-linear BF16 engram.wkv checkpoints only;
+# auto resolves to 1 when MODEL_DIR/model.safetensors.index.json has plain .engram.wkv.weight without EXL3/FP8 keys, else 0)
+checkpoint_has_plain_engram_wkv() {
+  local idx="${MODEL_DIR:-}/model.safetensors.index.json"
+  [[ -r "$idx" ]] || return 1
+  python3 -I -B - "$idx" <<'PY'
+import json, sys
+try:
+    wm = json.load(open(sys.argv[1], "rb")).get("weight_map")
+except Exception:
+    raise SystemExit(1)
+if not isinstance(wm, dict):
+    raise SystemExit(1)
+has_weight = any(k.endswith(".engram.wkv.weight") for k in wm)
+has_quant = any(k.endswith((".engram.wkv.scale", ".engram.wkv.trellis", ".engram.wkv.q_weight")) for k in wm)
+raise SystemExit(0 if (has_weight and not has_quant) else 1)
+PY
+}
 ENGRAM_X8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-0}}"
 ENGRAM_OWN_PF="${ENGRAM_OWN_PF:-${TF_DSV41_ENGRAM_OWN_PF:-0}}"
+if [[ "$ENGRAM_X8" == auto || "$ENGRAM_OWN_PF" == auto ]]; then
+  _plain_engram=0
+  checkpoint_has_plain_engram_wkv && _plain_engram=1 || true
+  [[ "$ENGRAM_X8" != auto ]] || ENGRAM_X8="$_plain_engram"
+  [[ "$ENGRAM_OWN_PF" != auto ]] || ENGRAM_OWN_PF="$_plain_engram"
+  unset _plain_engram
+fi
 # 0199/0200: multi-threaded O_DIRECT prepared-weight reads & parallel codebook mark validation (-60% warm boot)
 PREPARED_READERS="${PREPARED_READERS:-${TF_DSV41_PREPARED_READERS:-4}}"
 ADMIT_READERS="${ADMIT_READERS:-${TF_DSV41_ADMIT_READERS:-16}}"
@@ -718,6 +744,9 @@ wave_defaults() {
       defaults[GM_FIXED]=1
       if [[ "$DS_HEAD2" == 1 && "$DS_HEAD2_MAX_ROWS" == 40 ]]; then
         defaults[DS_HEAD2_WIDE3]=1
+      fi
+      if [[ "$PROFILE" == quality && "$ENGRAM_X8" == 1 ]]; then
+        defaults[ENGRAM_X8_TP]=1
       fi
       ;;
     turbo|sprint)
