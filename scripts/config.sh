@@ -112,7 +112,7 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 # Preset profiles (override any individual knob in scripts/local.sh or the environment):
 #   PROFILE=turbo    (default): EXPERT_TOPP=0.85, PF_DENSE_FP8=1, GM_FP8=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 (L0..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_EVEN_ROWS=2048, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064  (4.0M KV_SPLIT=1 + SESSION_DISK=1)
 #   PROFILE=quality           : EXPERT_TOPP="",   PF_DENSE_FP8=1, GM_FP8=1, ENC_CQSP64=2 (L4..19), LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, HYBRID_FULL_HISTORY=1, GRAPHS_PRIME=1, PREFILL_SHARE=0.92, PREFILL_DECODE_ROWS=4096, GRAPHS_MAX=32, PF_WS_FLOOR_GIB=1.4  (4.0M KV_SPLIT=1, unpruned 6/6 experts, MHC_PF_FP8_COMM=0)
-#   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, exact r3 target kernels + bit-exact ENC_CQSP64=2 L4..19, LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, GRAPHS_PRIME=1, 192/0.50, BATCH_SHORT=2048, ADMIT_COALESCE_MS=15, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
+#   PROFILE=rb-quality        : ReceiptBench v0.8 server preset (unpruned 6/6, MHC_PF_FP8_COMM=0, exact r3 target kernels + bit-exact ENC_CQSP64=2 L4..19, LIN2_ROT=1, X3LD_COMPACT_TILES=1, DS_HEAD2_MAX_ROWS=40, GRAPHS_PRIME=1, 128/0.50, BATCH_SHORT=2048, ADMIT_COALESCE_MS=3, GRAPHS_MAX=48, PF_WS_FLOOR_GIB=1.4). Select BeastLlama 3.00bpw and run client with --top-p 0.95.
 #   PROFILE=balanced          : EXPERT_TOPP=0.90, PF_DENSE_FP8=1, GM_FP8=1, ADAPT_BYPASS=0  (middle ground: 11/12 Q, 4.0M KV_SPLIT=1)
 #   PROFILE=strict            : EXPERT_TOPP="",   PF_DENSE_FP8=0, GM_FP8=0, ADAPT_BYPASS=4  (unpruned 6/6 experts + pure BF16/FP16 prefill)
 #   PROFILE=sprint            : benchmark sprint preset (EXPERT_TOPP=0.85, KV_SPLIT=0, POOL_TOKENS=1894400, SESSION_DISK=0, ENDING_FIRST=1, ENGRAM_X8=1, ENGRAM_OWN_PF=1, ENC_CQSP64=2 L0..19, PF_16K=1, LIN2_ROT=1, X3LD_COMPACT_TILES=1, PREFILL_EVEN_ROWS=2048, GRAPHS_MAX=48, PREFILL_SHARE=0.95, PREFILL_DECODE_ROWS=8064, BATCH_SHORT=2048, GM_GU2=1, CALIB=measure, ROCE_CPU=18, NCCL_MAX_NCHANNELS=8)
@@ -184,7 +184,7 @@ case "$PROFILE" in
     POOL_TOKENS="${POOL_TOKENS:-4194304}"
     SESSION_DISK="${SESSION_DISK:-0}"
     SESSION_REWIND="${SESSION_REWIND:-0}"
-    PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-192}"
+    PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-128}"
     PREFILL_SHARE="${PREFILL_SHARE:-0.50}"
     BATCH_SHORT="${BATCH_SHORT:-2048}"
     ADMIT_COALESCE_MS="${ADMIT_COALESCE_MS:-${TF_DSV41_ADMIT_COALESCE_MS:-3}}"
@@ -684,10 +684,10 @@ HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 
 # Resolve the preset after its dependencies. A short name overrides its engine alias, including an explicit 0.
 _WAVE_FLAGS=(SHARED16_COMBINE SHARED16_DUAL PF_TABLE GM_FIXED
-             CED_DRAFT_VALID CED_DEVICE DENSE_PDL QKV_COLS
+             CED_DRAFT_VALID CED_DEVICE CED_FINAL CED_REPLAY_IMAGE DENSE_PDL QKV_COLS
              ENGRAM_X8_TP KV_BULK_PREFIX LIN3 X3LD_ISSUE
              DS_HEAD2_WIDE3 X3LD_T8 X3LD_MIX8)
-_WAVE_KNOBS=("${_WAVE_FLAGS[@]}" PF_QK PF_PIPE PF_ENGRAM_REUSE STREAM_LAYOUT)
+_WAVE_KNOBS=("${_WAVE_FLAGS[@]}" CED_CHAT CED_DEVICE_WAYS PF_QK PF_PIPE PF_ENGRAM_REUSE STREAM_LAYOUT)
 
 wave_bulk_ready() {
   [[ "$COMM_BACKEND" == roce && "$ROCE_BULK" == 1 && "$ROCE_CHUNKED_KB" == 0 ]]
@@ -725,7 +725,17 @@ wave_defaults() {
   fi
   if [[ "$PF_16K" == 0 && "$PF_8K" == 1 ]]; then defaults[PF_ENGRAM_REUSE]=2; fi
   defaults[CED_DRAFT_VALID]=1
-  defaults[CED_DEVICE]=1
+  eff_ced_draft="${CED_DRAFT_VALID:-${TF_DSV41_CED_DRAFT_VALID:-1}}"
+  defaults[CED_DEVICE]="$eff_ced_draft"
+  eff_ced_dev="${CED_DEVICE:-${TF_DSV41_CED_DEVICE:-$eff_ced_draft}}"
+  defaults[CED_REPLAY_IMAGE]=1
+  if [[ "$eff_ced_draft" == 1 && "$eff_ced_dev" == 1 ]]; then
+    defaults[CED_FINAL]=1
+    defaults[CED_DEVICE_WAYS]=4
+    defaults[CED_CHAT]=2
+  else
+    defaults[CED_DEVICE_WAYS]=1
+  fi
   [[ "$DENSE3_MINB4" != 1 ]] || defaults[DENSE_PDL]=1
   if [[ "$R1" == 1 && "$KV_NORM_STORE" == 1 && "$DENSE3_MINB4" == 1 ]]; then defaults[QKV_COLS]=1; fi
   [[ "$LIN2" != 1 && "$LIN2" != 2 ]] || defaults[LIN3]=1
@@ -845,6 +855,192 @@ check_session_fairness() {
   [[ "$PREFILL_OWE_ALONE" =~ ^[01]$ ]] || die "PREFILL_OWE_ALONE must be 0 or 1"
 }
 
+# Experimental proposal and prefill settings. Read before restart and
+# apply only to ENGINE_ENV. Leave the shared AOT settings untouched.
+arc_trial_check() {
+  local name alias extra def
+  for name in DRAFT_LEARN COPY_REWRITE PF_EXPERT_PAIR; do
+    alias="TF_DSV41_$name"
+    if [[ -n "${!name-}" && -n "${!alias-}" && "${!name}" != "${!alias}" ]]; then
+      die "Conflicting $name and $alias"
+    fi
+    def=0
+    if [[ "$name" == COPY_REWRITE && "$COPY_DRAFTER" == 1 && "$LOOKUP" == 1 ]]; then
+      def=4
+    elif [[ "$name" == PF_EXPERT_PAIR && "$PROFILE" == sprint && "$TP" == 2 && "$KV_SPLIT" == 0 && "$PF_16K" == 1 &&
+            "$ENC_CQSP64" == 2 && "$ENC_CQSP64_START" == 0 && "$PF_EXPERT_TOPP" == 0 &&
+            "${PREFILL_MODE:-replay}" == replay && "${PF_TBO:-0}" == 0 && "$PF_OVERLAP" == 0 &&
+            "$PF_OVERLAP_SITE" == 0 && "$PF_PHASE_PROFILE" == 0 && "$PF_ENGRAM_REUSE" == 0 &&
+            "${GM_FIXED:-0}" == 0 && "${SHARED16_COMBINE:-0}" == 0 && "${PREFILL_ROWS:-16256}" == 16256 &&
+            "$GM_V2" == 1 && "$GM_FP8" == 1 && "$GM_FP8_V2" == 1 && "$PF_DENSE_FP8" == 1 &&
+            "$MHC_PF_SPLIT" == 1 && "$MHC_PF_FUSED" == 1 && "$ROUTER_OWN" == 1 && "$ATTN_PF_CUDA" == 1 ]]; then
+      def=2
+    fi
+    printf -v "$name" '%s' "${!name:-${!alias:-$def}}"
+    case "${!name}" in
+      0|1|2) ;;
+      3|4) [[ "$name" != PF_EXPERT_PAIR ]] || die "$name outside trial range" ;;
+      *) die "$name outside trial range" ;;
+    esac
+  done
+  COPY_HISTORY="${COPY_HISTORY:-profile}"
+  case "$COPY_HISTORY" in profile|0|1) ;; *) die "COPY_HISTORY must be profile, 0 or 1" ;; esac
+  for extra in ${EXTRA_TF_ENV:-}; do
+    case "${extra%%=*}" in
+      TF_DSV41_DRAFT_LEARN|TF_DSV41_COPY_REWRITE|TF_DSV41_PF_EXPERT_PAIR)
+        die "Pass the trial flags directly so both ranks validate them" ;;
+      TF_DSV41_HYBRID_FULL_HISTORY)
+        [[ "$COPY_HISTORY" == profile ]] || die "Remove the extra history setting before using COPY_HISTORY" ;;
+      TF_DSV41_TREE|TF_DSV41_LANE_ALLOC)
+        [[ "$DRAFT_LEARN" == 0 || "${extra#*=}" == 0 ]] || die "DRAFT_LEARN needs straight-line draft windows" ;;
+    esac
+  done
+  if [[ "$DRAFT_LEARN" != 0 ]]; then
+    [[ "$DRAFTS" == 1 ]] || die "DRAFT_LEARN requires DRAFTS=1"
+  fi
+  if [[ "$COPY_REWRITE" != 0 ]]; then
+    [[ "$COPY_DRAFTER" == 1 && "$LOOKUP" == 1 ]] || die "COPY_REWRITE requires COPY_DRAFTER=1 and LOOKUP=1"
+  fi
+  if [[ "$COPY_HISTORY" != profile ]]; then
+    [[ "$HYBRID_SPARK" == 1 ]] || die "COPY_HISTORY requires HYBRID_SPARK=1"
+  fi
+  if [[ "$PF_EXPERT_PAIR" != 0 ]]; then
+    [[ "$PROFILE" == sprint && "$TP" == 2 && "$KV_SPLIT" == 0 && "$PF_16K" == 1 &&
+       "$ENC_CQSP64" == 2 && "$ENC_CQSP64_START" == 0 && "$PF_EXPERT_TOPP" == 0 &&
+       "${PREFILL_MODE:-replay}" == replay && "${PF_TBO:-0}" == 0 && "$PF_OVERLAP" == 0 &&
+       "$PF_OVERLAP_SITE" == 0 && "$PF_PHASE_PROFILE" == 0 && "$PF_ENGRAM_REUSE" == 0 &&
+       "${GM_FIXED:-0}" == 0 && "${SHARED16_COMBINE:-0}" == 0 && "${PREFILL_ROWS:-16256}" == 16256 &&
+       "$GM_V2" == 1 && "$GM_FP8" == 1 && "$GM_FP8_V2" == 1 && "$PF_DENSE_FP8" == 1 &&
+       "$MHC_PF_SPLIT" == 1 && "$MHC_PF_FUSED" == 1 && "$ROUTER_OWN" == 1 && "$ATTN_PF_CUDA" == 1 ]] ||
+      die "PF_EXPERT_PAIR requires the unmodified Sprint TP2 16K replay path with profiling off"
+  fi
+}
+
+arc_trial_apply() {
+  local name arg
+  local -a kept=()
+  for name in DRAFT_LEARN COPY_REWRITE PF_EXPERT_PAIR; do
+    [[ "${!name}" == 0 ]] || ENGINE_ENV+=("TF_DSV41_$name=${!name}")
+  done
+  if [[ "$COPY_HISTORY" != profile ]]; then
+    for arg in "${ENGINE_ENV[@]}"; do
+      [[ "${arg%%=*}" == TF_DSV41_HYBRID_FULL_HISTORY ]] || kept+=("$arg")
+    done
+    ENGINE_ENV=("${kept[@]}")
+    [[ "$COPY_HISTORY" == 0 ]] || ENGINE_ENV+=("TF_DSV41_HYBRID_FULL_HISTORY=1")
+  fi
+}
+# End of runtime trial settings.
+
+# Runtime-only learned proposals. Paths are basenames in rank zero's
+# private cache. No side files are needed on the follower or at prepare.
+arc_fit_check() {
+  local name alias extra value base file
+  for name in DRAFT_CENSUS DRAFT_SELECTOR DRAFT_ADAPTER DRAFT_EXTRA DRAFT_GAIN DRAFT_STAGES DRAFT_MAX_GREEDY_SLOTS DRAFT_MAX_SAMPLED_SLOTS DRAFT_RECORDS DRAFT_PACK; do
+    alias="TF_DSV41_$name"
+    if [[ -n "${!name-}" && -n "${!alias-}" && "${!name}" != "${!alias}" ]]; then
+      die "Conflicting $name and $alias"
+    fi
+    case "$name" in
+      DRAFT_PACK) base="" ;;
+      DRAFT_RECORDS) base=4096 ;;
+      DRAFT_MAX_GREEDY_SLOTS|DRAFT_MAX_SAMPLED_SLOTS) base=32 ;;
+      DRAFT_GAIN) base=100 ;;
+      DRAFT_STAGES) base=5 ;;
+      *) base=0 ;;
+    esac
+    value="${!name:-${!alias:-$base}}"
+    printf -v "$name" '%s' "$value"
+    if [[ "$name" != DRAFT_PACK ]]; then
+      [[ "$value" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "Invalid unsigned decimal $name"
+    fi
+  done
+  [[ -z "${TF_DSV41_DRAFT_TAG:-}" && -z "${DRAFT_TAG:-}" ]] || die "Draft identity is computed from the model"
+  (( DRAFT_CENSUS <= 2 && DRAFT_SELECTOR <= 2 && DRAFT_ADAPTER <= 2 &&
+     DRAFT_STAGES >= 1 && DRAFT_STAGES <= 5 && DRAFT_EXTRA <= 64 && DRAFT_GAIN <= 300 &&
+     DRAFT_MAX_GREEDY_SLOTS <= 32 && DRAFT_MAX_SAMPLED_SLOTS <= 32 &&
+     DRAFT_RECORDS >= 1 && DRAFT_RECORDS <= 1000000 )) || die "Learned draft control outside supported range"
+  (( ! DRAFT_CENSUS || ! (DRAFT_ADAPTER || DRAFT_SELECTOR) )) || die "Collect the baseline with both fitted components disabled"
+  (( ! DRAFT_ADAPTER || ! DRAFT_SELECTOR || DRAFT_ADAPTER == DRAFT_SELECTOR )) || die "Both fitted components must use the same mode"
+  (( ! DRAFT_EXTRA || DRAFT_ADAPTER )) || die "Extra proposals require the adapter"
+  for extra in ${EXTRA_TF_ENV:-}; do
+    case "${extra%%=*}" in
+      TF_DSV41_DRAFT_CENSUS|TF_DSV41_DRAFT_SELECTOR|TF_DSV41_DRAFT_ADAPTER|TF_DSV41_DRAFT_PACK|TF_DSV41_DRAFT_TAG|TF_DSV41_DRAFT_EXTRA|TF_DSV41_DRAFT_RECORDS|TF_DSV41_DRAFT_GAIN|TF_DSV41_DRAFT_STAGES|TF_DSV41_DRAFT_MAX_GREEDY_SLOTS|TF_DSV41_DRAFT_MAX_SAMPLED_SLOTS)
+        die "Pass fitted draft controls directly" ;;
+      TF_DSV41_TREE|TF_DSV41_LANE_ALLOC)
+        (( ! (DRAFT_CENSUS || DRAFT_SELECTOR || DRAFT_ADAPTER) )) || [[ "${extra#*=}" == 0 ]] || die "Learned draft requires flat DSpark windows" ;;
+      TF_DSV41_EXPERT_TOPP|TF_DSV41_PF_EXPERT_TOPP|TF_DSV41_PREPARED_KEY)
+        (( ! (DRAFT_CENSUS || DRAFT_SELECTOR || DRAFT_ADAPTER) )) || die "Set target and expert settings directly for fitted drafts" ;;
+    esac
+  done
+  if (( ! (DRAFT_CENSUS || DRAFT_SELECTOR || DRAFT_ADAPTER) )); then return 0; fi
+  [[ "$DRAFTS" == 1 && "$DRAFT_LEARN" == 0 ]] || die "Fitted drafts need DRAFTS=1 and DRAFT_LEARN=0"
+  if [[ "$DRAFT_CENSUS" == 1 ]]; then return 0; fi
+  [[ "$DRAFT_PACK" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}$ ]] || die "DRAFT_PACK must be a single cache filename"
+  file="$RUNTIME_CACHE_DIR/$DRAFT_PACK"
+  if [[ "$DRAFT_CENSUS" == 2 ]]; then
+    [[ ! -e "$file" && ! -L "$file" ]] || die "Use a new DRAFT_PACK filename for collection"
+  else
+    [[ -f "$file" && -r "$file" && ! -L "$file" ]] || die "DRAFT_PACK must be a readable regular cache file"
+  fi
+  # All checks here run before either service is stopped. Match a normal
+  # HF snapshot by metadata, model, profile and effective expert controls.
+  ARC_FIT_TAG="$(python3 -I -B - "$MODEL_DIR" "$MODEL_REPO" "$MODEL_NAME" "$PROFILE" "${EXPERT_TOPP:-}" \
+    "$PF_EXPERT_TOPP" "${PREPARED_KEY:-}" "${ENGRAM_REVISION:-}" "$DRAFT_CENSUS" "$file" "$DRAFT_SELECTOR" "$DRAFT_ADAPTER" "$DRAFT_EXTRA" <<'PYFIT'
+import hashlib, os, stat, struct, sys
+root, *values = sys.argv[1:9]
+census, path, selector, adapter, extra = sys.argv[9:]
+digest = hashlib.sha256(b"arcflash-fit-0281-v3\0")
+for key in values:
+    digest.update(os.fsencode(key) + b"\0")
+for name in ("config.json", "model.safetensors.index.json"):
+    with open(os.path.join(root, name), "rb") as meta:
+        body = meta.read(128 * 1024 * 1024 + 1)
+        if not 0 < len(body) <= 128 * 1024 * 1024:
+            raise SystemExit("Invalid checkpoint metadata size")
+        digest.update(hashlib.sha256(body).digest())
+if census != "2":
+    def checked(f, size):
+        b = f.read(size)
+        if len(b) != size or hashlib.sha256(b).digest() != f.read(32):
+            raise SystemExit("Incomplete or corrupt draft pack")
+        return b
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise SystemExit("Invalid draft pack")
+        magic, target, v, d, c, mask, rank, block = struct.unpack("<8s32s6I", checked(f, 64))
+        requested = (int(selector) != 0) + 2 * (int(adapter) != 0)
+        if (magic != b"AFDSPK03" or target != digest.digest() or rank != 8 or block != 5
+            or mask not in (1, 2, 3) or requested & mask != requested
+            or not (2 <= v <= 262144 and 1 <= d <= 5120 and 1 <= c <= 128)):
+            raise SystemExit("Draft pack target, dimensions or components differ")
+        ids = struct.unpack("<64I", checked(f, 256))
+        live = [i for i in ids if i != 0xffffffff]
+        if (ids[:len(live)] != tuple(live) or len(set(live)) != len(live)
+            or any(i >= v for i in live) or len(live) < int(extra) or (live and not mask & 2)):
+            raise SystemExit("Draft pack extra IDs differ")
+        n = (2*v+d+1 if mask & 1 else 0) + (v+d+64 if mask & 2 else 0)
+        checked(f, n*32)
+        if f.read(1):
+            raise SystemExit("Draft pack has trailing bytes")
+print(digest.hexdigest())
+PYFIT
+)" || die "Check the draft pack and model metadata before starting"
+  [[ "$ARC_FIT_TAG" =~ ^[a-f0-9]{64}$ ]] || die "Missing draft fingerprint"
+}
+
+arc_fit_apply() {
+  local name
+  if (( ! (DRAFT_CENSUS || DRAFT_SELECTOR || DRAFT_ADAPTER) )); then return 0; fi
+  for name in DRAFT_CENSUS DRAFT_SELECTOR DRAFT_ADAPTER DRAFT_GAIN DRAFT_STAGES DRAFT_EXTRA DRAFT_MAX_GREEDY_SLOTS DRAFT_MAX_SAMPLED_SLOTS DRAFT_RECORDS; do
+    ENGINE_ENV+=("TF_DSV41_$name=${!name}")
+  done
+  if [[ "$DRAFT_CENSUS" != 1 ]]; then
+    ENGINE_ENV+=("TF_DSV41_DRAFT_PACK=/cache/$DRAFT_PACK" "TF_DSV41_DRAFT_TAG=$ARC_FIT_TAG")
+  fi
+}
+# End of fitted proposal settings.
+
 check_wave_knobs() {
   local name extra
   # Reject duplicate settings before a restart can stop either rank.
@@ -856,6 +1052,12 @@ check_wave_knobs() {
   for name in "${_WAVE_FLAGS[@]}"; do
     [[ "${!name}" =~ ^[01]$ ]] || die "$name must be 0 or 1"
   done
+  [[ "$CED_DEVICE_WAYS" =~ ^[1-8]$ ]] || die "CED_DEVICE_WAYS must be 1..8"
+  [[ "$CED_CHAT" =~ ^[012]$ ]] || die "CED_CHAT must be 0, 1 or 2"
+  [[ "$CED_DEVICE" == 0 || "$CED_DRAFT_VALID" == 1 ]] || die "CED_DEVICE requires CED_DRAFT_VALID=1"
+  if [[ "$CED_CHAT" != 0 || "$CED_FINAL" == 1 || "$CED_DEVICE_WAYS" != 1 ]]; then
+    [[ "$CED_DRAFT_VALID" == 1 && "$CED_DEVICE" == 1 ]] || die "Chat, final or multi-entry replay requires CED_DRAFT_VALID=1 CED_DEVICE=1"
+  fi
   [[ "$SHARED16_DUAL" == 0 || "$SHARED16_COMBINE" == 1 ]] || die "SHARED16_DUAL requires SHARED16_COMBINE=1"
   [[ "$PF_QK" =~ ^[012]$ ]] || die "PF_QK must be 0, 1 or 2"
   [[ "$PF_QK" == 0 || "$ATTN_PF_CUDA" == 1 ]] || die "PF_QK requires ATTN_PF_CUDA=1"
@@ -1190,6 +1392,7 @@ dsv41_engine_env() {
   [[ -z "${CALIB_FILE:-}" ]] || _out+=("TF_DSV41_CALIB_FILE=$CALIB_FILE")
   # The same list drives AOT and both ranks. Zero chooses the original path without adding an environment entry.
   for knob in "${_WAVE_KNOBS[@]}"; do
+    [[ "$knob" != CED_DEVICE_WAYS || "$CED_DEVICE_WAYS" != 1 ]] || continue
     [[ "${!knob}" == 0 ]] || _out+=("TF_DSV41_$knob=${!knob}")
   done
   if [[ -n "${EXTRA_TF_ENV:-}" ]]; then

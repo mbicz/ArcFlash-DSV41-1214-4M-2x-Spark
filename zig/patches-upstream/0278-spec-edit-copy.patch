@@ -1,0 +1,333 @@
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -435,6 +435,13 @@
+         }
+         if (x.spec != null) x.armSpec(windows, segs);
+         try x.target.window(segs, choices);
++        for (windows, segs, choices) |w, g, draws| {
++            if (w.held != 0 or w.tokens.len == 0 or w.parents != null or w.masks.len != 0 or
++                w.stream.force.items.len != 0 or w.stream.grammar != null) continue;
++            const q = @import("lookup.zig").Proposer.of(w.stream.proposer) orelse continue;
++            if (q.req.rewrite.pending != null)
++                q.req.rewrite.verified(g.start, w.tokens, q.req.out.items, draws);
++        }
+         for (windows) |w| {
+             const st = try x.get(w.stream);
+             st.base = st.len;
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -6,6 +6,7 @@
+ const costs_mod = @import("costs.zig");
+ const depth = @import("depth.zig");
+ const joint = @import("joint.zig");
++const Rewrite = @import("rewrite.zig").State;
+ 
+ /// (shortest match of the band, prior p)
+ pub const bands = [_]struct { least: i64, prior: f64 }{ .{ .least = 0, .prior = 0.45 }, .{ .least = 8, .prior = 0.7 }, .{ .least = 16, .prior = 0.8 }, .{ .least = 32, .prior = 0.9 } };
+@@ -43,6 +44,7 @@
+ pub const Settings = struct {
+     plan: bool = false,
+     copy_drafter: bool = false,
++    rewrite: u32 = 0,
+     /// a served copy past the verbatim bar (`skipsDrafter`) carries its window: no DSpark pass is asked for it
+     skip_draft: bool = false,
+     lookup: bool = true,
+@@ -78,6 +80,8 @@
+         const checked = try checkCopyDrafter(@import("sys").environment.Process{});
+         s.copy_drafter = checked.copy_drafter;
+         s.lookup = checked.lookup;
++        s.rewrite = try @import("sys").environment.read(u32, "TF_DSV41_COPY_REWRITE", 0);
++        if (s.rewrite > 0 and !s.copy_drafter) return error.CopyRewriteRequiresCopyDrafter;
+         s.plan = plan or s.copy_drafter;
+         s.min_match = try @import("sys").environment.read(i64, "TF_DSV41_LOOKUP_MIN", s.min_match);
+         s.max_rows = try @import("sys").environment.read(i64, "TF_DSV41_MAX_ROWS", default_max_rows);
+@@ -93,6 +97,7 @@
+     tokens: std.ArrayList(u32) = .empty,
+     ends: std.AutoHashMapUnmanaged([3]u32, std.ArrayList(u32)) = .empty,
+     indexed: usize = 0,
++    source: ?usize = null,
+ 
+     pub fn init(gpa: Allocator, n: usize) SuffixIndex {
+         std.debug.assert(n >= 1 and n <= 3);
+@@ -216,6 +221,7 @@
+     pub fn proposeRanked(x: *SuffixIndex, count: usize, min_match: i64, out: *std.ArrayList(u32)) !i64 {
+         out.clearRetainingCapacity();
+         const m = try x.matchRanked(count, min_match);
++        x.source = if (m.end >= 0 and m.len >= min_match) @intCast(m.end) else null;
+         if (m.end < 0 or m.len < min_match or count == 0) return m.len;
+         const t = x.tokens.items;
+         const end: usize = @intCast(m.end);
+@@ -311,6 +317,7 @@
+     prompt_offset: usize = 0,
+     prompt_len: usize = 0,
+     last_json: bool = false,
++    rewrite: Rewrite = .{},
+     acc: [bands.len]f64 = @splat(0.0),
+     tri: [bands.len]f64 = @splat(0.0),
+     skipped: [bands.len]u32 = @splat(0),
+@@ -325,6 +332,7 @@
+     out: std.ArrayList(u32) = .empty,
+ 
+     pub fn deinit(r: *Request) void {
++        r.rewrite.close();
+         r.index.deinit();
+         r.json.deinit();
+         r.out.deinit(r.index.gpa);
+@@ -351,6 +359,7 @@
+         var r: Request = .{ .index = SuffixIndex.init(gpa, p.n), .json = .init(gpa), .prompt_len = prompt.len };
+         errdefer r.deinit();
+         if (p.set.lookup) try r.index.extend(prompt);
++        r.rewrite = .init(p.set.rewrite, prompt, 0);
+         return r;
+     }
+ 
+@@ -364,6 +373,7 @@
+         };
+         errdefer r.deinit();
+         if (p.set.lookup) {
++            r.rewrite = .init(p.set.rewrite, prompt, prediction.len);
+             if (prediction.len > 0) {
+                 try r.index.extend(&.{pred_sep});
+                 try r.index.extend(prediction);
+@@ -407,6 +417,7 @@
+     /// This round's lookup drafts (empty: none); `left`: tokens still allowed; `eos`: cut at the first end token.
+     pub fn window(p: *const Planner, r: *Request, left: i64, drafts: bool, eos: []const u32) ![]const u32 {
+         const room: i64 = @max(0, left - 1);
++        if (r.rewrite.pending != null) r.rewrite.settle(r.index.tokens.items, r.out.items);
+         r.kind = .serial;
+         r.skip = false;
+         r.last_json = false;
+@@ -476,6 +487,8 @@
+                     r.kind = .lookup;
+                     r.band = b;
+                     r.last_json = from_json;
++                    if (r.rewrite.enabled and !from_json and p.set.copy_drafter)
++                        r.rewrite.offer(r.prompt_len, r.index.tokens.items, r.index.source, length, ds[0..best.k], eos);
+                     r.skip = p.set.skip_draft and skipsDrafter(r.index.tokens.items, length, count, ds[0..best.k]);
+                     return ds[0..best.k];
+                 }
+diff --git a/zig/src/families/deepseek_v41/draft/rewrite.zig b/zig/src/families/deepseek_v41/draft/rewrite.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/rewrite.zig
+@@ -0,0 +1,207 @@
++//! Learn short substitutions from a prompt and a committed reply that still align on both sides.
++//! Only a copy already selected by the priced planner is eligible. The target verifies every offered ID.
++const std = @import("std");
++const max_width = 4;
++const max_edits = 16;
++const anchor = 4;
++const max_probe = 512;
++const max_offer = 64;
++const virtual: u32 = 1 << 24;
++
++const Gap = struct { a: []const u32, b: []const u32, start: usize };
++const Window = struct { output: usize, pos: usize, was: u32, proposed: u32, accounted: bool = false };
++
++pub const State = struct {
++    pending: ?Window = null,
++    eligible: usize = 0,
++    changed: usize = 0,
++    hit: usize = 0,
++    loss: usize = 0,
++    neither: usize = 0,
++    submitted: usize = 0,
++    reached: usize = 0,
++    wins: usize = 0,
++    losses: usize = 0,
++    confirmations: usize = 3,
++    enabled: bool = false,
++    live: bool = false,
++
++    pub fn init(mode: u32, prompt: []const u32, prediction: usize) State {
++        if (mode == 0 or prediction != 0) return .{};
++        for (prompt) |v| if (v >= virtual) return .{};
++        return .{ .enabled = true, .live = mode == 2 or mode == 4, .confirmations = if (mode >= 3) 2 else 3 };
++    }
++
++    pub fn close(s: *State) void {
++        if (s.enabled and !@import("builtin").is_test)
++            std.log.scoped(.dsv41).info("copy_rewrite live={} confirmations={d} eligible={d} changed={d} hit={d} loss={d} neither={d} submitted={d} reached={d} wins={d} losses={d}", .{
++                s.live, s.confirmations, s.eligible, s.changed, s.hit, s.loss, s.neither, s.submitted, s.reached, s.wins, s.losses,
++            });
++    }
++
++    /// Count a submitted copy separately from an opportunity. Compare
++    /// the changed ID only when every earlier draft was the target draw.
++    /// This hook changes counters only, including in observe mode.
++    pub fn verified(s: *State, start: u64, tokens: []const u32, offer_ids: []const u32, draws: []const u32) void {
++        const w = if (s.pending) |*p| p else return;
++        if (w.accounted or w.output == 0 or w.output - 1 != start or w.pos >= tokens.len or
++            w.pos >= offer_ids.len or draws.len != tokens.len + 1 or
++            !std.mem.eql(u32, tokens[0 .. w.pos + 1], offer_ids[0 .. w.pos + 1]) or
++            tokens[w.pos] != (if (s.live) w.proposed else w.was)) return;
++        w.accounted = true;
++        s.submitted += 1;
++        if (!std.mem.eql(u32, tokens[0..w.pos], draws[0..w.pos])) return;
++        s.reached += 1;
++        if (draws[w.pos] == w.proposed) s.wins += 1 else if (draws[w.pos] == w.was) s.losses += 1;
++    }
++
++    /// Only score a future token if the whole prefix to that position matched the common offer.
++    pub fn settle(s: *State, history: []const u32, previous: []const u32) void {
++        const w = s.pending orelse return;
++        s.pending = null;
++        if (w.output >= history.len or w.pos >= history.len - w.output or w.pos >= previous.len) return;
++        const added = history[w.output..];
++        if (!std.mem.eql(u32, added[0..w.pos], previous[0..w.pos])) return;
++        const v = added[w.pos];
++        if (v == w.proposed) s.hit += 1 else if (v == w.was) s.loss += 1 else s.neither += 1;
++    }
++
++    pub fn offer(s: *State, prompt_len: usize, history: []const u32, source: ?usize, match: i64, out: []u32, eos: []const u32) void {
++        const at = source orelse return;
++        // One reached counterexample retires the rule for this reply.
++        // The stock copy planner is still available on every round.
++        if (!s.enabled or s.loss != 0 or match < 8 or out.len == 0 or out.len > max_offer or
++            at >= prompt_len or out.len > prompt_len - at or history.len < prompt_len or
++            history.len - prompt_len < 18 or at < 18) return;
++        const prompt = history[0..prompt_len];
++        const reply = history[prompt_len..];
++        if (!std.mem.eql(u32, prompt[at..][0..out.len], out)) return;
++        s.eligible += 1;
++        var proposed: [max_offer]u32 = undefined;
++        const alt = proposed[0..out.len];
++        if (!infer(prompt, reply, at, alt, eos, s.confirmations)) return;
++        const first = std.mem.indexOfDiff(u32, out, alt) orelse return;
++        s.changed += 1;
++        s.pending = .{ .output = history.len, .pos = first, .was = out[first], .proposed = alt[first] };
++        if (s.live) @memcpy(out, alt);
++    }
++};
++
++fn same(a: []const u32, b: []const u32) usize {
++    var n: usize = 0;
++    while (n < @min(a.len, b.len) and n < 16 and a[a.len - 1 - n] == b[b.len - 1 - n]) n += 1;
++    return n;
++}
++
++fn gap(a: []const u32, b: []const u32) ?Gap {
++    var found: ?Gap = null;
++    var score: usize = 0;
++    var tie = false;
++    for (1..max_width + 1) |i| {
++        if (i + anchor > a.len) break;
++        for (1..max_width + 1) |j| {
++            if (j + anchor > b.len) break;
++            const ai = a.len - i;
++            const bj = b.len - j;
++            // A common leading token belongs to the left anchor, never to the replacement.
++            if (a[ai] == b[bj]) continue;
++            const left = same(a[0..ai], b[0..bj]);
++            if (left < anchor) continue;
++            const w = 16 * left - (i + j);
++            if (w == score) tie = true;
++            if (w <= score) continue;
++            tie = false;
++            score = w;
++            found = .{ .a = a[ai..], .b = b[bj..], .start = ai };
++        }
++    }
++    return if (tie) null else found;
++}
++
++fn blocked(id: u32, eos: []const u32) bool {
++    return id >= virtual or std.mem.indexOfScalar(u32, eos, id) != null;
++}
++
++/// Reject a conflicting replacement or a literal copy of the source phrase in the aligned region.
++fn certain(g: Gap, gaps: []const Gap, aligned: []const u32, offset: usize, confirmations: usize) bool {
++    var seen: usize = 0;
++    for (gaps) |h| {
++        if (!std.mem.eql(u32, g.a, h.a)) continue;
++        if (!std.mem.eql(u32, g.b, h.b)) return false;
++        seen += 1;
++    }
++    if (seen < confirmations) return false;
++    var k: usize = 0;
++    while (std.mem.indexOfPos(u32, aligned, k, g.a)) |j| {
++        const pos = j + offset;
++        for (gaps) |h| {
++            if (h.start == pos and std.mem.eql(u32, g.a, h.a)) break;
++        } else return false;
++        k = j + 1;
++    }
++    return true;
++}
++
++pub fn infer(prompt: []const u32, reply: []const u32, at: usize, out: []u32, eos: []const u32, confirmations: usize) bool {
++    if (at > prompt.len or out.len > max_offer or out.len == 0 or out.len > prompt.len - at) return false;
++    const offset = at -| max_probe;
++    const a = prompt[offset..at];
++    const b = reply[reply.len -| max_probe..];
++    if (same(a, b) < 8) return false;
++    var i = a.len;
++    var j = b.len;
++    var gaps: [max_edits]Gap = undefined;
++    var n: usize = 0;
++    while (i > 0 and j > 0) {
++        const end = i;
++        while (i > 0 and j > 0 and a[i - 1] == b[j - 1]) {
++            if (blocked(a[i - 1], eos)) return false;
++            i -= 1;
++            j -= 1;
++        }
++        if (end - i < anchor or n == gaps.len) break;
++        const h = gap(a[0..i], b[0..j]) orelse break;
++        for (h.a) |v| if (blocked(v, eos)) return false;
++        for (h.b) |v| if (blocked(v, eos)) return false;
++        gaps[n] = h;
++        n += 1;
++        i -= h.a.len;
++        j -= h.b.len;
++    }
++    if (n < confirmations) return false;
++    var used: usize = 0;
++    var verified: [max_edits]bool = @splat(false);
++    for (gaps[0..n], 0..) |g, k| {
++        if (!std.mem.containsAtLeast(u32, prompt[at..][0..out.len], 1, g.a)) continue;
++        if (!certain(g, gaps[0..n], a[i..], i, confirmations)) continue;
++        verified[k] = true;
++        used += 1;
++    }
++    if (used == 0) return false;
++    i = at;
++    j = 0;
++    var changed = false;
++    while (j < out.len and i < prompt.len) {
++        if (blocked(prompt[i], eos)) return false;
++        var selected: ?Gap = null;
++        for (gaps[0..n], 0..) |h, k| {
++            if (!verified[k] or !std.mem.startsWith(u32, prompt[i..], h.a)) continue;
++            if (selected) |prev| {
++                if (!std.mem.eql(u32, prev.a, h.a)) return false;
++            }
++            selected = h;
++        }
++        if (selected) |h| {
++            if (h.b.len > out.len - j) return false;
++            @memcpy(out[j..][0..h.b.len], h.b);
++            changed = true;
++            i += h.a.len;
++            j += h.b.len;
++        } else {
++            out[j] = prompt[i];
++            i += 1;
++            j += 1;
++        }
++    }
++    return changed and j == out.len;
++}
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -141,6 +141,7 @@
+             .{ .name = "TF_DSV41_COPY_LOGISTIC", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .blank_default = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_HYBRID_CONTAINS", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .blank_default = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_HYBRID_FULL_HISTORY", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .blank_default = false, .forms = "0, 1, on, off, true or false (any case)" },
++            .{ .name = "TF_DSV41_COPY_REWRITE", .scope = .dsv41, .kind = .u32, .max = 4, .trim = " \t", .forms = "0 off, 1/2 observe/apply after three confirmations, 3/4 after two" },
+             .{ .name = "TF_DSV41_SPEC_DRAFT", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_SPEC_NUCLEUS", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_DEPTH", .scope = .dsv41, .kind = .word, .words = &.{ "cost", "static" }, .fold = true, .trim = " \t\r\n", .forms = "cost or static" },

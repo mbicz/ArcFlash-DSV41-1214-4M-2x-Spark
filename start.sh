@@ -325,6 +325,8 @@ if [[ "$MODE" == vision ]]; then
   exit 0
 fi
 check_prefill_rows
+arc_trial_check
+arc_fit_check
 [[ "$WAIT_TIMEOUT" =~ ^(0|[1-9][0-9]{0,8})$ ]] || die "WAIT_TIMEOUT must be a nonnegative integer in seconds"
 for v in CONTEXT POOL_TOKENS PARALLEL MAX_TOKENS; do
   [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a positive integer, not ${!v}"
@@ -656,6 +658,8 @@ foreground() {
 }
 
 dsv41_engine_env ENGINE_ENV
+arc_trial_apply
+arc_fit_apply
 MASTER_IP="${LINK_HEAD_ADDR[1]:-$MASTER_ADDR}"
 ENGINE_ENV+=("TF_TP_MASTER=$MASTER_IP" "TF_TP_PORT=$MASTER_PORT" "TF_TP_DEVICE=0")
 envs() { local x; for x in "$@"; do printf -- '-e %q ' "$x"; done; }

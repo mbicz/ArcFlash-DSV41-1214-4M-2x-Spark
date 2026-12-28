@@ -1,0 +1,566 @@
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -491,6 +491,7 @@
+ | `TF_DSV41_GM_AHEAD` | release, tool, test | other |
+ | `TF_DSV41_GM_FIXED` | tool, test | other |
+ | `TF_DSV41_CED_DRAFT_VALID` | tool, test | other |
++| `TF_DSV41_CED_CHAT` | tool, test | logs |
+ | `TF_DSV41_CED_DEVICE` | tool, test | other |
+ | `TF_DSV41_CED_DEVICE_WAYS` | tool, test | logs |
+ | `TF_DSV41_CED_FINAL` | tool, test | logs |
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -180,6 +180,8 @@
+     prefill_min_chunk: u32 = 256,
+     prefill_anchor: bool = false,
+     prompt_cache: bool = false, // the engine keeps prompt states between requests, so ``prefilled`` counts restored tokens
++    /// 0 keeps the existing policy, 1 admits isolated salted text chat, 2 also admits shared text.
++    chat_tail: u8 = 0,
+     cache_salt: bool = false, // requests may carry cache_salt: the prompt cache goes by Request.cacheKey() (the lane host's), apart per salt
+     confidential_keep: bool = false, // --confidential-keep-seconds wires a bound, a wipe and a per-key salt into its kept states
+     /// Startup cache budget and the smallest state admitted by the family's existing keep plan.
+diff --git a/zig/src/core/engine_request.zig b/zig/src/core/engine_request.zig
+--- a/zig/src/core/engine_request.zig
++++ b/zig/src/core/engine_request.zig
+@@ -16,6 +16,9 @@
+ 
+ /// A reply to decode. The request and every slice in it stay valid until its ``finished`` event.
+ pub const Request = struct {
++    /// The server classifies the full rendered request only for backends which opt in.
++    pub const ChatReplay = enum { raw, blocked, keyed, plain };
++    chat_replay: ChatReplay = .raw,
+     /// Accounts for an external request when usage collection is enabled.
+     usage: ?lanes.pocket_usage.Observer = null,
+     prompt: []const u32,
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -217,12 +217,18 @@
+     }
+ 
+     /// A family's share store: it keeps prompts as the cache does, and keys them by salt when `salted`.
+-    pub const ShareStore = struct { salted: bool };
++    pub const ShareStore = struct { salted: bool, chat_tail: u8 = 0 };
++
++    pub fn chatTail(h: *const LaneHost) u8 {
++        const store = h.share_store orelse return 0;
++        return if (h.cache == null and store.salted) store.chat_tail else 0;
++    }
+ 
+     fn infoFn(ctx: *anyopaque) Info {
+         const h = self(ctx);
+         var i = h.info_;
+         i.prompt_cache = i.prompt_cache or h.share_store != null;
++        i.chat_tail = h.chatTail();
+         // Its store uses the cache key; Recall skips salted requests.
+         i.cache_salt = h.cache != null or (if (h.share_store) |x| x.salted else false);
+         return i;
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -84,9 +84,10 @@
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
++            const greedy = if (job.request.sampling) |s| s.temperature == 0 else true;
+             const can_reuse = h.admitted.items.len == 0 and h.queued.items.len == 1 and
+-                (h.cache == null or !h.cache.?.confidential_keep) and eligible(job.request);
+-            const greedy = if (job.request.sampling) |s| s.temperature == 0 else true;
++                (h.cache == null or !h.cache.?.confidential_keep) and
++                @import("replay_chat.zig").eligible(job.request, h.chatTail(), greedy);
+             const v = rd.vtable.admit(rd.ctx, .{ .allow_tail = can_reuse, .allow_final = can_reuse and greedy, .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .images = job.request.images, .cache_salt = job.request.cacheSalt(), .prompt_logprobs = job.request.prompt_logprobs != null }, &why);
+             switch (v) {
+                 .admit => {
+@@ -446,12 +447,3 @@
+ fn seconds(ns: i96) f64 {
+     return @as(f64, @floatFromInt(ns)) / 1e9;
+ }
+-
+-// Admission never offers shared state from a scoped, confidential or side-input request.
+-fn eligible(r: anytype) bool {
+-    return r.salted and r.scope == 0 and r.keep_s == 0 and r.prompt_logprobs == null and r.logprobs == null and
+-        r.images.len == 0 and r.audios.len == 0 and r.embedding == null and r.readout == null and
+-        r.handoff == null and r.memory_query.len == 0 and r.memory_strip == 0 and r.decide == null and !r.untaught and
+-        r.shared_prefixes.len == 0 and r.message_starts.len == 0 and r.rewind_len == 0 and
+-        r.structure == null and r.call == null and r.tools_json.len == 0 and r.max_tokens > 0;
+-}
+diff --git a/zig/src/core/replay_chat.zig b/zig/src/core/replay_chat.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/core/replay_chat.zig
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Exact replay is a backend capability. Other families keep their original admission policy.
++const api = @import("engine_api.zig");
++
++fn ordered(hints: []const u32, n: usize) bool {
++    var previous: u32 = 0;
++    for (hints) |cut| {
++        if (cut <= previous or cut >= n) return false;
++        previous = cut;
++    }
++    return true;
++}
++
++pub fn eligible(r: *const api.Request, mode: u8, greedy: bool) bool {
++    if (r.scope != 0 or r.keep_s != 0 or r.prompt_logprobs != null or r.logprobs != null or
++        r.images.len != 0 or r.audios.len != 0 or r.embedding != null or r.readout != null or
++        r.handoff != null or r.memory_query.len != 0 or r.memory_strip != 0 or r.untaught or
++        r.structure != null or r.call != null or r.tools_json.len != 0 or r.max_tokens == 0) return false;
++    if (r.chat_replay == .raw) return r.salted and r.decide == null and
++        r.shared_prefixes.len == 0 and r.message_starts.len == 0 and r.rewind_len == 0;
++
++    // Only the DS41 session store opts in. A server rewind length is an LCP hint.
++    // The engine still receives the complete prompt, its salt and every snapshot mark.
++    if ((mode != 1 and mode != 2) or r.chat_replay == .blocked or !greedy or r.background or
++        r.draft_token_ids.len != 0 or r.prediction.len != 0 or r.prompt.len <= 127) return false;
++    const n = r.prompt.len;
++    const decide = r.decide orelse return false;
++    if (decide >= n or r.history_len > n or r.user_end != r.history_len or r.rewind_len >= n or
++        !ordered(r.shared_prefixes, n) or !ordered(r.message_starts, n)) return false;
++    if (r.salted) return r.cache_salt != 0 and r.cache_key.len == n;
++    return mode == 2 and r.chat_replay == .plain and r.cache_salt == 0 and r.cache_key.len == 0;
++}
+diff --git a/zig/src/families/deepseek_v41/ced_command.zig b/zig/src/families/deepseek_v41/ced_command.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/ced_command.zig
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Exact decoder-tail command. Preserve salted phases 1/2. Phases 5/6 mean unsalted and require word 5 to be zero.
++const std = @import("std");
++const guard = error.TerminalFailed;
++pub const op: i64 = 91;
++pub const Phase = enum(u8) { save = 1, restore = 2 };
++pub const Key = struct {
++    slot: u32,
++    p: u64,
++    salt: ?u64,
++    ids: [16]u32 = @splat(0), // S..P inclusive, unused words zeroed
++};
++pub const Cmd = struct {
++    phase: Phase,
++    epoch: u64,
++    key: Key,
++    pub const words = 6 + 16;
++    pub fn encode(x: Cmd) [words]i64 {
++        var m: [words]i64 = undefined;
++        const flag: i64 = if (x.key.salt == null) 4 else 0;
++        m[0..6].* = .{ op, flag + @backingInt(x.phase), @bitCast(x.epoch), x.key.slot, @intCast(x.key.p), @bitCast(x.key.salt orelse 0) };
++        for (x.key.ids, m[6..]) |v, *p| p.* = v;
++        return m;
++    }
++    pub fn decode(m: []const i64) !Cmd {
++        if (m.len != words or m[0] != op or m[2] == 0 or m[3] < 0 or m[3] >= 8 or
++            m[4] < 127 or m[4] >= 1048576) return guard;
++        const phase: Phase = switch (m[1]) {
++            1, 5 => .save,
++            2, 6 => .restore,
++            else => return guard,
++        };
++        if (m[1] > 2 and m[5] != 0) return guard;
++        const salt: ?u64 = if (m[1] > 2) null else @as(u64, @bitCast(m[5]));
++        var v: Cmd = .{ .phase = phase, .epoch = @bitCast(m[2]), .key = .{
++            .slot = @intCast(m[3]),
++            .p = @intCast(m[4]),
++            .salt = salt,
++        } };
++        for (m[6..], &v.key.ids, 0..) |i, *t, j| {
++            if (i < 0 or i > std.math.maxInt(i32) or (j > v.key.p % 16 and i != 0)) return guard;
++            t.* = @intCast(i);
++        }
++        return v;
++    }
++};
+diff --git a/zig/src/families/deepseek_v41/ced_reuse.zig b/zig/src/families/deepseek_v41/ced_reuse.zig
+--- a/zig/src/families/deepseek_v41/ced_reuse.zig
++++ b/zig/src/families/deepseek_v41/ced_reuse.zig
+@@ -10,12 +10,16 @@
+ const ced = @import("ced.zig");
+ const pf = @import("forward_prefill.zig");
+ const guard = error.TerminalFailed;
+-pub const op: i64 = 91;
++pub const op = ced_frame.op;
+ const tail = 127;
+ const ring = 256;
+ const sites = 46; // (L20..39 SWA + L40..42 draft) * (value + scale)
+ pub const payload = (20 + 3) * tail * (576 + 8);
+-const Phase = enum(u8) { save = 1, restore = 2 };
++const ced_frame = @import("ced_command.zig");
++const Phase = ced_frame.Phase;
++const Key = ced_frame.Key;
++const Cmd = ced_frame.Cmd;
++const Image = struct { parent: *Snap, epoch: u64, key: Key };
+ const Segment = struct { ptr: u64, len: usize };
+ const Ranges = struct {
+     items: [2 * sites]Segment = undefined,
+@@ -30,34 +34,6 @@
+     }
+ };
+ const Stamp = struct { ptr: *Snap, slot: u32, phase: Phase };
+-const Key = struct {
+-    slot: u32,
+-    p: u64,
+-    salt: u64,
+-    ids: [16]u32 = @splat(0), // S..P inclusive, unused words zeroed
+-};
+-const Image = struct { parent: *Snap, epoch: u64, key: Key };
+-const Cmd = struct {
+-    phase: Phase,
+-    epoch: u64,
+-    key: Key,
+-    const words = 6 + 16;
+-    pub fn encode(x: Cmd) [words]i64 {
+-        var m: [words]i64 = undefined;
+-        m[0..6].* = .{ op, @backingInt(x.phase), @bitCast(x.epoch), x.key.slot, @intCast(x.key.p), @bitCast(x.key.salt) };
+-        for (x.key.ids, m[6..]) |v, *p| p.* = v;
+-        return m;
+-    }
+-    pub fn decode(m: []const i64) !Cmd {
+-        if (m.len != words or m[0] != op or (m[1] != 1 and m[1] != 2) or m[2] == 0 or m[3] < 0 or m[3] >= 8 or m[4] < tail or m[4] >= 1048576) return guard;
+-        var v: Cmd = .{ .phase = @fromBackingInt(@intCast(m[1])), .epoch = @bitCast(m[2]), .key = .{ .slot = @intCast(m[3]), .p = @intCast(m[4]), .salt = @bitCast(m[5]) } };
+-        for (m[6..], &v.key.ids, 0..) |i, *t, j| {
+-            if (i < 0 or i > std.math.maxInt(i32) or (j > v.key.p % 16 and i != 0)) return guard;
+-            t.* = @intCast(i);
+-        }
+-        return v;
+-    }
+-};
+ pub const State = struct {
+     const max_ways = 8;
+     buf: cuda.DeviceBuffer,
+@@ -74,6 +50,7 @@
+     declines: u64 = 0,
+     final_hits: u64 = 0,
+     final_on: bool = false,
++    chat: u8 = 0,
+     extra: ?cuda.DeviceBuffer = null,
+     final_entry: ?Final = null,
+ 
+@@ -219,10 +196,10 @@
+     fn owns(x: *const State, s: *Session, e: Final) bool {
+         if (!x.final_on or !s.store.index.has(e.id)) return false;
+         const v = s.store.entry(e.id);
+-        if (!v.live or !v.ram or v.tag != final_tag or v.salt == null or v.extra.kind != final_kind or
++        if (!v.live or !v.ram or v.tag != final_tag or (v.salt == null and x.chat != 2) or v.extra.kind != final_kind or
+             v.extra.job != null or v.extra.file) return false;
+         const b = v.extra.bounded orelse return false;
+-        return b.ptr == @as(*anyopaque, @ptrCast(e.ptr)) and b.vtable.release == retire and b.vtable.blobs == noBlobs and e.ptr.bytes.len == 0 and
++        return b.vtable.ram_only and b.ptr == @as(*anyopaque, @ptrCast(e.ptr)) and b.vtable.release == retire and b.vtable.blobs == noBlobs and e.ptr.bytes.len == 0 and
+             e.ptr.owner == s and v.pos == e.ptr.pos and v.pos % ced.grid != 0;
+     }
+ 
+@@ -259,7 +236,7 @@
+         const h = x.live[x.finalBank() orelse return null].?;
+         const e = x.final_entry orelse return null;
+         const k = h.key;
+-        if (!x.final_on or !s.f.leads() or s.f.opts.trace or s.f.multi != null or salt == null or salt.? != k.salt or
++        if (!x.final_on or !s.f.leads() or s.f.opts.trace or s.f.multi != null or (salt == null and x.chat != 2) or salt != k.salt or
+             x.epoch != h.epoch or h.epoch != e.epoch or k.p + 1 != ids.len or k.p < tail or k.p % ced.grid == 0 or
+             s.store.pending.items.len != 0 or !x.owns(s, e) or k.p != e.ptr.pos or s.store.entry(e.id).salt != salt)
+             return null;
+@@ -286,7 +263,7 @@
+         const st = x.current orelse return false;
+         const store = &s.store;
+         const count = @sizeOf(Snap) + max_extra;
+-        if (!x.final_on or st.ptr.pos != k.p - k.p % ced.grid or k.p % ced.grid == 0 or
++        if (!x.final_on or (k.salt == null and x.chat != 2) or st.ptr.pos != k.p - k.p % ced.grid or k.p % ced.grid == 0 or
+             store.policy.chats != null or store.policy.resident_bytes != null or store.pending.items.len != 0 or
+             s.kx.pool.page != 256 or s.kx.slot.len < (k.p + 255) / 256 or s.f.slot.pending != null or
+             s.f.slot.pos != k.p or s.f.slot.ced.hi != k.p or s.hist[k.slot].items.len != k.p or
+@@ -319,7 +296,7 @@
+         };
+         var b = snap.bounded();
+         b.logical_bytes = snap.measure;
+-        b.vtable = &.{ .nbytes = finalCharge, .blobs = noBlobs, .release = retire };
++        b.vtable = &.{ .ram_only = true, .nbytes = finalCharge, .blobs = noBlobs, .release = retire };
+         var transferred = false;
+         errdefer if (!transferred) b.vtable.release(b.ptr);
+         if (snap.pos != c.key.p) return guard;
+@@ -422,7 +399,7 @@
+         const st = x.current orelse return null;
+         const sl = s.cur();
+         const p = s.f.slot.pos;
+-        if (sl >= s.hist.len or sl != st.slot or sl >= s.salts.len or s.salts[sl] == null or p < tail or p >= 1048576 or
++        if (sl >= s.hist.len or sl != st.slot or sl >= s.salts.len or (s.salts[sl] == null and x.chat != 2) or p < tail or p >= 1048576 or
+             st.ptr.owner != s or (st.ptr.pos != p - p % 16 and !(st.ptr.pos == p and x.finalParent(st))) or
+             s.hist[sl].items.len != p or
+             s.f.slot.pending != null or s.f.slot.ced.hi != p or !s.f.slot.ced.covers(p - tail, p) or s.store.pending.items.len != 0 or
+@@ -431,7 +408,7 @@
+         if (s.slot_set) |ss| {
+             if (ss.active != sl or (ss.swapped.items.len != 0 and ss.owner != sl)) return null;
+         } else if (sl != 0 or s.hist.len != 1) return null;
+-        var k: Key = .{ .slot = sl, .p = p, .salt = s.salts[sl].? };
++        var k: Key = .{ .slot = sl, .p = p, .salt = s.salts[sl] };
+         for (s.hist[sl].items[p - p % 16 ..], 0..) |v, i| {
+             if (v < 0) return null;
+             k.ids[i] = @intCast(v);
+@@ -566,7 +543,7 @@
+             if (x.finalParent(x.current.?)) x.final_hits += 1;
+         }
+         // A bounded number of operational counters, with no request identifiers.
+-        if (s.kx.rank == 0 and (x.final_on or x.ways > 1 or s.replay_image)) {
++        if (s.kx.rank == 0 and (x.chat != 0 or x.final_on or x.ways > 1 or s.replay_image)) {
+             const n = if (c.phase == .save) x.saved else x.hits;
+             if (n <= 4 or std.math.isPowerOfTwo(n)) {
+                 std.log.scoped(.dsv41).info("CED {t} ways={d} saves={d} hits={d} final_hits={d} declines={d}", .{ c.phase, x.ways, x.saved, x.hits, x.final_hits, x.declines });
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -479,6 +479,7 @@
+                 m.f.replay_valid = .{ .ctx = m, .bind = bindDraftReplay };
+             }
+         }
++        const ced_chat = try @import("sys").environment.read(u8, "TF_DSV41_CED_CHAT", 0);
+         const ced_ways = try @import("sys").environment.read(u8, "TF_DSV41_CED_DEVICE_WAYS", 1);
+         const ced_final = try @import("sys").environment.read(bool, "TF_DSV41_CED_FINAL", false);
+         const ced_compact = try @import("sys").environment.read(bool, "TF_DSV41_CED_REPLAY_IMAGE", false);
+@@ -486,15 +487,16 @@
+             const ss = m.sessions orelse return error.TerminalFailed;
+             if (m.session.fate == null or m.supervisor == null or m.f.replay_valid == null or (m.slots != 1 and m.slot_pass == null) or !try piecesEnv() or m.f.opts.trace) return error.TerminalFailed;
+             ss.reuse = try @import("ced_reuse.zig").State.initWays(ss, &bp, ced_ways);
++            ss.reuse.?.chat = ced_chat;
+             if (ced_final) try ss.reuse.?.enableFinal(ss);
+             m.f.sess.?.companion = @import("ced_reuse.zig").State.follower;
+-        } else if (ced_final or ced_ways != 1) return error.InvalidCedCompanion;
++        } else if (ced_chat != 0 or ced_final or ced_ways != 1) return error.InvalidCedCompanion;
+         if (ced_compact) {
+             const ss = m.sessions orelse return error.InvalidReplayImage;
+             try ss.enableReplayImage();
+         }
+-        if (!quiet and m.tcfg.rank == 0 and (ced_final or ced_ways != 1 or ced_compact))
+-            std.log.scoped(.dsv41).info("CED warm trial ways={d} final={} compact={}", .{ ced_ways, ced_final, ced_compact });
++        if (!quiet and m.tcfg.rank == 0 and (ced_chat != 0 or ced_final or ced_ways != 1 or ced_compact))
++            std.log.scoped(.dsv41).info("CED warm trial ways={d} final={} compact={} chat={d}", .{ ced_ways, ced_final, ced_compact, ced_chat });
+         tr.step("drafts and rows", cuda.usage(false));
+         // TF_DSV41_SAMPLING=1: keyed sampling (T > 0) on every rank; off: such requests are refused (error.Sampling)
+         m.sampler = if (!cuda_stage.isStaged(o) and (try samp.enabled())) try samp.GpuSampler.init(gpa, &m.f) else null;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 166, 92, 39, 63 }, counts);
++    try t.expectEqual([4]usize{ 166, 93, 39, 63 }, counts);
+     for ([_][]const u8{ "0", "1", "2", "3", "4", "5" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, true);
+     for ([_][]const u8{ "-1", "6", "one", "1.0" }) |raw| try check("TF_DSV41_STREAM_LAYOUT", raw, false);
+     for ([_][]const u8{ "0", "1", "2", "3", " 03 " }) |raw| try check("TF_DSV41_PF_ENGRAM_REUSE", raw, true);
+@@ -66,6 +66,11 @@
+     try check("TF_DSV41_CED_DRAFT_VALID", " 1 ", true);
+     try check("TF_DSV41_CED_DRAFT_VALID", "0", true);
+     try check("TF_DSV41_CED_DRAFT_VALID", "2", false);
++    try check("TF_DSV41_CED_CHAT", "0", true);
++    try check("TF_DSV41_CED_CHAT", " 1 ", true);
++    try check("TF_DSV41_CED_CHAT", "2", true);
++    try check("TF_DSV41_CED_CHAT", "3", false);
++    try check("TF_DSV41_CED_CHAT", "yes", false);
+     try check("TF_DSV41_CED_DEVICE", " 1 ", true);
+     try check("TF_DSV41_CED_DEVICE", "0", true);
+     try check("TF_DSV41_CED_DEVICE", "2", false);
+diff --git a/zig/src/families/deepseek_v41/mhc_split.zig b/zig/src/families/deepseek_v41/mhc_split.zig
+--- a/zig/src/families/deepseek_v41/mhc_split.zig
++++ b/zig/src/families/deepseek_v41/mhc_split.zig
+@@ -107,6 +107,10 @@
+     flags = foldFlag(flags, "TF_DSV41_CED_DEVICE", get("TF_DSV41_CED_DEVICE"));
+     flags = foldFlag(flags, "TF_DSV41_CED_FINAL", get("TF_DSV41_CED_FINAL"));
+     flags = foldFlag(flags, "TF_DSV41_CED_REPLAY_IMAGE", get("TF_DSV41_CED_REPLAY_IMAGE"));
++    const chat_key = "TF_DSV41_CED_CHAT";
++    const chat = @import("sys").environment.value(u8, "TF_DSV41_CED_CHAT", get("TF_DSV41_CED_CHAT"), 0) catch
++        return foldValue(flags, chat_key, "invalid");
++    if (chat != 0) flags = foldValue(flags, chat_key, &.{chat});
+     const ways_key = "TF_DSV41_CED_DEVICE_WAYS";
+     const ways = @import("sys").environment.value(u8, "TF_DSV41_CED_DEVICE_WAYS", get("TF_DSV41_CED_DEVICE_WAYS"), 1) catch
+         return foldValue(flags, ways_key, "invalid");
+@@ -334,6 +338,26 @@
+     try std.testing.expect(!std.meta.eql(Mock.digest("1"), Mock.digest("invalid")));
+ }
+ 
++test "TP agreement includes each chat replay mode and keeps the off digest" {
++    const Mock = struct {
++        var v: ?[]const u8 = null;
++        fn get(k: []const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_DSV41_CED_CHAT")) v else null;
++        }
++        fn digest(arg: ?[]const u8) ?[32]u8 {
++            v = arg;
++            return combineAgreement(null, &get);
++        }
++    };
++    const t = std.testing;
++    try t.expectEqual(null, Mock.digest(null));
++    try t.expectEqual(null, Mock.digest("0"));
++    try t.expect(Mock.digest("1") != null and Mock.digest("2") != null);
++    try t.expectEqual(Mock.digest("2"), Mock.digest(" 2 "));
++    try t.expect(!std.meta.eql(Mock.digest("1"), Mock.digest("2")));
++    try t.expect(!std.meta.eql(Mock.digest("2"), Mock.digest("bad")));
++}
++
+ test "TP agreement includes each CED device capacity and preserves the one-entry default" {
+     const Mock = struct {
+         var v: ?[]const u8 = null;
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -160,7 +160,7 @@
+         s.x.attach(&s.core);
+         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
+         s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
+-        if (m.sessions != null) s.host.share_store = .{ .salted = true };
++        if (m.sessions) |ss| s.host.share_store = .{ .salted = true, .chat_tail = if (ss.reuse) |x| x.chat else 0 };
+         publishLogprobs(&s.host.info_, tgt);
+         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
+         s.vision_sc = try @import("vision_sidecar.zig").Sidecar.openFromEnv(gpa, io, dir, vision_open, m.f.cfg.hidden, m.f.images, m.f.image_bias);
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -814,7 +814,7 @@
+         defer ids.deinit(s.gpa);
+         var id = s.store.oldest;
+         while (id != sessions.store.none) : (id = s.store.entry(id).extra.newer) try ids.append(s.gpa, id);
+-        for (ids.items) |e| if (s.store.entry(e).salt == null) if (try s.store.beginPark(e)) |j| {
++        for (ids.items) |e| if (s.store.canPark(e)) if (try s.store.beginPark(e)) |j| {
+             _ = try s.store.settle(j);
+             n += 1;
+         };
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -34,6 +34,7 @@
+             .{ .name = "TF_DSV41_DS_HEAD2_MAX_ROWS", .scope = .dsv41, .kind = .u32, .min = 16, .max = 64, .trim = " ", .forms = "a whole count 16..64 (default 16)" },
+             .{ .name = "TF_DSV41_ENC_CQSP64", .scope = .dsv41, .kind = .u32, .max = 2, .trim = " \t", .forms = "0 (off), 1 (Stage A) or 2 (Stages A and B)" },
+             .{ .name = "TF_DSV41_CED_DRAFT_VALID", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (bound initial draft history to the replayed tail, default 0)" },
++            .{ .name = "TF_DSV41_CED_CHAT", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .trim = " \t", .forms = "0 off, 1 salted text chat, 2 also shared text (default 0)" },
+             .{ .name = "TF_DSV41_CED_DEVICE", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (device buffer for immediate RAM snapshot replay, default 0)" },
+             .{ .name = "TF_DSV41_CED_FINAL", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (latest exact encoder suffix, default 0)" },
+             .{ .name = "TF_DSV41_CED_REPLAY_IMAGE", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1 (compact RAM replay snapshots, default 0)" },
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -463,6 +463,7 @@
+         .user_end = @intCast(rendered.user_end),
+         .shared_prefixes = shared.items,
+         .message_starts = rendered.message_starts,
++        .chat_replay = @import("replay_chat.zig").classify(srv, &input, &rendered, background),
+         // a cut before the conversation's own text: fresh sessions resume their whole harness
+         .chunks = try srv.chunks.request(a, rendered.ids, system_len),
+         // from the tokens alone, for every request: cached states are keyed by tokens
+diff --git a/zig/src/server/replay_chat.zig b/zig/src/server/replay_chat.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/server/replay_chat.zig
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Classify only the final server-rendered text. The caller still owns and forwards every prefix hint.
++const std = @import("std");
++const api = @import("engine_api");
++
++pub fn classify(srv: anytype, input: anytype, rendered: anytype, background: bool) api.Request.ChatReplay {
++    if (srv.info.chat_tail == 0 or input.prompt != null) return .raw;
++    if (srv.config.confidential or srv.config.confidential_keep_seconds != 0 or srv.info.folded_memory or
++        background or input.own or input.learns or input.workspace != null or input.prefill or
++        input.choices != 1 or input.choice != 0 or input.echo or input.prompt_only or input.execution_witness or
++        input.tools.len != 0 or input.prompt_tools != null or input.prediction.len != 0 or
++        rendered.cache_key.len != 0 or rendered.images.len != 0 or rendered.audios.len != 0 or
++        input.messages != .array or input.messages.array.len == 0) return .blocked;
++    var last_user = false;
++    for (input.messages.array) |m| {
++        const role = m.strField("role") orelse return .blocked;
++        last_user = std.mem.eql(u8, role, "user");
++        if (!last_user and !std.mem.eql(u8, role, "assistant") and !std.mem.eql(u8, role, "system")) return .blocked;
++        if (m.strField("content") == null or m.field("tool_calls") != null or m.field("tool_call_id") != null or
++            m.field("function_call") != null or m.field("audio") != null or m.field("images") != null) return .blocked;
++    }
++    if (!last_user) return .blocked;
++    return if (srv.config.cache_salt_per_key) .keyed else .plain;
++}
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -24,6 +24,8 @@
+     logical_bytes: ?u64 = null,
+ 
+     pub const VTable = struct {
++        /// A transient RAM entry has no disk representation, even in the unsalted namespace.
++        ram_only: bool = false,
+         nbytes: *const fn (ptr: *anyopaque) u64,
+         /// blobs for a park; borrowed slices stay valid until settlement, and RAM release waits for its job
+         blobs: *const fn (ptr: *anyopaque, gpa: std.mem.Allocator) anyerror![]disk_mod.Blob,
+@@ -354,11 +356,17 @@
+         return out;
+     }
+ 
++    pub fn canPark(s: *Store, id: u32) bool {
++        const e = s.index.get(id);
++        const b = e.extra.bounded orelse return false;
++        return e.ram and e.salt == null and !b.vtable.ram_only;
++    }
++
+     /// Starts a park of a RAM entry (null: nothing to write, the entry is already settled out of RAM).
+     pub fn beginPark(s: *Store, id: u32) !?*Job {
+         const d = s.disk orelse return error.NoDisk;
+         const e = s.index.get(id);
+-        if (!e.ram or e.extra.job != null) return error.NotParkable;
++        if (!e.ram or e.extra.job != null or e.extra.bounded.?.vtable.ram_only) return error.NotParkable;
+         if (e.extra.file and d.get(e.key) != null) {
+             try s.leaveRam(id);
+             return null;
+@@ -584,7 +592,7 @@
+             s.stats.covered_drops += 1;
+             return null;
+         }
+-        if (s.disk) |d| if (e.salt == null and d.accepts(e.pos)) {
++        if (s.disk) |d| if (s.canPark(id) and d.accepts(e.pos)) {
+             const j = try s.beginPark(id) orelse return null;
+             if (!s.policy.async_io) _ = try s.settle(j);
+             return if (s.policy.async_io) j else null;
+diff --git a/zig/src/sessions/store_failure_test.zig b/zig/src/sessions/store_failure_test.zig
+--- a/zig/src/sessions/store_failure_test.zig
++++ b/zig/src/sessions/store_failure_test.zig
+@@ -311,3 +311,43 @@
+     try s.forgetDamaged(hit_b.id, want_a);
+     try std.testing.expect(s.entry(hit_b.id).live and s.entry(hit_b.id).ram);
+ }
++
++test "chat replay: a transient entry stays in RAM even when the disk accepts its length" {
++    var pool = try pm.Pool.init(a, .{ .families = &fams, .page = 4 }, 64, 1, 0);
++    defer pool.deinit();
++    var bytes: Bytes = .{};
++    var d: dm.Disk = .{
++        .gpa = a,
++        .io = std.testing.io,
++        .opts = .{ .root = "", .compat = @splat(0), .min_tokens = 1 },
++        .dir = undefined,
++        .staging = undefined,
++        .lanes = undefined,
++    };
++    defer {
++        d.recs.deinit(a);
++        d.by_key.deinit(a);
++    }
++    var s = try sm.Store.init(a, std.testing.io, &pool, bytes.store(), &d, .{ .async_io = true });
++    defer s.deinit();
++    const slot = try pool.newSlot(8);
++    defer _ = slot.releaseAll() catch {};
++    const ids = [_]i32{ 1, 2, 3, 4, 5 };
++    var suffix: Plain = .{};
++    var parent: Plain = .{};
++    var b = suffix.bounded();
++    b.vtable = &.{ .nbytes = Plain.nbytes, .blobs = Plain.blobs, .release = Plain.release, .ram_only = true };
++    try slot.ensure(ids.len);
++    const base = (try s.save(slot, parent.bounded(), ids[0..4], 9, 0)).?;
++    const id = (try s.save(slot, b, &ids, 11, 2)).?;
++    const stamp = s.entry(id).key;
++    _ = try slot.releaseAll();
++    try std.testing.expect(d.accepts(ids.len) and s.canPark(base) and !s.canPark(id));
++    try std.testing.expectError(error.NotParkable, s.beginPark(id));
++    try std.testing.expect(s.entry(id).ram and s.pending.items.len == 0);
++    try std.testing.expect((try s.evict(id)) == null);
++    try std.testing.expect(!s.index.holds(id, ids.len, stamp) and s.pending.items.len == 0 and d.recs.items.len == 0);
++    try std.testing.expect(suffix.released == 1 and parent.released == 0 and s.canPark(base));
++    try s.drop(base);
++    try std.testing.expect(parent.released == 1 and pool.freePages() == pool.npages);
++}
