@@ -117,6 +117,31 @@ class Profiles(unittest.TestCase):
         self.assertEqual(args.count("TF_DSV41_PF_QK=2"), 1)
         self.assertIn("TF_DSV41_SESSION_RAM_MIB=128", args)
 
+    def test_ced_layout_fallbacks(self):
+        def check(options, device, compact):
+            args = self.engine(PROFILE="quality", **options)
+            keys = ("CED_DEVICE", "CED_CHAT", "CED_FINAL", "CED_DEVICE_WAYS", "CED_REPLAY_IMAGE")
+            enabled = [f"TF_DSV41_{k}=" for k in keys]
+            want = ["1", "2", "1", "4"] if device else [None] * 4
+            want.append("1" if compact else None)
+            for prefix, value in zip(enabled, want):
+                self.assertEqual([a for a in args if a.startswith(prefix)],
+                                 [prefix + value] if value else [], options)
+            for key, allowed in (("CED_DEVICE", device), ("CED_REPLAY_IMAGE", compact)):
+                if not allowed:
+                    for prefix in ("", "TF_DSV41_"):
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            self.engine(PROFILE="quality", **options, **{prefix + key: "1"})
+
+        check(dict(PARALLEL="1", SESSION_SLOTS="0"), True, True)
+        check(dict(PARALLEL="8"), True, True)
+        for knobs in (dict(DRAFTS="0"), dict(PREFILL_MODE="full"), dict(SESSIONS="0"),
+                      dict(PARALLEL="8", SESSION_SLOTS="0")):
+            check(knobs, False, False)
+        for knobs in (dict(PARALLEL="4"), dict(PREFILL_PIECES="0"),
+                      dict(CED_DRAFT_VALID="0"), dict(TF_DSV41_CED_DRAFT_VALID="0")):
+            check(knobs, False, True)
+
     def test_wave_prerequisites(self):
         for key, overrides in (
                 ("ENGRAM_X8_TP", dict(ENGRAM_X8="0")), ("PF_QK", dict(ATTN_PF_CUDA="0", ENC_CQSP64="0")),

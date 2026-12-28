@@ -697,8 +697,19 @@ wave_kv_ready() {
   wave_bulk_ready && [[ "$KV_SPLIT" == 1 && "${KV_SPLIT_COMPACT,,}" =~ ^(1|on|yes|true)$ && "$KV_SPLIT_DEDUP" == 1 ]]
 }
 
+# ReplayImage.validLayout needs sessions, replay and the DSpark blocks.
+wave_ced_image_ready() {
+  [[ "$DRAFTS" == 1 && "$SESSIONS" == 1 && "$PREFILL_MODE" == replay &&
+     ( "$PARALLEL" == 1 || "$SESSION_SLOTS" == 1 ) ]]
+}
+
+# State.initWays supports one or eight allocated slots, independent of active clients.
+wave_ced_device_ready() {
+  wave_ced_image_ready && [[ "$PREFILL_PIECES" == 1 && ( "$PARALLEL" == 1 || "$PARALLEL" == 8 ) ]]
+}
+
 wave_defaults() {
-  local name alias eff_qk eff_tbl eff_issue
+  local name alias eff_qk eff_tbl eff_issue eff_ced_draft eff_ced_dev default_ced_dev=0
   local -A defaults=()
   case "$PROFILE" in
     quality|rb-quality)
@@ -726,9 +737,10 @@ wave_defaults() {
   if [[ "$PF_16K" == 0 && "$PF_8K" == 1 ]]; then defaults[PF_ENGRAM_REUSE]=2; fi
   defaults[CED_DRAFT_VALID]=1
   eff_ced_draft="${CED_DRAFT_VALID:-${TF_DSV41_CED_DRAFT_VALID:-1}}"
-  defaults[CED_DEVICE]="$eff_ced_draft"
-  eff_ced_dev="${CED_DEVICE:-${TF_DSV41_CED_DEVICE:-$eff_ced_draft}}"
-  defaults[CED_REPLAY_IMAGE]=1
+  if wave_ced_image_ready; then defaults[CED_REPLAY_IMAGE]=1; fi
+  if wave_ced_device_ready; then default_ced_dev="$eff_ced_draft"; fi
+  defaults[CED_DEVICE]="$default_ced_dev"
+  eff_ced_dev="${CED_DEVICE:-${TF_DSV41_CED_DEVICE:-$default_ced_dev}}"
   if [[ "$eff_ced_draft" == 1 && "$eff_ced_dev" == 1 ]]; then
     defaults[CED_FINAL]=1
     defaults[CED_DEVICE_WAYS]=4
@@ -1055,6 +1067,12 @@ check_wave_knobs() {
   [[ "$CED_DEVICE_WAYS" =~ ^[1-8]$ ]] || die "CED_DEVICE_WAYS must be 1..8"
   [[ "$CED_CHAT" =~ ^[012]$ ]] || die "CED_CHAT must be 0, 1 or 2"
   [[ "$CED_DEVICE" == 0 || "$CED_DRAFT_VALID" == 1 ]] || die "CED_DEVICE requires CED_DRAFT_VALID=1"
+  if [[ "$CED_DEVICE" == 1 || "$CED_REPLAY_IMAGE" == 1 ]]; then
+    wave_ced_image_ready || die "CED_DEVICE and CED_REPLAY_IMAGE need DRAFTS=1 SESSIONS=1 PREFILL_MODE=replay and SESSION_SLOTS=1 for multiple slots"
+  fi
+  if [[ "$CED_DEVICE" == 1 ]]; then
+    wave_ced_device_ready || die "CED_DEVICE needs PREFILL_PIECES=1 and PARALLEL=1 or 8"
+  fi
   if [[ "$CED_CHAT" != 0 || "$CED_FINAL" == 1 || "$CED_DEVICE_WAYS" != 1 ]]; then
     [[ "$CED_DRAFT_VALID" == 1 && "$CED_DEVICE" == 1 ]] || die "Chat, final or multi-entry replay requires CED_DRAFT_VALID=1 CED_DEVICE=1"
   fi
