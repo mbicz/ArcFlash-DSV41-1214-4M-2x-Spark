@@ -1,0 +1,646 @@
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -259,6 +259,7 @@
+     s.code_accept = try @import("sys").environment.value(bool, "TF_DSV41_CODE_ACCEPT", get("TF_DSV41_CODE_ACCEPT"), s.code_accept);
+     if (s.code_accept) s.context_bucket = try @import("sys").environment.value(u64, "TF_DSV41_GRAPH_BUCKET", get("TF_DSV41_GRAPH_BUCKET"), s.context_bucket);
+     s.hybrid = try hybrid_spark.Settings.parse(get);
++    s.learn = try @import("sys").environment.value(u32, "TF_DSV41_DRAFT_LEARN", get("TF_DSV41_DRAFT_LEARN"), 0);
+     s.mode = @fromBackingInt(@intCast(try @import("sys").environment.value(u8, "TF_DSV41_DEPTH", get("TF_DSV41_DEPTH"), 0)));
+     const default_cap: usize = if (s.mode == .cost) (if (s.hybrid.enabled) s.hybrid.max_rows - 1 else 5) else 3;
+     s.cap = try @import("sys").environment.value(usize, "TF_DSV41_DRAFT_DEPTH", get("TF_DSV41_DRAFT_DEPTH"), default_cap);
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -16,6 +16,7 @@
+ /// The knobs (TF_DSV41_DEPTH, _DRAFT_DEPTH, _DRAFT_SKIP, _DEPTH_JOINT, _DEPTH_FAIR, _DEPTH_HOST_MS, _GRAPH_ROWS_MAX).
+ pub const Settings = struct {
+     mode: Mode = .cost,
++    learn: u32 = 0,
+     cap: usize = 5,
+     skip: bool = true,
+     joint: u2 = 1,
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -9,6 +9,8 @@
+     var opts = opts_in;
+     const b = opts.shape.block;
+     const c = opts.shape.candidates;
++    if (opts.depth.learn > 4 or (opts.depth.learn > 0 and (opts.lane_alloc or opts.siblings > 0)))
++        return error.LearnRequiresLinearTrim;
+     if (b == 0 or b > ln.max_block or c == 0 or c > 1024 or opts.slots == 0 or opts.slots > iface.max_slots or opts.siblings > @import("tree.zig").max_siblings) return error.BadOptions;
+     const x = try gpa.create(ln.Lanes);
+     errdefer gpa.destroy(x);
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -64,6 +64,7 @@
+     held: [@import("hybrid_spark.zig").max_linear]u32 = undefined, // the last pass's drafts + optional copy tail
+     conf: [@import("hybrid_spark.zig").max_linear]f64 = undefined,
+     mtp_n: u32 = 0,
++    learner: ?*@import("learn.zig").State = null,
+     hybrid: @import("hybrid_spark.zig").State = .{},
+     n: u32 = 0, // drafts held (0: none this round)
+     start: u64 = 0, // the pending token's position when they were drafted
+@@ -115,6 +116,7 @@
+ 
+     pub fn drop(x: *Lanes, st: *St) void {
+         st.hybrid.deinit(x.gpa);
++        if (st.learner) |predictor| predictor.close(x.gpa);
+         st.shown.deinit(x.gpa);
+         st.first_bits.deinit(x.gpa);
+         x.gpa.destroy(st);
+@@ -229,6 +231,8 @@
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+         st.hybrid.admit(x.gpa, x.policy.depth.set.hybrid, s);
++        if (x.policy.depth.set.learn != 0)
++            st.learner = try @import("learn.zig").State.create(x.gpa, x.policy.depth.set.learn, s);
+         const ids = s.prompt();
+         x.target.admit(slot, s.max_new);
+         x.target.setSalt(slot, s.cache_salt);
+@@ -282,6 +286,8 @@
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+         st.hybrid.admit(x.gpa, x.policy.depth.set.hybrid, s);
++        if (x.policy.depth.set.learn != 0)
++            st.learner = try @import("learn.zig").State.create(x.gpa, x.policy.depth.set.learn, s);
+         x.target.admit(slot, s.max_new);
+         x.target.setSalt(slot, s.cache_salt);
+         if (s.prompt_logprobs != null) {
+@@ -435,6 +441,10 @@
+         }
+         if (x.spec != null) x.armSpec(windows, segs);
+         try x.target.window(segs, choices);
++        if (x.policy.depth.set.learn != 0) for (windows, segs, choices) |w, g, draws| {
++            const st = try x.get(w.stream);
++            if (st.learner) |predictor| predictor.stage(w, g.start, st.held[0..st.n], g.tokens[1..], draws);
++        };
+         for (windows, segs, choices) |w, g, draws| {
+             if (w.held != 0 or w.tokens.len == 0 or w.parents != null or w.masks.len != 0 or
+                 w.stream.force.items.len != 0 or w.stream.grammar != null) continue;
+@@ -519,7 +529,7 @@
+             const st = x.by_slot[ask.slot] orelse return error.UnknownStream;
+             try x.ingest(st, st.base, rows[0 .. ask.start - st.base]);
+         }
+-        try sp.run(x.pass, x.opts.siblings > 0);
++        try sp.run(x.pass, x.opts.siblings > 0 or x.policy.depth.set.learn >= 3);
+     }
+ 
+     const lanes_max_rows = 64;
+@@ -582,6 +592,7 @@
+         var n: usize = 0;
+         for (requests) |r| {
+             const st = try x.get(r.stream);
++            if (st.learner) |predictor| predictor.finish(r);
+             const carried = r.depth > 0 and !wide and @import("lane_copy_skip.zig").carries(x, r.stream);
+             x.copy_skips += @intFromBool(carried);
+             const asks_now = r.depth > 0 and !wide and !carried;
+@@ -620,32 +631,48 @@
+         const b = x.opts.shape.block;
+         const c = x.opts.shape.candidates;
+         const markov = if (x.opts.siblings > 0) x.pass.markov() else null;
++        const scorer = if (x.policy.depth.set.learn >= 3) x.pass.markov() else null;
++        const gather = markov != null or scorer != null;
+         const props = try a.alloc(iface.Proposal, n);
+         for (props, 0..) |*p, i| p.* = .{
+             .drafts = x.drafts[i * b ..][0..b],
+             .conf = x.conf[i * b ..][0..b],
+-            .cand = if (markov != null) x.cand[i * b * c ..][0 .. b * c] else null,
+-            .base = if (markov != null) x.base[i * b * c ..][0 .. b * c] else null,
++            .cand = if (gather) x.cand[i * b * c ..][0 .. b * c] else null,
++            .base = if (gather) x.base[i * b * c ..][0 .. b * c] else null,
+         };
+         const took = if (x.spec) |*sp| sp.take(asks[0..n], props) else false;
+         if (!took) try x.pass.propose(asks[0..n], props);
++        if (x.policy.depth.set.learn != 0) {
++            for (props, whose[0..n], req_s[0..n], depths[0..n], asks[0..n]) |p, st, stream, d, ask| {
++                if (st.learner) |predictor| {
++                    const count = @min(d, b);
++                    st.mtp_n = @intCast(predictor.propose(stream, ask.start, ask.anchor, p.drafts[0..count], p.conf[0..count]));
++                    if (scorer) |m| st.mtp_n = @intCast(try predictor.rerank(a, stream, p.drafts[0..count], p.conf[0..count], .{
++                        .ids = p.cand.?, .base = p.base.?, .m = m, .c = c, .params = ask.params,
++                    }));
++                }
++            }
++        }
+         // draft-end warm: the pending row and every drafted one, before the depth cuts them
+         if (x.target.vtable.warm != null) {
+             const ws = try a.alloc(iface.Warm, n);
+-            for (ws, props, asks[0..n]) |*w, p, ask| {
++            for (ws, props, asks[0..n], whose[0..n]) |*w, p, ask, st| {
+                 const ids = try a.alloc(u32, 1 + b);
+                 ids[0] = ask.anchor;
+                 @memcpy(ids[1..], p.drafts[0..b]);
+-                w.* = .{ .slot = ask.slot, .start = ask.start, .ids = ids };
++                const count = if (st.learner != null and st.learner.?.changed()) st.mtp_n else b;
++                w.* = .{ .slot = ask.slot, .start = ask.start, .ids = ids[0 .. 1 + count] };
+             }
+             x.target.warm(ws);
+         }
+         for (props, whose[0..n], req_s[0..n], depths[0..n], asks[0..n]) |p, st, stream, d, ask| {
+-            st.n = @min(d, b);
++            const raw_n = @min(d, b);
++            st.n = if (st.learner != null) st.mtp_n else raw_n;
+             st.mtp_n = st.n;
+             @memcpy(st.held[0..st.n], p.drafts[0..st.n]);
+             for (st.conf[0..st.n], p.conf[0..st.n]) |*q, f| q.* = f;
+-            st.conf_ema = dspark.updateConfEma(st.conf_ema, p.conf[0..st.n]);
++            if (st.learner) |predictor| predictor.adjust(st.conf[0..st.n]);
++            st.conf_ema = dspark.updateConfEma(st.conf_ema, p.conf[0..raw_n]);
+             st.hybrid.extend(x.policy.depth.set.hybrid, stream.context.items, ask.anchor, &st.held, &st.conf, &st.n, d, x.policy.depth.calForConst(if (stream.sampling) |sm| sm.temperature > 0.0 else false));
+             if (markov) |m| if (!st.hybrid.last_from_ctx) try @import("lanes_siblings.zig").siblings(x.opts, a, st, m, p, ask);
+         }
+diff --git a/zig/src/families/deepseek_v41/draft/learn.zig b/zig/src/families/deepseek_v41/draft/learn.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/learn.zig
+@@ -0,0 +1,325 @@
++//! Request-local target feedback for a flat DSpark proposal. No extra logits or verifier draws.
++//! Modes 1/2 use prior context labels. Modes 3/4 rank the pass candidates.
++//! Odd modes score only. Even modes apply at most one intervention.
++const std = @import("std");
++const lanes = @import("lanes");
++const Stream = lanes.Stream;
++const student = @import("student.zig");
++const max = 16;
++const span = 6;
++const banks = 5;
++const buckets = 128;
++const wildcard = std.math.maxInt(u32);
++const virtual = 1 << 24;
++const orders = [_]u8{ 1, 2, 4, 3, 6 };
++
++const Key = struct {
++    prefix: [span]u32,
++    draft: u32,
++
++    fn slot(k: Key) usize {
++        var hash = k.draft;
++        for (k.prefix) |x| hash = hash *% 16777619 ^ x;
++        return (hash ^ (hash >> 16)) % buckets;
++    }
++};
++
++/// Every key is compared exactly. A collision forgets a statistic, never aliases a token sequence.
++const Entry = struct {
++    tag: Key = undefined,
++    label: u32 = 0,
++    support: u8 = 0,
++    misses: u8 = 0,
++
++    fn matches(e: Entry, k: Key) bool {
++        return e.support != 0 and e.tag.draft == k.draft and std.mem.eql(u32, &e.tag.prefix, &k.prefix);
++    }
++    fn add(e: *Entry, k: Key, y: u32) void {
++        if (!e.matches(k)) {
++            e.* = .{ .tag = k, .label = y, .support = 1 };
++        } else if (e.label == y) {
++            e.support = @min(e.support + 1, 15);
++            e.misses -|= 1;
++        } else {
++            e.support -|= 2;
++            e.misses = @min(e.misses + 2, 15);
++            if (e.support == 0) {
++                e.label = y;
++                e.support = 1;
++            }
++        }
++    }
++};
++
++pub const Prefix = struct {
++    ids: [span]u32 = @splat(wildcard),
++    pub fn from(ctx: []const u32, anchor: u32) Prefix {
++        var z: Prefix = .{};
++        const n = @min(span - 1, ctx.len);
++        @memcpy(z.ids[span - 1 - n .. span - 1], ctx[ctx.len - n ..]);
++        z.ids[span - 1] = anchor;
++        return z;
++    }
++    pub fn shift(p: *Prefix, tok: u32) void {
++        std.mem.copyForwards(u32, p.ids[0 .. span - 1], p.ids[1..]);
++        p.ids[span - 1] = tok;
++    }
++    fn key(p: Prefix, bank: usize, draft: u32) ?Key {
++        const n = orders[bank];
++        const tail = p.ids[span - n ..];
++        for (tail) |t| if (t >= virtual) return null;
++        var k: Key = .{ .prefix = @splat(wildcard), .draft = if (bank >= 3) wildcard else draft };
++        @memcpy(k.prefix[span - n ..], tail);
++        return k;
++    }
++};
++const Selection = struct { j: usize, id: u32 };
++pub const Totals = struct {
++    asks: u64 = 0,
++    scored: u64 = 0,
++    alternatives: u64 = 0,
++    missed: u64 = 0,
++    covered: u64 = 0,
++    possible: u64 = 0,
++    kept: u64 = 0,
++    recovered: u64 = 0,
++    head: u64 = 0,
++    eligible: u64 = 0,
++    labels: u64 = 0,
++    bonus: u64 = 0,
++    offered: u64 = 0,
++    shown: u64 = 0,
++    reached: u64 = 0,
++    wins: u64 = 0,
++    losses: u64 = 0,
++    upside: u64 = 0,
++    lost: u64 = 0,
++};
++const Held = struct {
++    pos: u64,
++    prefix: Prefix,
++    size: usize,
++    raw: [max]u32,
++    change: ?Selection,
++    examples: [max]?student.Example = @splat(null),
++};
++const Verified = struct {
++    rows: usize,
++    size: usize,
++    labels: [max]u32,
++    approved: usize = 0,
++    kept: usize,
++};
++pub const State = struct {
++    active: bool,
++    rank: bool = false,
++    model: student.Model = .{},
++    table: [banks][buckets]Entry = @splat(@splat(.{})),
++    held: ?Held = null,
++    verify: ?Verified = null,
++    stats: Totals = .{},
++
++    pub fn create(gpa: std.mem.Allocator, mode: u32, s: *const Stream) !?*State {
++        if (mode == 0 or s.grammar != null or s.images.len != 0 or s.audios.len != 0) return null;
++        const state = try gpa.create(State);
++        state.* = .{ .active = mode == 2 or mode == 4, .rank = mode >= 3 };
++        return state;
++    }
++    pub fn changed(s: *const State) bool {
++        return s.active and s.held != null and s.held.?.change != null;
++    }
++    pub fn close(s: *State, gpa: std.mem.Allocator) void {
++        if (!@import("builtin").is_test) {
++            const z = s.stats;
++            std.log.scoped(.dsv41).info("draft_learn live={} ranker={} missed={d} covered={d} possible={d} kept={d} scored={d} alternatives={d} recovered={d} asks={d} head={d} eligible={d} labels={d} bonus={d} offered={d} shown={d} reached={d} wins={d} losses={d} upside={d} lost={d}", .{
++                s.active, s.rank, z.missed, z.covered, z.possible, z.kept, z.scored, z.alternatives, z.recovered, z.asks, z.head, z.eligible, z.labels, z.bonus, z.offered, z.shown, z.reached, z.wins, z.losses, z.upside, z.lost,
++            });
++        }
++        gpa.destroy(s);
++    }
++    pub fn teach(s: *State, prefix: Prefix, raw: u32, label: u32) void {
++        if (raw >= virtual or label >= virtual) return;
++        for (0..banks) |b| {
++            const k = prefix.key(b, raw) orelse continue;
++            s.table[b][k.slot()].add(k, label);
++        }
++        s.stats.labels += 1;
++    }
++    /// Require repeated evidence for short or proposal-independent keys.
++    fn predict(s: *const State, prefix: Prefix, raw: u32, conf: f32, stops: []const u32) ?u32 {
++        if (!std.math.isFinite(conf) or conf < 0 or conf > 0.84 or raw >= virtual or std.mem.findScalar(u32, stops, raw) != null) return null;
++        var choice: ?u32 = null;
++        const floor = [_]u8{ 4, 2, if (conf <= 0.48) @as(u8, 1) else @as(u8, 2), 3, 2 };
++        for (0..banks) |b| {
++            const k = prefix.key(b, raw) orelse continue;
++            const e = &s.table[b][k.slot()];
++            if (!e.matches(k) or e.support < floor[b] + e.misses) continue;
++            if (e.label == raw or std.mem.findScalar(u32, stops, e.label) != null) return null;
++            if (choice) |v| if (v != e.label) return null;
++            choice = e.label;
++        }
++        return choice;
++    }
++    fn clean(stream: *const Stream) bool {
++        return stream.grammar == null and stream.images.len == 0 and stream.audios.len == 0 and
++            !stream.finished and stream.force.items.len == 0;
++    }
++    /// Input pos names the pending ID. The first call may precede appending that ID.
++    pub fn propose(s: *State, stream: *const Stream, pos: u64, anchor: u32, ids: []u32, conf: []const f32) usize {
++        s.held = null;
++        s.verify = null;
++        s.stats.asks += 1;
++        const ctx = stream.context.items;
++        if (!clean(stream) or stream.budgetWithin(ids.len + 1) or ids.len == 0 or ids.len > max or ids.len != conf.len or
++            pos > ctx.len or pos < stream.prompt_len or ctx.len - pos > 1 or (ctx.len > pos and ctx[@intCast(pos)] != anchor) or
++            anchor >= virtual or std.mem.findScalar(u32, stream.eos, anchor) != null) return ids.len;
++        const prefix = Prefix.from(ctx[0..@intCast(pos)], anchor);
++        var h = Held{ .pos = pos, .prefix = prefix, .size = ids.len, .raw = undefined, .change = null };
++        @memcpy(h.raw[0..ids.len], ids);
++        if (s.rank) {
++            s.held = h;
++            return ids.len;
++        }
++        var p = prefix;
++        for (ids, conf, 0..) |token, q, j| {
++            if (token >= virtual or std.mem.findScalar(u32, stream.eos, token) != null) break;
++            if (s.predict(p, token, q, stream.eos)) |other| {
++                h.change = .{ .j = j, .id = other };
++                s.stats.offered += 1;
++                break;
++            }
++            p.shift(token);
++        }
++        s.held = h;
++        if (s.active) if (h.change) |c| {
++            ids[c.j] = c.id;
++            return c.j + 1;
++        };
++        return ids.len;
++    }
++    pub fn rerank(s: *State, a: std.mem.Allocator, stream: *const Stream, ids: []u32, conf: []const f32, v: student.Inputs) !usize {
++        const h = if (s.held) |*held| held else return ids.len;
++        var prev = h.prefix.ids[span - 1];
++        if (!s.rank or h.size != ids.len or conf.len != ids.len or !v.valid(ids.len, prev) or
++            !std.mem.eql(u32, h.raw[0..h.size], ids) or v.params.pos0 != h.pos + 1) return ids.len;
++        for (ids, conf, 0..) |raw, q, j| {
++            if (raw >= virtual or !std.math.isFinite(q) or q < 0 or q > 1 or std.mem.findScalar(u32, stream.eos, raw) != null) break;
++            if (q <= 0.84) {
++                const example = (try v.example(a, j, prev, raw, stream.sampling)) orelse break;
++                h.examples[j] = example;
++                s.stats.scored += 1;
++                if (h.change == null) if (s.model.choice(example, raw, stream.eos)) |proposed| {
++                    h.change = .{ .j = j, .id = proposed };
++                    s.stats.offered += 1;
++                    if (!s.active) {
++                        prev = raw;
++                        continue;
++                    }
++                    ids[j] = proposed;
++                    const size = try v.rebuild(a, ids, j, stream.eos);
++                    s.stats.recovered += size - j - 1;
++                    return size;
++                };
++            }
++            prev = raw;
++        }
++        return ids.len;
++    }
++    pub fn adjust(s: *const State, values: []f64) void {
++        if (!s.rank or !s.changed()) return;
++        const h = s.held.?;
++        const j = h.change.?.j;
++        // The original confidence head used another previous token at
++        // j+1. Discount the rebuilt suffix, leave the raw EMA unchanged.
++        if (j + 1 < values.len) for (values[j + 1 ..]) |*p| {
++            p.* = @min(p.*, 0.50);
++        };
++    }
++    /// Hold on-prefix target choices until both policy provenance and post-cut tokens are available.
++    pub fn stage(s: *State, w: lanes.backend.Window, start: u64, shown: []const u32, actual: []const u32, draws: []const u32) void {
++        s.verify = null;
++        const h = s.held orelse return;
++        if (!clean(w.stream) or w.parents != null or w.masks.len != 0 or w.stream.budgetWithin(w.rows()) or
++            w.pending != h.prefix.ids[span - 1] or start != h.pos or w.rows() != actual.len + 1 or draws.len != w.rows() or
++            w.positions.len != w.rows() or actual.len > shown.len or !std.mem.eql(u32, actual, shown[0..actual.len])) return;
++        for (w.positions, 0..) |pos, j| if (pos != start + j + 1) return;
++        const k = if (s.active and h.change != null) h.change.?.j + 1 else h.size;
++        const m = @min(k, draws.len);
++        if (m == 0) return;
++        var kept: usize = 1;
++        while (kept < draws.len and actual[kept - 1] == draws[kept - 1]) kept += 1;
++        var v = Verified{ .rows = draws.len, .size = m, .labels = undefined, .kept = kept };
++        @memcpy(v.labels[0..m], draws[0..m]);
++        s.verify = v;
++    }
++    pub fn certify(s: *State, c: anytype, shown_set: bool, nodes: []const u32) void {
++        if (c.drafted) s.stats.head += 1;
++        const v = if (s.verify) |*vv| vv else return;
++        v.approved = 0;
++        if (!c.drafted or c.parents != null or !shown_set or c.rows != v.rows or nodes.len + 1 != c.rows or
++            c.path.len != v.kept or c.path.len > v.rows) return;
++        for (nodes, 0..) |n, i| if (n != i) return;
++        for (c.path, 0..) |n, i| if (n != i) return;
++        v.approved = c.path.len;
++    }
++    pub fn finish(s: *State, r: lanes.backend.DraftRequest) void {
++        defer {
++            s.held = null;
++            s.verify = null;
++        }
++        const h = s.held orelse return;
++        const v = s.verify orelse return;
++        const path = r.rows orelse return;
++        const ctx = r.stream.context.items;
++        if (!clean(r.stream) or path.len == 0 or path.len != v.approved or r.start != h.pos or r.first != null or
++            path.len != r.follow.len or h.pos >= ctx.len or ctx.len - h.pos != 1 + path.len or r.position != ctx.len or
++            ctx[@intCast(h.pos)] != h.prefix.ids[span - 1] or
++            !std.mem.eql(u32, ctx[@as(usize, @intCast(h.pos)) + 1 ..], r.follow)) return;
++        for (path, 0..) |row, j| if (row != j) return;
++        const p = Prefix.from(ctx[0..@intCast(h.pos)], ctx[@intCast(h.pos)]);
++        if (!std.mem.eql(u32, &p.ids, &h.prefix.ids)) return;
++        const n = @min(path.len, v.size);
++        if (!std.mem.eql(u32, r.follow[0..n], v.labels[0..n])) return;
++        s.stats.eligible += 1;
++        s.stats.kept += path.len;
++        if (h.change) |c| {
++            if (c.j + 1 < v.rows) {
++                s.stats.shown += 1;
++                if (c.j < n) {
++                    s.stats.reached += 1;
++                    if (c.id == r.follow[c.j]) {
++                        s.stats.wins += 1;
++                        s.stats.upside += v.rows - 1 - c.j;
++                    } else if (h.raw[c.j] == r.follow[c.j]) {
++                        s.stats.losses += 1;
++                        if (!s.active) s.stats.lost += path.len - 1 - c.j;
++                    }
++                }
++            }
++        }
++        var prefix = h.prefix;
++        for (0..n) |j| {
++            if (j + 1 == v.rows) s.stats.bonus += 1;
++            // Count only the first on-prefix wrong, actually exposed
++            // proposal. The bonus is a label, never a failed proposal.
++            if (h.raw[j] != v.labels[j] and j + 1 < v.rows) {
++                s.stats.missed += 1;
++                if (h.examples[j]) |e| if (std.mem.findScalar(u32, &e.alternatives, v.labels[j]) != null and
++                    std.mem.findScalar(u32, r.stream.eos, v.labels[j]) == null)
++                {
++                    s.stats.covered += 1;
++                    s.stats.possible += v.rows - 1 - j;
++                };
++            }
++            if (s.rank) {
++                if (h.examples[j]) |e| {
++                    s.model.observe(e, v.labels[j], h.raw[j]);
++                    s.stats.alternatives += 1;
++                }
++                s.stats.labels += 1;
++            } else s.teach(prefix, h.raw[j], v.labels[j]);
++            if (h.raw[j] != v.labels[j]) break;
++            prefix.shift(h.raw[j]);
++        }
++    }
++};
+diff --git a/zig/src/families/deepseek_v41/draft/policy.zig b/zig/src/families/deepseek_v41/draft/policy.zig
+--- a/zig/src/families/deepseek_v41/draft/policy.zig
++++ b/zig/src/families/deepseek_v41/draft/policy.zig
+@@ -171,6 +171,7 @@
+         const p = self(ptr);
+         const st = p.owner.state(c.stream) orelse return;
+         defer st.shown_set = false;
++        if (st.learner) |predictor| predictor.certify(c, st.shown_set, st.shown.items);
+         acclog.commit(st.slot, c.rows, c.path.len, c.drafted, c.stream.finished, c.stream.emitted().len, c.stream.max_new);
+         if (!st.shown_set or !c.drafted) {
+             try p.depth.record(st.slot, c.rows, c.path.len, null);
+diff --git a/zig/src/families/deepseek_v41/draft/student.zig b/zig/src/families/deepseek_v41/draft/student.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/student.zig
+@@ -0,0 +1,135 @@
++//! The teacher is an already committed on-prefix target ID. Disagreements
++//! train a small policy for this stream, including on unseen token IDs.
++//! The existing candidate gather and Markov matrices stay unchanged.
++const std = @import("std");
++const ds = @import("dspark.zig");
++const A = std.mem.Allocator;
++
++const none = std.math.maxInt(u32);
++const width = 1024;
++const weights = [_]f32{ 0, 0.5, 1, 1.5 };
++const count = weights.len + 1;
++const Evidence = struct {
++    better: u8 = 0,
++    worse: u8 = 0,
++
++    fn observe(e: *Evidence, y: u32, proposal: u32, alternate: u32) void {
++        if (alternate == none or proposal == alternate) return;
++        if (alternate == y) e.better += 1 else if (proposal == y) e.worse += 1 else return;
++        if (e.better + e.worse >= 32) {
++            e.better /= 2;
++            e.worse = (e.worse + 1) / 2;
++        }
++    }
++    fn strength(e: Evidence) u32 {
++        if (e.better < 3) return 0;
++        return e.better -| (2 * @as(u32, e.worse) + 1);
++    }
++};
++
++pub const Example = struct {
++    alternatives: [count]u32 = @splat(none),
++    bucket: usize = 0,
++};
++
++pub const Model = struct {
++    // A near tie at the base head and a complete reversal by the
++    // Markov term represent different decisions. Keep two histories.
++    bins: [2][count]Evidence = @splat(@splat(.{})),
++    pub fn observe(m: *Model, e: Example, y: u32, raw: u32) void {
++        for (&m.bins[e.bucket], e.alternatives) |*bin, alt| bin.observe(y, raw, alt);
++    }
++
++    pub fn choice(m: *const Model, e: Example, raw: u32, stops: []const u32) ?u32 {
++        var high: u32 = 0;
++        var candidate: ?u32 = null;
++        var conflict = false;
++        for (m.bins[e.bucket], e.alternatives) |bin, alt| {
++            const score = bin.strength();
++            if (alt == none or score == 0 or score < high or alt >= 1 << 24 or std.mem.findScalar(u32, stops, alt) != null) continue;
++            if (score == high) {
++                if (candidate != alt) conflict = true;
++                continue;
++            }
++            conflict = false;
++            high = score;
++            candidate = alt;
++        }
++        if (conflict or candidate == raw) return null;
++        return candidate;
++    }
++};
++
++/// Source buffers are pass-local. Check bounds before Markov's vector gather.
++pub const Inputs = struct {
++    ids: []const i32,
++    base: []const f32,
++    c: usize,
++    m: ds.Markov,
++    params: ds.Params,
++
++    pub fn valid(v: Inputs, n: usize, prev: u32) bool {
++        if (v.c == 0 or v.c > width or n == 0 or n > 16 or v.m.rank == 0 or v.m.rank > 1024 or
++            v.ids.len < n * v.c or v.base.len < n * v.c or v.params.pos0 > std.math.maxInt(u64) - n) return false;
++        const cap = @min(v.m.w1.len, v.m.w2.len) / v.m.rank;
++        if (prev >= cap) return false;
++        for (0..n) |j| {
++            var any = false;
++            for (v.ids[j * v.c ..][0..v.c], v.base[j * v.c ..][0..v.c]) |id, b| {
++                if (id < 0) continue;
++                if (id >= 1 << 24 or @as(usize, @intCast(id)) >= cap or !std.math.isFinite(b)) return false;
++                any = true;
++            }
++            if (!any) return false;
++        }
++        return true;
++    }
++
++    pub fn example(v: Inputs, a: A, j: usize, prev: u32, raw: u32, temperature: ?@import("lanes").Sampling) !?Example {
++        const row = v.ids[j * v.c ..][0..v.c];
++        const base = v.base[j * v.c ..][0..v.c];
++        if (prev >= v.m.w1.len / v.m.rank or raw >= 1 << 24) return null;
++        const ix = std.mem.findScalar(i32, row, @intCast(raw)) orelse return null;
++        var logits: [width]f32 = undefined;
++        const z = logits[0..v.c];
++        ds.markovZ(v.m, row, base, prev, z);
++        const best = ds.greedy(row, base) orelse return null;
++        const k = std.mem.findScalar(i32, row, @intCast(best)) orelse return null;
++        var result = Example{ .bucket = @intFromBool(base[k] - base[ix] > 2) };
++        var work: [width]f32 = undefined;
++        for (weights, 0..) |weight, index| {
++            for (row, base, z, work[0..v.c]) |id, b, x, *o| {
++                if (id < 0) {
++                    o.* = -std.math.inf(f32);
++                    continue;
++                }
++                o.* = if (weight == 1) x else b + (x - b) * weight;
++                if (!std.math.isFinite(o.*)) return null;
++            }
++            result.alternatives[index] = ds.greedy(row, work[0..v.c]) orelse return null;
++        }
++        // This is the keyed proposal picker at the request temperature.
++        // It has no mutable RNG or target-side draw.
++        if (temperature) |smp| if (smp.temperature > 0 and v.params.sampled) {
++            result.alternatives[weights.len] = (try ds.pick(a, row, z, v.params.pos0 + j, smp)) orelse none;
++        };
++        return result;
++    }
++
++    /// Discard the stale suffix. Rebuild it from the selected predecessor
++    /// using the existing draft rule, absolute position and candidate list.
++    pub fn rebuild(v: Inputs, a: A, ids: []u32, j: usize, stops: []const u32) !usize {
++        var z: [width]f32 = undefined;
++        for (j + 1..ids.len) |k| {
++            const prev = ids[k - 1];
++            if (prev >= v.m.w1.len / v.m.rank or std.mem.findScalar(u32, stops, prev) != null) return k;
++            const row = v.ids[k * v.c ..][0..v.c];
++            ds.markovZ(v.m, row, v.base[k * v.c ..][0..v.c], prev, z[0..v.c]);
++            for (row, z[0..v.c]) |id, x| if (id >= 0 and !std.math.isFinite(x)) return k;
++            const tok = (try ds.pick(a, row, z[0..v.c], v.params.pos0 + k, v.params.sampling())) orelse return k;
++            if (std.mem.findScalar(u32, stops, tok) != null) return k;
++            ids[k] = tok;
++        }
++        return ids.len;
++    }
++};
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -134,6 +134,7 @@
+             .{ .name = "TF_DSV41_SAMPLED_CAL", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_DRAFT_TEMP_SCALE", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a finite draft temperature scale of at least 0 (1 = unchanged, 0 = greedy draft)" },
+             .{ .name = "TF_DSV41_DRAFT_TEMP_ADAPT", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
++            .{ .name = "TF_DSV41_DRAFT_LEARN", .scope = .dsv41, .kind = .u32, .max = 4, .trim = " \t", .forms = "0 off, 1/2 observe/apply context, 3/4 observe/apply candidate ranking" },
+             .{ .name = "TF_DSV41_PLAIN_CONF_MAX", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a finite confidence threshold 0..1 for adaptive plain_streams (1 = unconditional)" },
+             .{ .name = "TF_DSV41_HYBRID_SPARK", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .blank_default = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_HYBRID_MAX_ROWS", .scope = .dsv41, .kind = .size, .min = 16, .max = 64, .trim = " \t\r\n", .blank_default = false, .forms = "a whole count 16..64 (default 32 when enabled, 16 when off)" },

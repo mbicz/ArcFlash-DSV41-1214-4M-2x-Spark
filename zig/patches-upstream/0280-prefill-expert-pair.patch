@@ -1,0 +1,695 @@
+diff --git a/zig/src/families/deepseek_v41/expert_pair.zig b/zig/src/families/deepseek_v41/expert_pair.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/expert_pair.zig
+@@ -0,0 +1,317 @@
++//! Two existing encoder chunks, one routed-expert plan per layer.
++//! Attention, indexing, the shared expert, exchanges, mHC and stash keep
++//! their original shapes. Only the dynamic x3gm calls see twice as many picks.
++const std = @import("std");
++const block = @import("block.zig");
++const bp = @import("block_prefill.zig");
++const calls = @import("block_calls.zig");
++const buffers = @import("buffers.zig");
++const scratch = @import("prefill_scratch.zig");
++const Config = @import("config.zig").Config;
++const Call = calls.Call;
++const Arg = calls.Arg;
++const A = std.mem.Allocator;
++const eq = struct {
++    fn same(x: []const u8, y: []const u8) bool {
++        return std.mem.eql(u8, x, y);
++    }
++}.same;
++const prefix = "s.paired.";
++const pool = "s.joint.";
++const rot = "tf_dsv41_x3gm_v1.rot_quant_fp8";
++const combine = "tf_dsv41_x3gm_v1.combine_add_bf16";
++const order = [_][]const u8{ "glue.gm_picks", rot, "glue.gm_ticket", "glue.gm_plan", "tf_dsv41_x3gm_v1.gateup_fp8_v2", "tf_dsv41_x3gm_v1.down_fp8_v2" };
++
++pub fn mode() !u32 {
++    return @import("sys").environment.read(u32, "TF_DSV41_PF_EXPERT_PAIR", 0);
++}
++
++pub fn enabled(o: block.Options) bool {
++    const p = o.pool orelse return false;
++    return o.world == 2 and o.rank < 2 and !p.split and !o.trace and !o.front_stage and !o.pf_tbo and
++        o.pf_overlap == 0 and !o.pf_overlap_site and o.format == .exl3 and o.gm_v2 == .one and
++        o.gm_fp8 and o.gm_fp8_v2 and o.pf_expert_topp == 0 and o.pf_dense_fp8 and
++        o.mhc_pf_split and o.mhc_pf_fused and o.pf_router_own and o.attn_pf_cuda and
++        o.cqsp.stage == .ab and o.cqsp.start == 0;
++}
++
++/// Place complete K4 alias groups first. All members of a group are
++/// included, even entries that do not appear in this particular chunk.
++pub fn lends(role: []const u8) bool {
++    for (scratch.members ++ [_][]const u8{
++        "w.k4~recv.moe", "L.k4~engram.rows", "L.k4~engram.kv", "L.k4~engram.recv",
++        "s.k4~ex.xd8",   "s.k4~ex.xsd",
++    }) |v| if (eq(role, v)) return true;
++    return false;
++}
++
++fn privateB(role: []const u8) bool {
++    // A second coalesced window keeps different hidden state and
++    // selection history. The per-layer projection is deliberately
++    // shared. B consumes A's carry before writing the next projection.
++    if (std.mem.startsWith(u8, role, "w.")) return !std.mem.startsWith(u8, role, "w.L") and !eq(role, "w.recv.moe");
++    return eq(role, "L.moe16") or eq(role, "L.mhc.swap") or eq(role, "L.gm.wts");
++}
++fn joint(role: []const u8) bool {
++    return eq(role, "s.ex.z") or eq(role, "s.ex.xd8") or eq(role, "s.ex.xsd");
++}
++
++fn convert(a: A, x: Arg, second: bool, wide: bool, offset: i64) !Arg {
++    switch (x) {
++        .t, .opaque_table => |t| {
++            if (t.role != .buf) return x;
++            const role = t.role.buf;
++            var u = t;
++            if (eq(role, "L.gm.pick")) {
++                u.role = .{ .buf = prefix ++ "pick" };
++                if (second) u.offset += offset;
++            } else if (wide and joint(role)) {
++                u.role = .{ .buf = try std.mem.concat(a, u8, &.{ pool, role }) };
++            } else if ((wide and std.mem.startsWith(u8, role, "L.gm.g0.")) or (second and privateB(role))) {
++                u.role = .{ .buf = try std.mem.concat(a, u8, &.{ prefix, role }) };
++            } else return x;
++            return if (x == .t) .{ .t = u } else .{ .opaque_table = u };
++        },
++        .list => |l| {
++            const v = try a.alloc(Arg, l.len);
++            for (l, v) |y, *z| z.* = try convert(a, y, second, wide, offset);
++            return .{ .list = v };
++        },
++        else => return x,
++    }
++}
++fn mapped(a: A, c: Call, second: bool, wide: bool, offset: i64) !Call {
++    var d = c;
++    const args = try a.dupe(calls.Named, c.args);
++    for (args) |*x| x.arg = try convert(a, x.arg, second, wide, offset);
++    d.args = args;
++    return d;
++}
++
++fn slice(a: A, c: Call, w: Call, second: bool, k: usize, count: usize) !Call {
++    // Keep the original per-chunk operands, including the shape and
++    // stride of the result. Redirect only the affected rows.
++    const args = try a.dupe(calls.Named, c.args);
++    for (k..k + count) |i| {
++        if (i >= args.len or i >= w.args.len or args[i].arg != .t or w.args[i].arg != .t) return error.Unsupported;
++        const orig = args[i].arg.t;
++        const v = w.args[i].arg.t;
++        if (orig.role != .buf or !eq(orig.role.buf, "s.ex.z") or v.role != .buf or !eq(v.role.buf, pool ++ "s.ex.z") or
++            v.dt != orig.dt or v.shape.len != orig.shape.len or v.shape.len == 0 or v.shape[0] != orig.shape[0] * 2 or
++            !std.mem.eql(i64, v.shape[1..], orig.shape[1..]) or !std.mem.eql(i64, v.stride, orig.stride)) return error.Unsupported;
++        var u = orig;
++        u.role = v.role;
++        u.offset = v.offset;
++        if (second) u.offset += orig.shape[0] * orig.stride[0] * @as(i64, @intCast(buffers.dtSize(orig.dt)));
++        if (@mod(u.offset, 16) != 0 or buffers.extent(u) > buffers.extent(v)) return error.Unsupported;
++        args[i].arg = .{ .t = u };
++    }
++    var d = c;
++    d.args = args;
++    return d;
++}
++
++const Layer = struct {
++    head: []const Call, // includes gather and pick
++    quant: Call,
++    rest: []const Call, // shared expert, combine, swap
++    sum: Call,
++    fn split(cs: []const Call, n: i64) !Layer {
++        var loc: ?usize = null;
++        var sum: ?usize = null;
++        for (cs, 0..) |c, i| {
++            if (eq(c.name, order[0])) {
++                if (loc != null) return error.Unsupported;
++                loc = i;
++            }
++            if (eq(c.name, combine)) {
++                if (sum != null) return error.Unsupported;
++                sum = i;
++            }
++        }
++        const at = loc orelse return error.Unsupported;
++        const last = sum orelse return error.Unsupported;
++        if (at + order.len > last or cs[at].args.len != 4 or cs[at + 1].args.len != 12 or cs[last].args.len != 7) return error.Unsupported;
++        for (order, cs[at..][0..order.len]) |name, c| if (!eq(name, c.name) or c.triton) return error.Unsupported;
++        const plan = cs[at + 3].args;
++        if (plan.len != 10 or plan[6].arg.i != 0 or plan[7].arg.b or plan[8].arg.i != 128 or plan[9].arg.i != 384) return error.Unsupported;
++        const q = cs[at + 1].args;
++        if (q[9].arg.i != 5120 or q[10].arg.i != 6 or q[11].arg.i != n * 6) return error.Unsupported;
++        return .{ .head = cs[0 .. at + 1], .quant = cs[at + 1], .rest = cs[at + order.len ..], .sum = cs[last] };
++    }
++};
++const Builder = struct {
++    a: A,
++    cfg: *const Config,
++    w: *const block.Widths,
++    o: block.Options,
++    n: i64,
++    out: std.ArrayList(Call) = .empty,
++    fn select(b: *Builder, second: bool) !void {
++        try b.out.append(b.a, .{ .triton = false, .glue = true, .name = if (second) "glue.pair_b" else "glue.pair_a", .args = &.{} });
++    }
++    fn push(b: *Builder, cs: []const Call, second: bool) !void {
++        for (cs) |c| try b.out.append(b.a, try mapped(b.a, c, second, false, b.n * 6 * 4));
++    }
++    fn carry(b: *Builder, L: u32) !void {
++        if (!b.cfg.isKvSource(L) or b.cfg.compressRatio(L) != 2) return;
++        const row: i64 = 2 * @as(i64, b.cfg.head_dim);
++        const a = b.a;
++        const src: Arg = .{ .t = .{ .role = .{ .buf = try std.fmt.allocPrint(a, "w.L{d}.proj", .{L}) }, .dt = .f32, .shape = try a.dupe(i64, &.{ 1, row }), .stride = try a.dupe(i64, &.{ row, 1 }), .offset = (b.n - 1) * row * 4 } };
++        const dst: Arg = .{ .t = .{ .role = .{ .buf = try std.fmt.allocPrint(a, "s.L{d}.carry", .{L}) }, .dt = .f32, .shape = try a.dupe(i64, &.{ 1, row }), .stride = try a.dupe(i64, &.{ row, 1 }) } };
++        const args = try a.alloc(calls.Named, 2);
++        args[0] = .{ .arg = src };
++        args[1] = .{ .arg = dst };
++        try b.out.append(b.a, .{ .triton = false, .glue = true, .name = "glue.copy_rows", .args = args });
++    }
++    fn layer(b: *Builder, L: u32, ca: []const Call, cb: []const Call) !void {
++        const ar = try Layer.split(ca, b.n);
++        const br = try Layer.split(cb, b.n);
++        // Ask the existing emitter for the exact ragged table shapes,
++        // width dispatch, scales and ticket offsets. Discard its dense
++        // path. No doubled Triton, attention or communication launch.
++        var e: block.Emitter = .{ .a = b.a, .cfg = b.cfg, .w = b.w, .o = b.o, .n = 2 * b.n, .start = 0, .begin = .none };
++        var s: bp.Seg = .{ .e = &e, .staged = true, .ring = 0, .routed = true, .part = .encoder };
++        try @import("block_prefill_moe.zig").moeBlock(&s, L);
++        const gm = try Layer.split(e.out.items, 2 * b.n);
++        if (gm.head.len != 1) return error.Unsupported;
++        const q = try mapped(b.a, gm.quant, false, true, 0);
++        const y = try mapped(b.a, gm.sum, false, true, 0);
++        try b.select(false);
++        try b.push(ar.head, false);
++        try b.carry(L);
++        try b.select(true);
++        try b.push(br.head, true);
++        try b.select(false);
++        for ([_]Layer{ ar, br }, 0..) |v, i| {
++            const c = try mapped(b.a, v.quant, i == 1, false, b.n * 6 * 4);
++            try b.out.append(b.a, try slice(b.a, c, q, i == 1, 5, 4));
++        }
++        for (e.out.items[2..order.len]) |c| try b.out.append(b.a, try mapped(b.a, c, false, true, 0));
++        for ([_]Layer{ ar, br }, 0..) |v, i| {
++            if (i == 1) try b.select(true);
++            for (v.rest) |raw| {
++                const c = try mapped(b.a, raw, i == 1, false, 0);
++                try b.out.append(b.a, if (eq(c.name, combine)) try slice(b.a, c, y, i == 1, 0, 1) else c);
++            }
++        }
++    }
++};
++fn take(cs: *[]const Call) ![]const Call {
++    if (cs.len == 0) return error.Unsupported;
++    var end: usize = 1;
++    while (end < cs.len and cs.*[end].begin == .none) end += 1;
++    const group = cs.*[0..end];
++    cs.* = cs.*[end..];
++    return group;
++}
++
++pub fn emit(a: A, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64) ![]Call {
++    if (!enabled(o) or !o.pf4k or (n != 16256 and n != 8064) or n != o.prefill_rows or start < 0 or @mod(start, 16) != 0 or
++        start + 2 * n > o.limit or layers.len != 21 or o.image_rows != 0 or cfg.hidden != 5120) return error.Unsupported;
++    for (layers, 0..) |L, i| if (L != i) return error.Unsupported;
++    var pa: []const Call = try bp.emitReplay(a, cfg, w, o, layers, n, start, .encoder);
++    var pb: []const Call = try bp.emitReplay(a, cfg, w, o, layers, n, start + n, .encoder);
++    for ([_][]const Call{ pa, pb }) |cs| for (cs) |c| {
++        if (c.side or c.fork or c.join or c.defer_side or c.defer_join or c.wait != 0 or c.mark != 0) return error.Unsupported;
++    };
++    var b: Builder = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n };
++    for (layers[0..20]) |L| try b.layer(L, try take(&pa), try take(&pb));
++    // Finish A before B at the decoder boundary. Its final compressor
++    // is not a ratio-2 carry producer in this model.
++    if (pa.len == 0 or pb.len == 0 or !eq(pa[pa.len - 1].name, "glue.ced_stash") or !eq(pb[pb.len - 1].name, "glue.ced_stash")) return error.Unsupported;
++    for ([_][]const Call{ pa, pb }) |cs| for (cs, 0..) |c, i| if ((i > 0 and c.begin != .none) or eq(c.name, order[0])) return error.Unsupported;
++    try b.select(false);
++    try b.push(pa, false);
++    try b.carry(layers[20]);
++    try b.select(true);
++    try b.push(pb, true);
++    return b.out.items;
++}
++
++/// Keep the launches on one stream, with all K4 loans strictly between
++/// the second attention and the next layer. Validate emitted names and
++/// nested arguments after K4 ownership, not just feature flags.
++fn check(x: Arg, live: bool) !void {
++    switch (x) {
++        .list => |l| for (l) |y| try check(y, live),
++        .t, .opaque_table => |t| if (t.role == .buf) {
++            if (live and lends(t.role.buf)) return error.PairOverlap;
++            if (!live and std.mem.startsWith(u8, t.role.buf, pool)) return error.PairOutside;
++        },
++        else => {},
++    }
++}
++pub const Layout = struct {
++    extra: u64 = 0,
++    borrowed: u64 = 0,
++    spans: std.ArrayList(Span) = .empty,
++    pub const Span = struct { key: []const u8, loan: bool, at: u64, size: u64 };
++    pub fn inspect(a: A, cs: []const Call) !Layout {
++        var p: buffers.Plan = .{ .a = a };
++        var nr: u32 = 0;
++        var ny: u32 = 0;
++        var groups: u32 = 0;
++        for (cs) |c| {
++            if (c.side or c.fork or c.join or c.defer_side or c.defer_join or c.wait != 0 or c.mark != 0 or std.mem.startsWith(u8, c.name, "tf_dsv41_l2p")) return error.PairAsync;
++            if (eq(c.name, rot)) {
++                if (nr >= 2 or ny != 0) return error.BadPair;
++                nr += 1;
++            }
++            const live = nr != 0;
++            if (live and c.begin != .none) return error.BadPair;
++            for (c.args) |x| try check(x.arg, live);
++            if (eq(c.name, combine)) {
++                if (nr != 2) return error.BadPair;
++                ny += 1;
++                if (ny == 2) {
++                    nr = 0;
++                    ny = 0;
++                    groups += 1;
++                }
++            }
++        }
++        if (groups != 20 or nr != 0) return error.BadPair;
++        try p.add(cs);
++        var layout: Layout = .{};
++        for (p.sizes.keys(), p.sizes.values()) |k, n| {
++            const loan = std.mem.startsWith(u8, k, pool);
++            if (!loan and !std.mem.startsWith(u8, k, prefix)) continue;
++            const cursor = if (loan) &layout.borrowed else &layout.extra;
++            try layout.spans.append(a, .{ .key = k, .loan = loan, .at = cursor.*, .size = n });
++            cursor.* += std.mem.alignForward(u64, n, 256);
++        }
++        if (layout.extra == 0 or layout.borrowed == 0) return error.BadPair;
++        return layout;
++    }
++    pub fn bind(l: *const Layout, r: anytype, base: u64, aux: u64) !void {
++        for (l.spans.items) |s| if (r.addressOf(s.key) != null) return error.PairBound;
++        errdefer l.forget(r);
++        for (l.spans.items) |s| try r.external(s.key, (if (s.loan) base else aux) + s.at);
++    }
++    pub fn forget(l: *const Layout, r: anytype) void {
++        for (l.spans.items) |s| r.forget(s.key);
++    }
++};
++
++/// Unknown memory is a negative vote. Retain space for the existing
++/// transient exchange buffers and a lazy top-k allocation.
++pub fn fits(avail: ?f64, floor: f64, bytes: u64) bool {
++    const free = avail orelse return false;
++    return std.math.isFinite(free) and floor >= 0 and free - @as(f64, @floatFromInt(bytes)) / (1 << 30) >= floor;
++}
++
++/// In opt-in mode pack just the eligible K4 buffers together before
++/// the ordinary roles. All sizes and alias relationships remain intact.
++pub fn pack(r: anytype, p: *const buffers.Plan, layout: *scratch.Layout, base: u64) !u64 {
++    var capacity: u64 = 0;
++    for ([_]bool{ true, false }) |eligible| {
++        for (p.sizes.keys(), p.sizes.values()) |k, v| {
++            if (std.mem.indexOf(u8, k, "k4~") == null or lends(k) != eligible) continue;
++            try r.external(k, base + layout.next(k, v));
++        }
++        if (eligible) capacity = layout.at;
++    }
++    if (layout.at != layout.bytes or layout.engram_reuse != .off) return error.BadPair;
++    return capacity;
++}
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -18,6 +18,7 @@
+ const serve_knobs = @import("serve_knobs.zig");
+ const phases = @import("prefill_phase_profile.zig");
+ const pf_k4 = @import("forward_prefill_k4.zig");
++const ep = @import("expert_pair.zig");
+ const pf_finish = @import("forward_prefill_finish.zig");
+ const pf_glue = @import("forward_prefill_glue.zig");
+ const prompt_lp = @import("prompt_logprobs.zig");
+@@ -53,6 +54,9 @@
+     /// TF_DSV41_PF_4K: 4,096-row segments in the prefill's own workspace (`K4`); the forward's plan stays 2,048 rows
+     k4: bool = false,
+     phase_profile: bool = false,
++    pair_mode: u32 = 0,
++    pairs: u64 = 0,
++    pair_skips: u64 = 0,
+     k4ws: K4 = .{},
+     /// the prompt call may use the workspace (every rank's MemAvailable above the floor); false: 2,048-row segments
+     ws_ok: bool = true,
+@@ -71,6 +75,7 @@
+     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
+         s.long.deinit(gpa);
+         s.long_b.deinit(gpa);
++        if (s.k4ws.pair_aux) |*b| b.free();
+         if (s.k4ws.buf) |*b| b.free();
+         if (s.k4ws.send) |*b| b.free();
+         if (s.k4ws.gathered) |*b| b.free();
+@@ -94,9 +99,10 @@
+ 
+ /// Engine open: the forward's prefill state, released by Forward.deinit (forward_hooks.Prefill.deinit).
+ pub fn attach(f: *Forward) !void {
++    const pair_mode = try ep.mode();
+     const profile = try phases.enabled();
+     const s = try f.gpa.create(State);
+-    s.* = .{ .phase_profile = profile };
++    s.* = .{ .phase_profile = profile, .pair_mode = pair_mode };
+     f.prefill_state = s;
+ }
+ 
+@@ -330,7 +336,7 @@
+     layer: u32 = 0,
+ };
+ 
+-pub const Pair = struct { a: Micro, b: Micro };
++pub const Pair = struct { a: Micro, b: Micro, joint: bool = false, second: bool = false };
+ 
+ /// The prompt `ids` from the slot's position (forward.prefill: the leader has sent it to the followers).
+ pub fn prompt(f: *Forward, ids_in: []const u32) !void {
+@@ -354,6 +360,12 @@
+     defer st.next.clearRetainingCapacity();
+     var at: usize = 0;
+     while (at < ids.len) {
++        if (st.pair_mode != 0 and st.mode == .replay and st.k4 and st.ws_ok and seg == st.k4ws.seg_rows and
++            (seg == 16256 or seg == 8064) and ids.len - at >= 2 * seg and try tryExperts(f, ids, at, seg))
++        {
++            at += 2 * seg;
++            continue;
++        }
+         // TF_DSV41_PF_TBO: two segments at a time (the second at least tbo_min rows), else one
+         if (pairOf(f, ids.len - at)) |pr| {
+             const n = pr[0] + pr[1];
+@@ -388,6 +400,100 @@
+     const na = @min(seg, (left / 2) / 16 * 16);
+     if (left - na > seg or na < min) return null;
+     return .{ na, left - na };
++}
++
++/// Prepare the full program before touching any slot state. The same
++/// votes protect the matched control and the merged arm on both ranks.
++const PairProgram = struct {
++    cs: []const calls.Call,
++    layout: ep.Layout,
++};
++
++fn trialProgram(a: std.mem.Allocator, f: *Forward, ids: []const u32, layers: []const u32) !PairProgram {
++    const st = state(f);
++    const ws = &st.k4ws;
++    if (!st.k4 or !st.ws_ok or ws.using_fallback or st.mode != .replay or st.phase_profile or
++        ws.engram_reuse != .off or f.activeGraph() != null or f.opts.pf_tbo or f.front_stage or
++        f.slot.pending != null or st.tbo != null or ids.len != 2 * @as(usize, ws.activeRows())) return error.Unsupported;
++    if (f.kv) |kv| if (kv.blocks.items.len != 0) return error.Unsupported;
++    const o = k4OptionsRows(image_opts.segmentOptions(f, ids), ws.activeRows());
++    const plain = try ep.emit(a, f.cfg, f.widths, o, layers, ws.activeRows(), @intCast(f.slot.pos));
++    const cs = try pf_k4.segment(a, plain, ws.activeKeep(), .off);
++    if (ws.alias) try @import("prefill_scratch.zig").validate(cs);
++    const layout = try ep.Layout.inspect(a, cs);
++    try f.runner.guard(cs);
++    return .{ .cs = cs, .layout = layout };
++}
++
++fn pairSkipped(f: *Forward, why: []const u8) bool {
++    const st = state(f);
++    st.pair_skips += 1;
++    if (!quiet and f.comm.rank() == 0 and (st.pair_skips <= 4 or st.pair_skips % 64 == 0))
++        log.info("expert_pair mode={d} skip={s} count={d} position={d}", .{ st.pair_mode, why, st.pair_skips, f.slot.pos });
++    return false;
++}
++
++fn tryExperts(f: *Forward, ids: []const u32, at: usize, seg: usize) !bool {
++    const st = state(f);
++    const ws = &st.k4ws;
++    const both = ids[at..][0 .. 2 * seg];
++    var sa = std.heap.ArenaAllocator.init(f.gpa);
++    defer sa.deinit();
++    const a = sa.allocator();
++    const layers = try encoderLayers(f, try f.backbone(a));
++    if (st.agreement == null) st.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
++    const vote = st.agreement.?.agree();
++    const candidate: ?PairProgram = trialProgram(a, f, both, layers) catch |err| blk: {
++        if (!quiet and st.pair_skips == 0) log.info("expert_pair rank={d} preflight={s}", .{ f.comm.rank(), @errorName(err) });
++        break :blk null;
++    };
++    if (!try vote.all(vote.ctx, candidate != null)) return pairSkipped(f, "program");
++    const x = candidate.?;
++    try k4Acquire(f);
++    // K4 already occupies its bytes at this point. Count only fresh
++    // bytes plus the existing exchange and potential lazy scratch.
++    const fresh = ws.pair_aux == null;
++    const lazy: u64 = if (st.long.lazy) |z| if (z.buf == null) z.bytes else 0 else 0;
++    const exchange = seg * 6144 * 2;
++    const transient = lazy + (exchange -| if (ws.send) |b| b.len else 0) + (2 * exchange -| if (ws.gathered) |b| b.len else 0) + (1 << 20);
++    const need = transient + if (fresh) x.layout.extra else 0;
++    const capacity = ws.pair_room >= x.layout.borrowed and (fresh or ws.pair_aux.?.len >= x.layout.extra);
++    const fits = capacity and ep.fits(graphs.memAvailableGiB(), try pf_k4.wsFloorGiB(), need);
++    if (!try vote.all(vote.ctx, fits)) {
++        if (!quiet and st.pair_skips == 0) log.info("expert_pair rank={d} loan={d}/{d} need={d} fits={}", .{ f.comm.rank(), x.layout.borrowed, ws.pair_room, need, fits });
++        try pf_k4.releasePair(f);
++        return pairSkipped(f, "space");
++    }
++    if (fresh) ws.pair_aux = cuda.DeviceBuffer.alloc(f.runner.d, x.layout.extra) catch null;
++    var bound = false;
++    defer if (bound) x.layout.forget(f.runner);
++    if (ws.pair_aux) |b| {
++        if (x.layout.bind(f.runner, ws.buf.?.ptr, b.ptr)) |_| {
++            bound = true;
++        } else |_| {}
++    }
++    if (!try vote.all(vote.ctx, bound)) {
++        try pf_k4.releasePair(f);
++        return pairSkipped(f, "bind");
++    }
++    const start = f.slot.pos;
++    defer st.next_ahead = null;
++    if (st.pair_mode == 1) {
++        // Control dispatches the exact two original segments, holding
++        // the same extra memory through the same prompt lifetime.
++        for (0..2) |i| {
++            const pos = at + i * seg;
++            st.next_ahead = if (st.ahead) .{ .ids = ids, .at = pos, .n = seg, .seg = seg, .next_piece = st.next.items } else null;
++            try segment(f, ids[pos..][0..seg], false);
++        }
++    } else {
++        st.next_ahead = if (st.ahead) .{ .ids = ids, .at = at, .n = 2 * seg, .seg = seg, .next_piece = st.next.items } else null;
++        _ = try issuePair(f, both[0..seg], both[seg..], layers, x.cs, true);
++    }
++    st.pairs += 1;
++    if (!quiet and (st.pairs <= 8 or st.pairs % 64 == 0))
++        log.info("expert_pair mode={d} rank={d} count={d} start={d} rows={d} loan_bytes={d} extra_bytes={d}", .{ st.pair_mode, f.comm.rank(), st.pairs, start, 2 * seg, x.layout.borrowed, x.layout.extra });
++    return true;
+ }
+ 
+ /// Two encoder segments as one two-stream program, committed once; false: refused, run the segments one at a time.
+@@ -410,11 +516,19 @@
+     };
+     const cs = try wsPair(a, plain, big);
+     try k4Acquire(f);
++    return issuePair(f, ia, ib, layers, cs, false);
++}
++
++fn issuePair(f: *Forward, ia: []const u32, ib: []const u32, layers: []const u32, cs: []const calls.Call, comptime joint: bool) !bool {
++    const st = state(f);
++    const start = f.slot.pos;
++    const na: u32 = @intCast(ia.len);
++    const nb: u32 = @intCast(ib.len);
+     try reserve(f, start + na + nb);
+     if (st.ahead and !st.prefetched_next) fe.issueEngramFirst(f, ia, f.slot.tail[0..f.slot.tail_len], layers);
+     st.prefetched_next = false;
+     // the micro-batches' host sides: B's Engram tail is the slot's after A's ids (tailOf, as A's commit leaves it)
+-    var pair: Pair = .{ .a = .{ .ids = ia, .pending = .{ .start = start, .n = na }, .tail = .{} }, .b = .{ .ids = ib, .pending = .{ .start = start + na, .n = nb }, .tail = .{} } };
++    var pair: Pair = .{ .joint = joint, .a = .{ .ids = ia, .pending = .{ .start = start, .n = na }, .tail = .{} }, .b = .{ .ids = ib, .pending = .{ .start = start + na, .n = nb }, .tail = .{} } };
+     pair.a.tail.len = f.slot.tail_len;
+     @memcpy(pair.a.tail.ids[0..pair.a.tail.len], f.slot.tail[0..f.slot.tail_len]);
+     if (f.engram) |h| {
+@@ -438,13 +552,15 @@
+         std.mem.swap(?cuda.DeviceBuffer, &f.send, &st.k4ws.send);
+         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
+     }
+-    try runWindow(f, st, start, cs, false); // PF_TBO overlaps A and B on two streams without joining exchanges
++    // Only the single-stream path is eligible for copy-engine scope.
++    try runWindow(f, st, start, cs, joint);
+     if (f.runner.prof) |pr| pr.prefillRows(@intCast(na + nb), false);
+     // the commit: both micro-batches' rows as one segment, the carries from B's last rows (its roles in the workspace)
+     const both = ia.ptr[0 .. na + nb];
+     f.ids = both;
+     f.slot.pending = .{ .start = start, .n = na + nb };
+-    try commitRoles(f, nb, 0, K4.tag ++ "b~", na + nb);
++    // Joint keeps the final projection under the usual K4 name.
++    try commitRoles(f, nb, 0, if (joint) K4.tag else K4.tag ++ "b~", na + nb);
+     f.slot.ced.extend(start, both);
+     f.last_rows = 0;
+     st.taps_at = start;
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -150,7 +150,11 @@
+     const st = pf.state(f);
+     const pr = st.tbo orelse return glueOne(ctx, r, c);
+     // TF_DSV41_PF_TBO: the step's micro-batch (B's are the side stream's) on the forward while it runs
+-    const m = if (c.side) &pr.b else &pr.a;
++    if (pr.joint and (std.mem.eql(u8, c.name, "glue.pair_a") or std.mem.eql(u8, c.name, "glue.pair_b"))) {
++        pr.second = std.mem.eql(u8, c.name, "glue.pair_b");
++        return;
++    }
++    const m = if (c.side or pr.second) &pr.b else &pr.a;
+     const keep_ids = f.ids;
+     const keep_pending = f.slot.pending;
+     var keep_tail: Tail = .{ .len = f.slot.tail_len };
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_k4.zig b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+--- a/zig/src/families/deepseek_v41/forward_prefill_k4.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_k4.zig
+@@ -178,6 +178,8 @@
+     fallback_keep: block_prefill.Keep = .empty,
+     using_fallback: bool = false,
+     buf: ?cuda.DeviceBuffer = null,
++    pair_aux: ?cuda.DeviceBuffer = null,
++    pair_room: u64 = 0,
+     ready: bool = false,
+     keep_ws: bool = false,
+     alias: bool = false,
+@@ -376,7 +378,9 @@
+         if (std.mem.indexOf(u8, k, K4.tag) != null) f.runner.forget(k);
+     };
+     // Explicit glue ops (gm_ticket, zeros) zero every role requiring zero-init; skip redundant 3.2 GiB full-slab memset.
+-    for (pl.sizes.keys(), pl.sizes.values()) |k, v| {
++    if (pf.state(f).pair_mode != 0 and ws.engram_reuse == .off and !ws.using_fallback) {
++        ws.pair_room = try @import("expert_pair.zig").pack(f.runner, &pl, &layout, b.ptr);
++    } else for (pl.sizes.keys(), pl.sizes.values()) |k, v| {
+         if (std.mem.indexOf(u8, k, K4.tag) == null) continue;
+         try f.runner.external(k, b.ptr + layout.next(k, v));
+     }
+@@ -411,18 +415,29 @@
+ /// slot at the same place of the leader's order (Forward.release), so the ranks go on holding the same.
+ pub fn k4Leave(f: *Forward) !void {
+     const ws = &pf.state(f).k4ws;
+-    if (ws.buf == null or ws.keep_ws or f.slot.workspace != ws.allocs) return;
++    if (ws.buf == null or f.slot.workspace != ws.allocs) return;
++    if (ws.keep_ws) return releasePair(f);
+     try k4Release(f);
+ }
+ 
+ /// The workspace back (a prompt's CED finish: no 4K segment runs until the next prompt's first).
+ pub fn k4Release(f: *Forward) !void {
+     const ws = &pf.state(f).k4ws;
+-    if (ws.keep_ws and ws.ready) return;
++    if (ws.keep_ws and ws.ready) return releasePair(f);
+     try releaseBuffer(f);
+ }
+ 
++pub fn releasePair(f: *Forward) !void {
++    const ws = &pf.state(f).k4ws;
++    if (ws.pair_aux) |*b| {
++        try f.runner.stream.synchronize();
++        b.free();
++        ws.pair_aux = null;
++    }
++}
++
+ fn releaseBuffer(f: *Forward) !void {
++    try releasePair(f);
+     const ws = &pf.state(f).k4ws;
+     var b = ws.buf orelse return;
+     try f.runner.stream.synchronize();
+@@ -433,6 +448,7 @@
+     b.free();
+     ws.buf = null;
+     ws.ready = false;
++    ws.pair_room = 0;
+     // the prefill -> decode handoff: the row graphs' memory floor right after the free (first prompts, then every 64th)
+     ws.releases += 1;
+     if (ws.releases <= 4 or ws.releases % 64 == 0)
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -177,6 +177,7 @@
+ };
+ 
+ pub const Settings = struct {
++    expert_pair: bool = false,
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
+     even_rows: u64 = 0, // Balance a nonzero tail below this threshold (0 disables balancing).
+     decode_rows: u64 = 0, // TF_DSV41_PREFILL_DECODE_ROWS: cap piece rows while any slot is decoding (0: disabled)
+@@ -580,7 +581,13 @@
+             // decision until a new target or a different round budget calls for a fresh test.
+             const threshold = if (x.even_avail == avail) avail else p.s.even_rows;
+             const step = @max(minimum, pieceBudget(target - x.done, avail, threshold));
+-            const end = pieceEnd(x.done, target, step, grid);
++            var end = pieceEnd(x.done, target, step, grid);
++            // Only adjacent full solo pieces with the same original
++            // endpoints. Keep the ordinary debt, cuts and decode caps.
++            if (p.s.expert_pair and !decoding and p.seqs.items.len == 1 and waiting.items.len == 1 and !x.damaged and p.s.adapt == null and
++                avail == p.s.rows and (avail == 16256 or avail == 8064) and end - x.done == avail and target - end >= avail and
++                pieceBudget(target - end, avail, p.s.even_rows) == avail and pieceEnd(end, target, avail, grid) == end + avail)
++                end += avail;
+             x.even_avail = if (end < target and step < avail) avail else 0;
+             const save = x.save_at != null and end == x.save_at.?;
+             try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -52,6 +52,9 @@
+         s.rows = @intCast(@import("forward_prefill.zig").segmentRows(gt.f));
+         // TF_DSV41_PF_TBO: a round's piece holds a pair of segments (forward_prefill.prompt runs them on two streams)
+         if (gt.f.opts.pf_tbo) s.rows *= 2;
++        const st = @import("forward_prefill.zig").state(gt.f);
++        s.expert_pair = st.pair_mode != 0 and st.mode == .replay and st.k4 and !st.phase_profile and
++            st.k4ws.engram_reuse == .off and @import("expert_pair.zig").enabled(gt.f.opts);
+         s.sessions = gt.sessions != null;
+         if (try flag("TF_DSV41_PIECES_FLOOR")) try s.withFloorFromEnv();
+         return s;
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -6,7 +6,22 @@
+ const timeout_ns = 5 * std.time.ns_per_s;
+ 
+ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+-    try agree(plan, identity);
++    // Keep the stock two-word handshake. A nonzero trial needs both
++    // ranks on this binary and the same runtime selections.
++
++    const env = @import("sys").environment;
++    const pair = try env.read(u32, "TF_DSV41_PF_EXPERT_PAIR", 0);
++    const learn = try env.read(u32, "TF_DSV41_DRAFT_LEARN", 0);
++    const rewrite = try env.read(u32, "TF_DSV41_COPY_REWRITE", 0);
++    const full = try env.read(bool, "TF_DSV41_HYBRID_FULL_HISTORY", false);
++    try agree(plan, trialIdentity(pair, learn, rewrite, full));
++}
++
++pub fn trialIdentity(pair: u32, learn: u32, rewrite: u32, full: bool) [2]i64 {
++    if (pair == 0 and learn == 0 and rewrite == 0) return identity;
++    var mine = identity;
++    mine[1] += 16 * @as(i64, pair) + 64 * @as(i64, learn) + 512 * @as(i64, rewrite) + 4096 * @as(i64, @intFromBool(full));
++    return mine;
+ }
+ 
+ fn send(plan: *tp.planlink.PlanLink, peer: usize, words: []const i64, deadline: u64) !void {
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -277,7 +277,9 @@
+         const st = pf.state(t.f);
+         if (cancel == null or st.mode != .replay) return t.vision.runPrefill(slot, t.f, ids);
+         const rows: usize = pf.segmentRows(t.f);
+-        var pass = @import("whole_prefill.zig").Pass.init(ids, rows, t.f.opts.pf_tbo, cancel.?);
++        const paired = st.pair_mode != 0 and st.k4 and !st.phase_profile and st.k4ws.engram_reuse == .off and
++            (rows == 16256 or rows == 8064) and @import("expert_pair.zig").enabled(t.f.opts);
++        var pass = @import("whole_prefill.zig").Pass.init(ids, rows, t.f.opts.pf_tbo or paired, cancel.?);
+         while (try pass.next()) |part| {
+             if (part.ahead.len > 0) try t.f.prefillAhead(part.ahead);
+             try t.vision.runPrefill(slot, t.f, part.ids);
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -135,6 +135,7 @@
+             .{ .name = "TF_DSV41_DRAFT_TEMP_SCALE", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a finite draft temperature scale of at least 0 (1 = unchanged, 0 = greedy draft)" },
+             .{ .name = "TF_DSV41_DRAFT_TEMP_ADAPT", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_DRAFT_LEARN", .scope = .dsv41, .kind = .u32, .max = 4, .trim = " \t", .forms = "0 off, 1/2 observe/apply context, 3/4 observe/apply candidate ranking" },
++            .{ .name = "TF_DSV41_PF_EXPERT_PAIR", .scope = .dsv41, .kind = .u32, .max = 2, .trim = " \t", .forms = "0 (off), 1 (matched workspace) or 2 (joint routed experts)" },
+             .{ .name = "TF_DSV41_PLAIN_CONF_MAX", .scope = .dsv41, .kind = .real, .trim = " \t\r\n", .forms = "a finite confidence threshold 0..1 for adaptive plain_streams (1 = unconditional)" },
+             .{ .name = "TF_DSV41_HYBRID_SPARK", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .blank_default = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_HYBRID_MAX_ROWS", .scope = .dsv41, .kind = .size, .min = 16, .max = 64, .trim = " \t\r\n", .blank_default = false, .forms = "a whole count 16..64 (default 32 when enabled, 16 when off)" },

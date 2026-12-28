@@ -14,13 +14,14 @@ R3 = dict(
     ROUTER_ROUND="1", ROUTER_OWN="1", IX_WP_KERNEL="0", SEARCH_FIRST="0", ENDING_FIRST="1",
     DS_HEAD2="1", PLAN_DRAW="1", ENGRAM_CPU="auto", ENGRAM_SPIN_US="5000", SHORT_JOIN="1",
     KV_SPLIT="1", KV_MIRROR="16384", POOL_TOKENS="4194304", SESSION_DISK="0", SESSION_REWIND="0",
-    PREFILL_DECODE_ROWS="192", PREFILL_SHARE="0.50", BATCH_SHORT="2048", ADMIT_COALESCE_MS="3",
+    PREFILL_DECODE_ROWS="128", PREFILL_SHARE="0.50", BATCH_SHORT="2048", ADMIT_COALESCE_MS="3",
     ROCE_CPU="18", NCCL_MAX_NCHANNELS="8", SERVE_DIP_GIB="1.2",
 )
 
 
 WAVE_WINNERS = ("SHARED16_COMBINE", "SHARED16_DUAL", "PF_QK", "PF_TABLE", "PF_PIPE",
                 "PF_ENGRAM_REUSE", "STREAM_LAYOUT", "GM_FIXED", "CED_DRAFT_VALID", "CED_DEVICE",
+                "CED_FINAL", "CED_DEVICE_WAYS", "CED_REPLAY_IMAGE", "CED_CHAT",
                 "DENSE_PDL", "QKV_COLS", "ENGRAM_X8_TP", "KV_BULK_PREFIX",
                 "LIN3", "X3LD_ISSUE", "DS_HEAD2_WIDE3", "X3LD_T8", "X3LD_MIX8")
 
@@ -67,33 +68,36 @@ class Profiles(unittest.TestCase):
     def test_wave_defaults_and_individual_rollback(self):
         # In WAVE_WINNERS order.
         expected = {
-            "quality":    (1, 1, 2, 1, 2, 2, 4, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1),
-            "rb-quality": (1, 1, 2, 1, 2, 2, 4, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1),
-            "turbo":      (0, 0, 2, 1, 2, 2, 4, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1),
-            "sprint":     (0, 0, 2, 1, 2, 0, 4, 0, 1, 1, 1, 1, 1, 0, 1, 1, 0, 1, 1),
-            "balanced":   (0, 0, 2, 1, 2, 2, 4, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1),
-            "strict":     (0, 0, 2, 1, 2, 2, 4, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1),
+            "quality":    (1, 1, 2, 1, 2, 2, 4, 1, 1, 1, 1, 4, 1, 2, 1, 1, 0, 1, 1, 1, 1, 1, 1),
+            "rb-quality": (1, 1, 2, 1, 2, 2, 4, 1, 1, 1, 1, 4, 1, 2, 1, 1, 0, 1, 1, 1, 1, 1, 1),
+            "turbo":      (0, 0, 2, 1, 2, 2, 4, 0, 1, 1, 1, 4, 1, 2, 1, 1, 1, 1, 1, 1, 0, 1, 1),
+            "sprint":     (0, 0, 2, 1, 2, 0, 4, 0, 1, 1, 1, 4, 1, 2, 1, 1, 1, 0, 1, 1, 0, 1, 1),
+            "balanced":   (0, 0, 2, 1, 2, 2, 4, 0, 1, 1, 1, 4, 1, 2, 1, 1, 0, 1, 1, 1, 0, 1, 1),
+            "strict":     (0, 0, 2, 1, 2, 2, 4, 0, 1, 1, 1, 4, 1, 2, 1, 1, 0, 1, 1, 1, 0, 1, 1),
         }
         cascades = {
             "SHARED16_COMBINE": ("SHARED16_COMBINE", "SHARED16_DUAL"),
             "PF_QK": ("PF_QK", "PF_TABLE", "PF_PIPE"),
             "PF_TABLE": ("PF_TABLE", "PF_PIPE"),
+            "CED_DRAFT_VALID": ("CED_DRAFT_VALID", "CED_DEVICE", "CED_FINAL", "CED_DEVICE_WAYS", "CED_CHAT"),
+            "CED_DEVICE": ("CED_DEVICE", "CED_FINAL", "CED_DEVICE_WAYS", "CED_CHAT"),
             "X3LD_ISSUE": ("X3LD_ISSUE", "X3LD_T8", "X3LD_MIX8"),
             "X3LD_T8": ("X3LD_T8", "X3LD_MIX8"),
         }
         flags = tuple(f"TF_DSV41_{k}=" for k in WAVE_WINNERS)
+        off_val = lambda k: "1" if k == "CED_DEVICE_WAYS" else "0"
         for profile, values in expected.items():
             with self.subTest(profile=profile):
                 args = self.engine(PROFILE=profile)
                 active = [k + str(v) for k, v in zip(flags, values) if v]
                 self.assertCountEqual([a for a in args if a.startswith(flags)], active)
                 for prefix in ("", "TF_DSV41_"):
-                    off = self.engine(PROFILE=profile, **{prefix + k: "0" for k in WAVE_WINNERS})
+                    off = self.engine(PROFILE=profile, **{prefix + k: off_val(k) for k in WAVE_WINNERS})
                     self.assertEqual(off, [a for a in args if not a.startswith(flags)])
                     for k in WAVE_WINNERS:
                         disabled = cascades.get(k, (k,))
                         removed = tuple(f"TF_DSV41_{key}=" for key in disabled)
-                        self.assertEqual(self.engine(PROFILE=profile, **{prefix + k: "0"}),
+                        self.assertEqual(self.engine(PROFILE=profile, **{prefix + k: off_val(k)}),
                                          [a for a in args if not a.startswith(removed)])
 
     def test_wave_overrides_and_aliases(self):
@@ -132,8 +136,9 @@ class Profiles(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(subprocess.CalledProcessError):
                 self.engine(PROFILE="quality", **bad)
         for k in WAVE_WINNERS:
-            bad_hi = "6" if k == "STREAM_LAYOUT" else "4" if k == "PF_ENGRAM_REUSE" else "3" if k in ("PF_QK", "PF_PIPE") else "2"
-            for value in ("-1", "01", "8", "a", "1+1", bad_hi):
+            bad_hi = "9" if k == "CED_DEVICE_WAYS" else "6" if k == "STREAM_LAYOUT" else "4" if k == "PF_ENGRAM_REUSE" else "3" if k in ("PF_QK", "PF_PIPE", "CED_CHAT") else "2"
+            bad_vals = ("-1", "0", "01", "9", "a", "1+1", bad_hi) if k == "CED_DEVICE_WAYS" else ("-1", "01", "9", "a", "1+1", bad_hi)
+            for value in bad_vals:
                 with self.subTest(key=k, value=value), self.assertRaises(subprocess.CalledProcessError):
                     self.engine(PROFILE="quality", **{k: value})
 
@@ -252,7 +257,7 @@ class Profiles(unittest.TestCase):
 
     def test_concurrent_prefill_defaults_and_turbo_overrides(self):
         for profile, rows, share in (("turbo", "8064", "0.95"), ("sprint", "8064", "0.95"),
-                                     ("quality", "4096", "0.92"), ("rb-quality", "192", "0.50")):
+                                     ("quality", "4096", "0.92"), ("rb-quality", "128", "0.50")):
             args = self.engine(PROFILE=profile)
             self.assertEqual(args.count("TF_DSV41_PREFILL_DECODE_ROWS=" + rows), 1, profile)
             self.assertEqual(args.count("TF_DSV41_PREFILL_SHARE=" + share), 1, profile)
