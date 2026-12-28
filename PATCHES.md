@@ -1,8 +1,8 @@
-# Patch Inventory (`zig/patches-upstream/0001..0277`)
+# Patch Inventory (`zig/patches-upstream/0001..0283`)
 
-All **277 patches** apply in order using `git apply --index` on [ashhart/TensorFold](https://github.com/ashhart/TensorFold) at `1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`. Patches `0001..0268` preserve the `v1.4.0` series verbatim; patches `0269..0277` add the eight hardware-verified `v1.5.0` bit-exact levers plus one prerequisite patch.
+All **283 patches** apply in order using `git apply --index` on [ashhart/TensorFold](https://github.com/ashhart/TensorFold) at `1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`. Patches `0001..0277` preserve the `v1.5.0` series verbatim; patches `0278..0283` add `v1.6.0` copy-rewrite drafting, prefill expert pairing, and multi-way compact plain-chat CED warm replay.
 
-The complete `0001..0277` series produces Git tree `14f63b9b63998db910cfe4bf06bffd55e5abfc21` (`git write-tree`). The default `image_hash()` is `9e66594193f1`.
+The default `v1.6.0` `image_hash()` is `36ebb0c9b72d`.
 
 ---
 
@@ -176,6 +176,12 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 | `0275-dsv41-Blackwell-PDL-early-weight-loads-for-small-row.patch` | ArcFlash | `v1.5.0` | `DENSE_PDL=1` (all 6 presets): Blackwell Programmatic Dependent Launch early weight loads for small-row decode (`R1..8`). |
 | `0276-dsv41-dynamic-CTA-ballot-taking-T8-transpose-for-thi.patch` | ArcFlash | `v1.5.0` | `X3LD_MIX8=1` (all 6 presets): dynamic CTA ballot taking `T8` transpose for thin expert groups in `R9..64`. |
 | `0277-dsv41-narrow-R1.8-QKV-column-split-avoiding-R1-trans.patch` | ArcFlash | `v1.5.0` | `QKV_COLS=1` (all 6 presets): narrow `R1..8` QKV column split avoiding all 32 `R1` transposes (`-0.60 ms` BL / `-0.30 ms` PT at `R1`). |
+| `0278-spec-edit-copy.patch` | ArcFlash | `v1.6.0` | `COPY_REWRITE=4` (all 6 presets): copy-aware speculative rewrite drafting (`+23.8%` variable rename, `+8.5%` partial refactor, `+6.8%` suite, `0%` fresh overhead, `100%` exact `token_sha256`). |
+| `0279-spec-feedback.patch` | ArcFlash | `v1.6.0` | `DRAFT_LEARN=0` (opt-in, default-OFF): online draft-feedback runtime. |
+| `0280-prefill-expert-pair.patch` | ArcFlash | `v1.6.0` | `PF_EXPERT_PAIR=2` (`sprint`): routed MoE expert pairing during long prefill (`+66.7 tok/s` Cold 256K -> `6,705` tok/s, `+54 tok/s` Cold 128K -> `6,810` tok/s). |
+| `0281-fitted-dspark.patch` | ArcFlash | `v1.6.0` | `DRAFT_CENSUS=0` (opt-in, default-OFF): offline draft census & fitted DSpark runtime. |
+| `0282-ced-warm-replay.patch` | ArcFlash | `v1.6.0` | `CED_FINAL=1`, `CED_DEVICE_WAYS=4`, `CED_REPLAY_IMAGE=1` (all 6 presets): final-window device reuse, 4-way GPU companion LRU, and `-35.7%` compact session replay images (`8.07 MiB` vs `12.56 MiB`). |
+| `0283-ced-plain-chat.patch` | ArcFlash | `v1.6.0` | `CED_CHAT=2` (all 6 presets): safe `/v1/chat/completions` admission (`0`=off, `1`=salted, `2`=salted + isolated public chat, `0` cross-salt leakage; `6.1x-6.2x` faster isolated 16K/64K warm chat, `61-73 ms` SMB Warm 256K). |
 
 The `prefill-phase-profile` line reports main-stream milliseconds, including waits for overlapping work. For two ranks, `removable_cqsp64_est` divides half the replicated projection time through RMS2 plus the attention swap time by the number of measured layers. This estimate excludes head-sharded projections, core attention, mHC computation and any new communication cost. It is not a measured speedup.
 
@@ -187,9 +193,9 @@ The `prefill-phase-profile` line reports main-stream milliseconds, including wai
 - **Shared family `ASSETS_DIR` & `RUNTIME_CACHE_DIR` + `aot-needs.stamp` (`scripts/generate_assets.sh`):** Shares `assets-dsv41-1214-ctx${CONTEXT}` and `cache-dsv41-1214` across `DERISKED=0` and `DERISKED=1` (keeping `PREPARED_DIR` and `SESSIONS_DIR` strictly per-checkpoint) and hashes `(IMAGE, sigs.json, CONTEXT, POOL_TOKENS, PARALLEL, DRAFTS, sorted AOT_ENV)` into `aot-needs.stamp` to skip redundant 22-minute AOT re-enumeration (`FORCE_AOT=1` bypasses).
 - **`tools/vision/vision_proxy.py` & `HOME=/cache`:** Pure-stdlib worker TCP proxy (`~9.5–12 MiB` idle RSS, reaps PyTorch after `60s` idle) and persistent `/cache` digest/NV cache for `~3.2×` faster warm restarts.
 
-### Preset controls and overrides (`v1.4.0` + `v1.5.0`)
+### Preset controls and overrides (`v1.4.0` + `v1.5.0` + `v1.6.0`)
 
-The table shows all wave controls enabled by default in `v1.5.0` (`0260..0277`). Zero disables a control and omits its engine entry. Each short name accepts a `TF_DSV41_` alias. An explicit short name takes priority, including `0`.
+The table shows all wave controls enabled by default in `v1.6.0` (`0260..0283`). Zero disables a control and omits its engine entry. Each short name accepts a `TF_DSV41_` alias. An explicit short name takes priority, including `0`. For custom `PARALLEL` values other than `1` or `8`, `scripts/config.sh` automatically disables `CED_DEVICE` (and cascades off `CED_FINAL`, `CED_DEVICE_WAYS`, `CED_CHAT`) while retaining `CED_REPLAY_IMAGE=1`.
 
 | Control | quality | rb-quality | turbo | sprint | balanced | strict |
 |---|---:|---:|---:|---:|---:|---:|
@@ -198,11 +204,17 @@ The table shows all wave controls enabled by default in `v1.5.0` (`0260..0277`).
 | `PF_QK` | 2 | 2 | 2 | 2 | 2 | 2 |
 | `PF_TABLE` | 1 | 1 | 1 | 1 | 1 | 1 |
 | `PF_PIPE` | 2 | 2 | 2 | 2 | 2 | 2 |
+| `PF_EXPERT_PAIR` | 0 | 0 | 0 | 2 | 0 | 0 |
 | `PF_ENGRAM_REUSE` | 2 | 2 | 2 | 0 | 2 | 2 |
 | `STREAM_LAYOUT` | 4 | 4 | 4 | 4 | 4 | 4 |
 | `GM_FIXED` | 1 | 1 | 0 | 0 | 0 | 0 |
+| `COPY_REWRITE` | 4 | 4 | 4 | 4 | 4 | 4 |
 | `CED_DRAFT_VALID` | 1 | 1 | 1 | 1 | 1 | 1 |
 | `CED_DEVICE` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `CED_FINAL` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `CED_DEVICE_WAYS` | 4 | 4 | 4 | 4 | 4 | 4 |
+| `CED_REPLAY_IMAGE` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `CED_CHAT` | 2 | 2 | 2 | 2 | 2 | 2 |
 | `DENSE_PDL` | 1 | 1 | 1 | 1 | 1 | 1 |
 | `QKV_COLS` | 1 | 1 | 1 | 1 | 1 | 1 |
 | `ENGRAM_X8_TP` | 0 | 0 | 1 | 1 | 0 | 0 |

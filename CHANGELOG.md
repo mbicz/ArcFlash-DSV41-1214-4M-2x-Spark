@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-28 (`ArcFlash v1.6.0`)
+
+**`#1 OVERALL` on BOTH ReceiptBench `v0.8` boards on FULL-TILT `4.0M` Pure FP8 KV (`86.922` Shared / `88.221` Full, `191.56 ms` staggered gap record; plus `86.970 / 88.306` on `1.0M` Pure FP8) AND `#1 OVERALL` SparkModelBench v2 (`76.92` Sprint `12/12`, `6,810` 128K / `6,705` 256K cold prefill, `61 ms` / `4.31M tok/s` warm 256K chat replay, `206.1` C=8).** `283` clean sequential patches (`0001..0283`, image `tensorfold-dsv41:dsv41-mul1-tp2-stage3-36ebb0c9b72d`, build commit `b5e9a032546215e0a0f809e5399a1691fb726e67`).
+
+### What's New (`0278..0283` + `rb-quality` Smoothness + Layout Guard)
+- **`0278` `COPY_REWRITE=4` (all 6 presets):** Copy-aware speculative rewrite drafting (`+23.8%` variable rename `125.8 -> 155.7 tok/s`, `+8.5%` partial refactor, `+6.8%` refactor suite, `0%` fresh overhead, `100%` exact `token_sha256`).
+- **`0280` `PF_EXPERT_PAIR=2` (`sprint`):** Routed MoE expert pairing during long prefill (`+66.7 tok/s` Cold 256K -> `6,705.4 tok/s`, `+54 tok/s` Cold 128K -> `6,809.6 tok/s`, first EXL3 over `6,700` at 256K).
+- **`0282` + `0283-ced-plain-chat` (`CED_FINAL=1`, `CED_DEVICE_WAYS=4`, `CED_REPLAY_IMAGE=1`, `CED_CHAT=2` across all 6 presets):** Unlocks GPU-side exact terminal-ring reuse on `/v1/chat/completions` (salted + isolated public chat, `0` cross-salt leakage): `6.1x-6.2x` faster isolated 16K/64K warm chat (`196-204 ms -> 32-33 ms`), `1.85x-1.87x` faster SMB Warm 256K (`114-132 ms -> 61-73 ms`), `2.4x` faster 4-client 32K rotation (`198.6 -> 81.7 ms`), and `-35.7%` session snapshot RAM (`12.56 -> 8.07 MiB`).
+- **`rb-quality` smoothness (`PREFILL_DECODE_ROWS=128`, `PREFILL_SHARE=0.50`):** Cuts staggered C4 max gap `-21.9 ms` (`213.4 -> 191.6 ms`, all-time record), TTFT p95 `-20.7 ms` (`778 -> 757 ms`), and worst repeat spread `4.43% -> 2.41%`.
+- **`scripts/config.sh` graceful `CED_DEVICE` layout guard:** Auto-disables `CED_DEVICE` when `PARALLEL` is not `1` or `8` (such as `PARALLEL=4`, keeping compact session replay active) and fails fast on explicit contradictory flags instead of crashing at boot with `TerminalFailed`.
+- **Opt-in / default-OFF (`0279` `DRAFT_LEARN=0`, `0281` `DRAFT_CENSUS=0`) and pruned hardware trials:** Dropped `0284-cutlass-x3ld-epi` (`-0.3%..-1.2%` decode regression despite `0` spills), parked `DS41_PAGE_KINDS` (`0` classified pages on 4 KiB kernel / R580), and dropped flat `MHC_PROJ_DEFER=13/14`.
+
+### Verified Benchmark Receipts (`36ebb0c9b72d`, `b5e9a032546215e0a0f809e5399a1691fb726e67`)
+- **ReceiptBench `0.4.1` / `v0.8` (`spark-2x`, `level: valid`, `mean_kl=0.0`, `94/93` tools, `1.642861` NLL, `3/3` vision, `1M` native ctx):**
+  - `4.0M` Pure FP8 `KV_SPLIT=1` locked defaults (`128/0.50`, `run_id` `b3ca3fad`): **`86.922` (`#1 OVERALL` Shared) / `88.221` (`#1` All-Time Full)**, **`191.56 ms` stagger (WR)**, **`2.41%` spread**, **`757.3 ms` TTFT p95**, `45.81 ms` C1 p99, **`4,681 tok/s` cold 32K**, **`109.92` C4**, **`138.68` C8**.
+  - `1.0M` Pure FP8 `KV_SPLIT=0` (`128/0.50`, `run_id` `90cc1ca2`): **`86.970` Shared / `88.306` Full**, **`62.04` C1d**, **`110.46` C4**, **`140.64` C8**, **`4,944 tok/s` cold 32K**, `2.49%` spread.
+- **SparkModelBench v2 (`TP=2`, Ranked Protocol 5, `6/6` capabilities + `4/4` supplement with numeric `reasoning_effort 1..100`, scored via live `leaderboard/build.py`):**
+  - `Plus-Ten 2.8bpw` `sprint` (`1.89M`, `PF_16K=1` + `PF_EXPERT_PAIR=2` + `CED_CHAT=2`): **`76.92` (`#1 OVERALL`, `12/12`, `+2.41` vs Ocean's 12 `74.51`, `+0.29` vs `v1.5.0` Sprint)**, **`6,810` 128K / `6,705` 256K cold prefill**, **`61 ms` (`4.31M tok/s`) warm 256K (`102.5x` at 32K)**, `100.9` code / **`68.4` prose** / **`140.2` struct**, `23.11 s` C4 (`1.44 s` max gap), **`206.1` C=8** (peak `207.9`), `20.0/20.0` fidelity, `24/24` needles.
+
 ## 2026-12-28 (`ArcFlash v1.5.0`)
 
 **Double `#1 OVERALL` on BOTH community leaderboards: `#1 OVERALL` SparkModelBench v2 (`76.89` Everyday `4.0M` Turbo `12/12` & `76.65` Sprint `12/12`, `#1` Serving `32.1/55`, Full Features `6/6 + 4/4`, `+2.38` over `#2` Ocean's 12 `74.51`; plus `#1` Unpruned `6/6` BeastLlama Quality `4.0M` at `72.69`, `91.2` Code, `174.6` C=8) AND `#1 OVERALL` ReceiptBench `v0.8` Shared (`86.853`, HF PR `#29`, `1.0M` Pure FP8 `KV_SPLIT=0`) + `#1` All-Time Full (`87.956`, `4.0M` Pure FP8 `KV_SPLIT=1`).** `277` clean sequential patches (`0001..0277`, image `tensorfold-dsv41:dsv41-mul1-tp2-stage3-9e66594193f1`, build commit `c4135f8086f42e7cf541e05848d87a01aa18484a`): **eight hardware-verified, 100% SHA-256 bit-exact GB10 levers enabled by default, Arm D fast bit-exact `rb-quality`, RAM/disk QoL defaults, and zero dead knobs.**
