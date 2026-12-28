@@ -1,8 +1,8 @@
-# Patch Inventory (`zig/patches-upstream/0001..0268`)
+# Patch Inventory (`zig/patches-upstream/0001..0277`)
 
-All **268 patches** apply in order using `git apply --index` on [ashhart/TensorFold](https://github.com/ashhart/TensorFold) at `1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`. The first 259 retain the corresponding `v1.3.0` patch contents byte for byte. Release numbers `0253..0260` now map to `0252..0259`. The first 251 numbers stay unchanged. The pruned base tree is `86123641e9bd6bc4ca08bfebcce8f27a8d62be1e`.
+All **277 patches** apply in order using `git apply --index` on [ashhart/TensorFold](https://github.com/ashhart/TensorFold) at `1ce28b9630b8a76c5a218bcc0b10d3fe15d7537e`. Patches `0001..0268` preserve the `v1.4.0` series verbatim; patches `0269..0277` add the eight hardware-verified `v1.5.0` bit-exact levers plus one prerequisite patch.
 
-The complete series produces Git tree `a4a0084af422b6ca3a3c39c1e00be1ccea8fe671` (`git write-tree`). Patches `0260..0268` add [nine preset controls](#preset-controls-and-overrides). The default `image_hash()` is `aeea648e1a42`.
+The complete `0001..0277` series produces Git tree `14f63b9b63998db910cfe4bf06bffd55e5abfc21` (`git write-tree`). The default `image_hash()` is `9e66594193f1`.
 
 ---
 
@@ -167,6 +167,15 @@ Backported cleanly onto `1ce28b9630b8` + `0001..0173` (Apache-2.0):
 | `0266-dsv41-x3ld-issue.patch` | ArcFlash | `v1.4.0` | `X3LD_ISSUE`. Use predicated issue on the fused X3LD decode path. |
 | `0267-dsv41-ds-head2-wide3.patch` | ArcFlash | `v1.4.0` | `DS_HEAD2_WIDE3`. Use wider DSpark head scans on eligible draft windows within the existing row cap. |
 | `0268-dsv41-x3ld-t8.patch` | ArcFlash | `v1.4.0` | `X3LD_T8`. Use transposed MMA on eligible fused expert groups with a physical pitch of 1 through 8. Includes stack-wide calibration and agreement tests. |
+| `0269-dsv41-register-ID-RB4-barrier-fix-and-tiled-index-vi.patch` | ArcFlash | `v1.5.0` | Register-ID RB4 barrier fix and tiled index view prerequisite for compact 8K workspace (`0270`) and 8-row prepared index search (`0271`). |
+| `0270-dsv41-compact-8K-prefill-workspace-and-short-selecto.patch` | ArcFlash | `v1.5.0` | `PF_ENGRAM_REUSE=2` (all `PF_8K` presets): aliases Engram prefill buffers inside the 8K workspace (`-740 MiB/Spark` BeastLlama, `-488 MiB/Spark` Plus-Ten) with short-selector capacity fix. |
+| `0271-dsv41-opt-in-8-row-prepared-index-search-STREAM_LAYO.patch` | ArcFlash | `v1.5.0` | `STREAM_LAYOUT=4` (all 6 presets): 8-row prepared index search layout accelerating 128K-307K long prefill (`+3.0%` PT / `+1.3%` BL 307K). |
+| `0272-dsv41-prefill-attention-table-and-pipelined-conversi.patch` | ArcFlash | `v1.5.0` | `PF_TABLE=1`, `PF_PIPE=2` (all 6 presets): prefill attention conversion table and 2-stage pipelined conversion (`+2.9%` PT / `+1.6%` BL 128K). |
+| `0273-dsv41-dual-CTA-shared16-W2-combine-SHARED16_DUAL.patch` | ArcFlash | `v1.5.0` | `SHARED16_DUAL=1` (`quality`, `rb-quality`): dual-CTA BeastLlama `K2=16` shared+routed W2 combine stacking with `PF_PIPE=2`. |
+| `0274-dsv41-opt-in-device-side-CED-terminal-ring-reuse-for.patch` | ArcFlash | `v1.5.0` | `CED_DRAFT_VALID=1`, `CED_DEVICE=1` (all 6 presets): device-side CED terminal ring reuse (`2.0x-2.4x` faster warm prefix replay: `114-132 ms` at 256K). |
+| `0275-dsv41-Blackwell-PDL-early-weight-loads-for-small-row.patch` | ArcFlash | `v1.5.0` | `DENSE_PDL=1` (all 6 presets): Blackwell Programmatic Dependent Launch early weight loads for small-row decode (`R1..8`). |
+| `0276-dsv41-dynamic-CTA-ballot-taking-T8-transpose-for-thi.patch` | ArcFlash | `v1.5.0` | `X3LD_MIX8=1` (all 6 presets): dynamic CTA ballot taking `T8` transpose for thin expert groups in `R9..64`. |
+| `0277-dsv41-narrow-R1.8-QKV-column-split-avoiding-R1-trans.patch` | ArcFlash | `v1.5.0` | `QKV_COLS=1` (all 6 presets): narrow `R1..8` QKV column split avoiding all 32 `R1` transposes (`-0.60 ms` BL / `-0.30 ms` PT at `R1`). |
 
 The `prefill-phase-profile` line reports main-stream milliseconds, including waits for overlapping work. For two ranks, `removable_cqsp64_est` divides half the replicated projection time through RMS2 plus the attention swap time by the number of measured layers. This estimate excludes head-sharded projections, core attention, mHC computation and any new communication cost. It is not a measured speedup.
 
@@ -178,21 +187,31 @@ The `prefill-phase-profile` line reports main-stream milliseconds, including wai
 - **Shared family `ASSETS_DIR` & `RUNTIME_CACHE_DIR` + `aot-needs.stamp` (`scripts/generate_assets.sh`):** Shares `assets-dsv41-1214-ctx${CONTEXT}` and `cache-dsv41-1214` across `DERISKED=0` and `DERISKED=1` (keeping `PREPARED_DIR` and `SESSIONS_DIR` strictly per-checkpoint) and hashes `(IMAGE, sigs.json, CONTEXT, POOL_TOKENS, PARALLEL, DRAFTS, sorted AOT_ENV)` into `aot-needs.stamp` to skip redundant 22-minute AOT re-enumeration (`FORCE_AOT=1` bypasses).
 - **`tools/vision/vision_proxy.py` & `HOME=/cache`:** Pure-stdlib worker TCP proxy (`~9.5–12 MiB` idle RSS, reaps PyTorch after `60s` idle) and persistent `/cache` digest/NV cache for `~3.2×` faster warm restarts.
 
-### Preset controls and overrides
+### Preset controls and overrides (`v1.4.0` + `v1.5.0`)
 
-The table shows all changes to the engine arguments from `v1.3.0`. Zero disables a control and omits its engine entry. Each short name accepts a `TF_DSV41_` alias. An explicit short name takes priority, including `0`. Setting all nine controls to zero restores the release arguments in their original order.
+The table shows all wave controls enabled by default in `v1.5.0` (`0260..0277`). Zero disables a control and omits its engine entry. Each short name accepts a `TF_DSV41_` alias. An explicit short name takes priority, including `0`.
 
 | Control | quality | rb-quality | turbo | sprint | balanced | strict |
 |---|---:|---:|---:|---:|---:|---:|
 | `SHARED16_COMBINE` | 1 | 1 | 0 | 0 | 0 | 0 |
+| `SHARED16_DUAL` | 1 | 1 | 0 | 0 | 0 | 0 |
 | `PF_QK` | 2 | 2 | 2 | 2 | 2 | 2 |
+| `PF_TABLE` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `PF_PIPE` | 2 | 2 | 2 | 2 | 2 | 2 |
+| `PF_ENGRAM_REUSE` | 2 | 2 | 2 | 0 | 2 | 2 |
+| `STREAM_LAYOUT` | 4 | 4 | 4 | 4 | 4 | 4 |
 | `GM_FIXED` | 1 | 1 | 0 | 0 | 0 | 0 |
+| `CED_DRAFT_VALID` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `CED_DEVICE` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `DENSE_PDL` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `QKV_COLS` | 1 | 1 | 1 | 1 | 1 | 1 |
 | `ENGRAM_X8_TP` | 0 | 0 | 1 | 1 | 0 | 0 |
 | `KV_BULK_PREFIX` | 1 | 1 | 1 | 0 | 1 | 1 |
 | `LIN3` | 1 | 1 | 1 | 1 | 1 | 1 |
-| `X3LD_ISSUE` | 1 | 0 | 1 | 1 | 1 | 1 |
+| `X3LD_ISSUE` | 1 | 1 | 1 | 1 | 1 | 1 |
 | `DS_HEAD2_WIDE3` | 1 | 1 | 0 | 0 | 0 | 0 |
-| `X3LD_T8` | 1 | 0 | 1 | 1 | 1 | 1 |
+| `X3LD_T8` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `X3LD_MIX8` | 1 | 1 | 1 | 1 | 1 | 1 |
 
 - `quality` and `rb-quality` enable wide DSpark scans with `DS_HEAD2=1` and `DS_HEAD2_MAX_ROWS=40`. The wide scan handles 20 or 40 rows. Other sizes use the original scan, and refinement keeps its original chunks. The other presets keep the 16-row cap.
 - `X3LD_T8` follows `X3LD_ISSUE=1` and `X3LD_EPI=1`. Only `rb-quality` disables the epilogue by default. Eligible fused groups use transposed MMA for a physical pitch of 1 through 8. Larger groups keep the original path. Setting `X3LD_ISSUE=0` turns off the T8 default too.

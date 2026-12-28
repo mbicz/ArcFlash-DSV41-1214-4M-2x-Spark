@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-28 (`ArcFlash v1.5.0`)
+
+**Double `#1 OVERALL` on BOTH community leaderboards: `#1 OVERALL` SparkModelBench v2 (`76.89` Everyday `4.0M` Turbo `12/12` & `76.65` Sprint `12/12`, `#1` Serving `32.1/55`, Full Features `6/6 + 4/4`, `+2.38` over `#2` Ocean's 12 `74.51`; plus `#1` Unpruned `6/6` BeastLlama Quality `4.0M` at `72.69`, `91.2` Code, `174.6` C=8) AND `#1 OVERALL` ReceiptBench `v0.8` Shared (`86.853`, HF PR `#29`, `1.0M` Pure FP8 `KV_SPLIT=0`) + `#1` All-Time Full (`87.956`, `4.0M` Pure FP8 `KV_SPLIT=1`).** `277` clean sequential patches (`0001..0277`, image `tensorfold-dsv41:dsv41-mul1-tp2-stage3-9e66594193f1`, build commit `c4135f8086f42e7cf541e05848d87a01aa18484a`): **eight hardware-verified, 100% SHA-256 bit-exact GB10 levers enabled by default, Arm D fast bit-exact `rb-quality`, RAM/disk QoL defaults, and zero dead knobs.**
+
+### Eight Enabled GB10 Kernel, Memory & Warm-Replay Winners (`0269..0277`)
+- **`0269` (prereq):** Register-ID RB4 barrier fix and tiled index view foundation.
+- **`0270` `PF_ENGRAM_REUSE=2` (all `PF_8K` presets):** Compact 8K prefill workspace aliasing Engram buffers (`-740 MiB/Spark` BeastLlama, `-488 MiB/Spark` Plus-Ten), eliminating `2K` fallbacks at `GRAPHS_MAX=48`.
+- **`0271` `STREAM_LAYOUT=4` (all 6 presets):** 8-row prepared index search (`+3.0%` / `-1.45 s` Plus-Ten 307K, `+1.3%` BeastLlama 307K).
+- **`0272` `PF_TABLE=1 + PF_PIPE=2` (all 6 presets):** Prefill attention conversion table + 2-stage pipelined conversion (`+2.9%` Plus-Ten 128K, `+1.6%` BeastLlama 128K).
+- **`0273` `SHARED16_DUAL=1` (`quality`, `rb-quality`):** Dual-CTA BeastLlama `K2=16` shared+routed W2 combine stacking orthogonally with `PF_PIPE=2`.
+- **`0274` `CED_DRAFT_VALID=1 + CED_DEVICE=1` (all 6 presets):** Device-side CED terminal ring reuse doubling warm prefix cache replay speed (`256K` in `114-132 ms`, `2.0x-2.4x` vs `v1.4.0`).
+- **`0275` `DENSE_PDL=1` (all 6 presets):** Blackwell Programmatic Dependent Launch (PDL) early weight loads for small-row decode (`R1..8`).
+- **`0276` `X3LD_MIX8=1` (all 6 presets):** Dynamic CTA ballot taking `T8` transpose for thin expert groups in `R9..64` (`-3.0 ms` BL `R16`, `+5-16%` C4/C8 & Code).
+- **`0277` `QKV_COLS=1` (all 6 presets):** Narrow `R1..8` QKV column split eliminating all 32 `R1` transposes (`-0.60 ms` BL / `-0.30 ms` PT at `R1`).
+- **Arm D `rb-quality` + QoL Defaults:** Enabled `X3LD_EPI=1`, `ATTN_WRITE=1`, `ATTN_WRITE_FEW=1`, `ROUTER_WIDE=1`, `ROUTER_ROUND=1`, `ROUTER_OWN=1`, `HYBRID_FULL_HISTORY=1`, and `ADMIT_COALESCE_MS=3` in `rb-quality` (keeping `IX_WP_KERNEL=0`, `SEARCH_FIRST=0`, `COEF_LATE=0` for `mean_kl=0.0` & `94/93` tools); raised `GRAPHS_MAX=48` on `quality`, `SESSION_RAM_MIB=128`, `SESSION_DISK_KEEP=2`; documented `PREPARED_ONLY=1` (`~199 GiB/Spark` raw-shard reclaim) and required headless + `spark-attic` for `4.0M` BeastLlama.
+
+### Verified Benchmark Receipts (`9e66594193f1`, `c4135f8086f42e7cf541e05848d87a01aa18484a`)
+- **SparkModelBench v2 (`TP=2`, Ranked Protocol 5, `6/6` capabilities + `4/4` supplement with numeric `reasoning_effort 1..100`, scored via live `leaderboard/build.py`):**
+  - `Plus-Ten 2.8bpw` `turbo` (`4.0M` + async disk): **`76.89` (`#1 OVERALL`, `12/12`, `+2.38` vs Ocean's 12 `74.51`)**, `102.2` code / **`68.0` prose** / **`140.8` struct**, `6,647` 128K / `6,516` 256K cold prefill, **`115 ms` (`2.28M tok/s`) warm 256K**, **`23.55 s` C4 (`1.43 s` gap)**, **`203.6` C=8**, `20.0/20.0` fidelity, `24/24` needles.
+  - `Plus-Ten 2.8bpw` `sprint` (`1.89M`, `PF_16K=1` + `PF_PIPE=2`): **`76.65` (`#2 OVERALL` & `#1` Serving `32.1/55`, `12/12`)**, **`105.4` code (`#1` TP=2)** / `66.8` prose / `138.5` struct, **`6,756` 128K / `6,675` 256K cold prefill (EXL3 records)**, **`114 ms` (`2.30M tok/s`) warm 256K**, **`23.07 s` C4 (2x DGX Spark record)**, **`204.1` C=8**.
+  - `BeastLlama 3.00bpw` `quality` (`4.0M` unpruned `6/6` + async disk): **`72.69` (`#1` Unpruned `6/6`, `12/12`, beats `knapcio v0.20.0` `71.80` & `BeastLlama v1.4` 4-bit KV `70.99`)**, **`91.2` code (`+16.2%` vs `v1.3.0`)** / `53.6` prose / `110.0` struct, **`5,614` 128K / `5,569` 256K cold**, **`132 ms` (`1.98M tok/s`) warm 256K**, **`28.81 s` C4 (`1.04 s` gap)**, **`174.6` C=8**.
+- **ReceiptBench `0.4.1` / `v0.8` (`spark-2x`, `level: valid`, `mean_kl=0.0`, `94/93` tools, `1.642861` NLL, `3/3` vision, `1M` native ctx):**
+  - `1.0M` Pure FP8 `KV_SPLIT=0` (Submitted HF PR `#29`, `run_id` `0873a596`): **`86.853` (`#1 OVERALL` Shared, beats `#26` `86.809`) / `87.724` Full**, `4,935 tok/s` cold 32K (`+26.9%` vs `v1.3.0`), `61.87` C1d / `44.94` C1a / `107.84` C4 / `139.64` C8, `217.1 ms` stagger.
+  - `4.0M` Pure FP8 `KV_SPLIT=1` locked defaults (`3/0.50/192`, `run_id` `04679bd8`): **`87.956` (`#1` All-Time Full, `+1.45` vs `#26`) / `86.674` Shared**, **`213.43 ms` stagger (record)**, **`45.59 ms` C1 p99**, **`45.40` C1a**, **`108.66` C4**, `4,543 tok/s` 32K, `778.2 ms` TTFT p95.
+
 ## 2026-12-27 (`ArcFlash v1.4.0`)
 
 **`#1 OVERALL` on SparkModelBench v2 (`79.87` Everyday `4.0M` Turbo `12/12` & `78.53` Sprint, Full Features `6/6 + 4/4`, `+1.82` over `#2` `78.05`, `+2.16` over `v1.3.0`).** `268` clean sequential patches (`0001..0268`, image `tensorfold-dsv41:dsv41-mul1-tp2-stage3-aeea648e1a42`, build commit `28bd4787592c`): **nine hardware-verified bit-exact GB10 optimizations enabled by default in presets, and nine dead or flat experimental controls completely pruned** (including `v1.3.0`'s unused `0252` `MXFP8` knob).
