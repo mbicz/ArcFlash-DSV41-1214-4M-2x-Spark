@@ -606,12 +606,14 @@ VISION_MALLOC_TUNING="${VISION_MALLOC_TUNING:-1}"
 # Engine host/device memory reclaim defaults (zero speed/quality loss; all overridable):
 #   ENGINE_MALLOC_TUNING=1 : glibc MALLOC_* on engine containers so ~1.4 GiB boot scratch returns to Linux
 #   ARENA=pack             : pack permanent boot GPU buffers into 1 contiguous mapping (2 MiB slack vs ~3600 cuMemAlloc)
+#   PAGE_SORT=0            : opt-in GB10 2 MiB VMM physical page-kind sorting during ARENA=pack weight load (R595 + 64 KiB kernel; auto-falls back if two kinds are not detected)
 #   EX_STACKS=1            : read routed+shared expert suh/svh stacks in place (~0.45 GiB saved)
 #   STREAM_LAZY=1          : allocate 256 MiB 1M-ctx stream top-k scratch only while streaming prefills run
 #   ENGINE_NCCL_TRIM=1     : cap NCCL from 128 NET/IB connections (1.15 GiB shmem) to 8 (4 ch x 2 MiB); Simple proto under RoCE
 ENGINE_MALLOC_TUNING="${ENGINE_MALLOC_TUNING:-1}"
 ENGINE_NCCL_TRIM="${ENGINE_NCCL_TRIM:-1}"
 ARENA="${ARENA:-${TF_DSV41_ARENA:-pack}}"
+PAGE_SORT="${PAGE_SORT:-${TF_DSV41_PAGE_SORT:-0}}"
 EX_STACKS="${EX_STACKS:-${TF_DSV41_EX_STACKS:-1}}"
 STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
@@ -1373,6 +1375,11 @@ dsv41_engine_env() {
   [[ -z "${ROCE_INLINE:-${TF_TP_ROCE_INLINE:-}}" ]] || _out+=("TF_TP_ROCE_INLINE=${ROCE_INLINE:-$TF_TP_ROCE_INLINE}")
   [[ -z "${L2PF_SKIP_IX:-${TF_DSV41_L2PF_SKIP_IX:-}}" ]] || _out+=("TF_DSV41_L2PF_SKIP_IX=${L2PF_SKIP_IX:-$TF_DSV41_L2PF_SKIP_IX}")
   [[ -z "$ARENA" || "$ARENA" == 0 || "$ARENA" == off ]] || _out+=("TF_DSV41_ARENA=$ARENA")
+  case "${PAGE_SORT:-0}" in
+    0|"") ;;
+    1) _out+=("TF_DSV41_PAGE_SORT=1") ;;
+    *) die "PAGE_SORT must be 0 or 1 (got: $PAGE_SORT)" ;;
+  esac
   [[ "$EX_STACKS" != 1 ]] || _out+=("TF_DSV41_EX_STACKS=1")
   [[ "$STREAM_LAZY" != 1 ]] || _out+=("TF_DSV41_STREAM_LAZY=1")
   [[ "${ENGRAM_DEDUP:-0}" != "1" ]] || _out+=("TF_DSV41_ENGRAM_DEDUP=1")

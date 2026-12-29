@@ -129,6 +129,11 @@ RUN --mount=type=cache,id=dsv41-global-${ZIG_VERSION}-sm${SM}${CUDA_TOOLKIT_TAG}
     mkdir -p /opt/tensorfold/share/doc/tensorfold /opt/tensorfold/lib
     /usr/local/cuda/bin/nvcc -fatbin -O3 -std=c++17 "-gencode=arch=compute_${SM},code=sm_${SM}" \
         -o /opt/tensorfold/share/tp_mailbox.fatbin zig/src/fabric/tp/mailbox.cu
+    /usr/local/cuda/bin/nvcc -O3 -std=c++20 "-gencode=arch=compute_${SM},code=sm_${SM}" \
+        -Xcompiler -fPIC -shared zig/kernels/cuda/deepseek_v41/page_sort/tf_page_sort.cu \
+        -o /opt/tensorfold/lib/libtfpagesort.so -lcuda
+    test -s /opt/tensorfold/lib/libtfpagesort.so
+    cp -a zig/kernels/cuda/deepseek_v41/page_sort/LICENSE.ds41-fast /opt/tensorfold/share/doc/tensorfold/
     /opt/zig/zig build dsv41-serve \
         -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc \
         -Dtp-fatbin=/opt/tensorfold/share/tp_mailbox.fatbin "-Dsm=${SM}" \

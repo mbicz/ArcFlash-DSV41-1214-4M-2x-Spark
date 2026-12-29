@@ -9,7 +9,7 @@
 - **`npushkarev` (upstream TensorFold):** Paired router rotations (`0245`).
 - **`ashhart` (upstream TensorFold):** Forced-close context room guard (`0246`).
 - **`Joshua Warren` (upstream TensorFold):** Fast partial-tag scan (`0247`).
-- **`ds41-fast` (MIT):** Architectural inspiration for row-owned encoder attention (`CQSP-64` Stage A+B, `0256`/`0257`).
+- **`ds41-fast` (MIT):** Architectural inspiration for row-owned encoder attention (`CQSP-64` Stage A+B, `0256`/`0257`), and verbatim MIT-licensed GB10 2 MiB physical page-kind sorting headers (`ds41_page_sort.hpp`, `ds41_page_sort.cuh`, `ds41_sort_memory.cuh`, `knapcio/ds41-fast@2fc97f78`) integrated into TensorFold's VMM `Pack` arena (`0285`, `PAGE_SORT=1`).
 
 ## v1.2.0 Additional Upstream & Checkpoint Credits (`0203..0220`)
 
