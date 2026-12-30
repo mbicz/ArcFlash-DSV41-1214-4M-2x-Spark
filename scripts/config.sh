@@ -469,6 +469,8 @@ SEARCH_FIRST="${SEARCH_FIRST:-${TF_DSV41_SEARCH_FIRST:-1}}"
 DS_HEAD2="${DS_HEAD2:-${TF_DSV41_DS_HEAD2:-1}}"
 # Total rows eligible for DS_HEAD2. The standard coarse scan uses up to 16 rows.
 DS_HEAD2_MAX_ROWS="${DS_HEAD2_MAX_ROWS:-${TF_DSV41_DS_HEAD2_MAX_ROWS:-16}}"
+# Full-vocabulary semi-autoregressive Markov draft candidate scoring on GPU (0287, default 0).
+DRAFT_FULL_MARKOV="${DRAFT_FULL_MARKOV:-${TF_DSV41_DRAFT_FULL_MARKOV:-0}}"
 IX_WP_KERNEL="${IX_WP_KERNEL:-${TF_DSV41_IX_WP_KERNEL:-1}}"
 ENGRAM_CPU="${ENGRAM_CPU:-${TF_DSV41_ENGRAM_CPU:-auto}}"
 ENGRAM_SPIN_US="${ENGRAM_SPIN_US:-${TF_DSV41_ENGRAM_SPIN_US:-5000}}"
@@ -1435,6 +1437,11 @@ dsv41_engine_env() {
   [[ -z "${ROUTER_ROUND:-}" ]] || _out+=("TF_DSV41_ROUTER_ROUND=$ROUTER_ROUND")
   [[ -z "${PACK12:-}" ]] || _out+=("TF_DSV41_PACK12=$PACK12")
   [[ -z "${DS_HEAD2:-}" ]] || _out+=("TF_DSV41_DS_HEAD2=$DS_HEAD2")
+  case "${DRAFT_FULL_MARKOV:-0}" in
+    0|"") ;;
+    1) _out+=("TF_DSV41_DRAFT_FULL_MARKOV=1") ;;
+    *) die "DRAFT_FULL_MARKOV must be 0 or 1 (got: $DRAFT_FULL_MARKOV)" ;;
+  esac
   [[ -z "${IX_WP_KERNEL:-}" ]] || _out+=("TF_DSV41_IX_WP_KERNEL=$IX_WP_KERNEL")
   if [[ "${MHC_PF_SPLIT:-1}" != "0" && -n "${ROUTER_OWN:-}" ]]; then
     _out+=("TF_DSV41_ROUTER_OWN=$ROUTER_OWN")
