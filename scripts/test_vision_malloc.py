@@ -166,6 +166,25 @@ class VisionMalloc(unittest.TestCase):
         for pair in TUNING:
             self.assertNotIn(pair, p.stdout + p.stderr)
 
+    def test_draft_full_markov_opt_in_and_validation(self):
+        p, calls = self.launch(VISION="0")
+        self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+        for cmd in calls:
+            envs = [cmd[i + 1] for i, s in enumerate(cmd) if s == "-e"]
+            self.assertFalse(any(e.startswith("TF_DSV41_DRAFT_FULL_MARKOV=") for e in envs))
+
+        p, calls = self.launch(VISION="0", DRAFT_FULL_MARKOV="1")
+        self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+        self.assertEqual(len(calls), 2)
+        for cmd in calls:
+            envs = [cmd[i + 1] for i, s in enumerate(cmd) if s == "-e"]
+            self.assertIn("TF_DSV41_DRAFT_FULL_MARKOV=1", envs)
+
+        p, calls = self.launch(VISION="0", DRAFT_FULL_MARKOV="2")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("DRAFT_FULL_MARKOV must be 0 or 1", p.stderr)
+        self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
