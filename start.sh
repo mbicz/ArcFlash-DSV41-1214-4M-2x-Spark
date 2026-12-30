@@ -387,24 +387,29 @@ GLP_MOUNT=()
 GLP_VOL_R1=""
 GLP_ENV_R1=()
 GLP_EXTRA_ENV=()
-if [[ -n "${GLP_VECTOR:-}" ]]; then
-  [[ -f "$GLP_VECTOR" ]] || die "GLP_VECTOR $GLP_VECTOR does not exist"
-  [[ "${GLP_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || die "GLP_VECTOR needs GLP_SHA256 (expected 64-hex sha256)"
-  _glp_sum=$(sha256sum "$GLP_VECTOR" | cut -d' ' -f1)
-  [[ "$_glp_sum" == "$GLP_SHA256" ]] || die "GLP_VECTOR sha256 mismatch on rank 0 (got $_glp_sum)"
-  _glp_base=$(basename "$GLP_VECTOR")
-  GLP_MOUNT=(-v "$GLP_VECTOR:/glp/$_glp_base:ro")
-  SERVE+=(--glp "/glp/$_glp_base" --glp-alpha "${GLP_ALPHA:-1.0}")
-  _wglp="${WORKER_GLP_VECTOR:-$GLP_VECTOR}"
-  if (( ! DRY )); then
-    _wglp_sum=$(worker 1 "test -f $(printf '%q' "$_wglp") && sha256sum $(printf '%q' "$_wglp") | cut -d' ' -f1") || die "WORKER_GLP_VECTOR $_wglp missing on $(worker_host 1)"
-    [[ "$_wglp_sum" == "$GLP_SHA256" ]] || die "WORKER_GLP_VECTOR sha256 mismatch on $(worker_host 1) (got $_wglp_sum)"
-  fi
-  GLP_VOL_R1="-v $_wglp:/glp/$_glp_base:ro"
-  GLP_ENV_R1=("TF_DSV41_GLP=/glp/$_glp_base" "TF_DSV41_GLP_ALPHA=${GLP_ALPHA:-1.0}")
-fi
-[[ -z "${GLP_FUSED_POST:-}" ]] || GLP_EXTRA_ENV+=("TF_DSV41_GLP_FUSED_POST=$GLP_FUSED_POST")
-[[ -z "${GLP_SITE_ROWS:-}" ]] || GLP_EXTRA_ENV+=("TF_DSV41_GLP_SITE_ROWS=$GLP_SITE_ROWS")
+case "${GLP:-0}" in
+  0|"") ;;
+  1)
+    [[ -n "${GLP_VECTOR:-}" ]] || die "GLP=1 requires GLP_VECTOR"
+    [[ -f "$GLP_VECTOR" ]] || die "GLP_VECTOR $GLP_VECTOR does not exist"
+    [[ "${GLP_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || die "GLP=1 requires GLP_SHA256 (expected 64-hex sha256)"
+    _glp_sum=$(sha256sum "$GLP_VECTOR" | cut -d' ' -f1)
+    [[ "$_glp_sum" == "$GLP_SHA256" ]] || die "GLP_VECTOR sha256 mismatch on rank 0 (got $_glp_sum)"
+    _glp_base=$(basename "$GLP_VECTOR")
+    GLP_MOUNT=(-v "$GLP_VECTOR:/glp/$_glp_base:ro")
+    SERVE+=(--glp "/glp/$_glp_base" --glp-alpha "${GLP_ALPHA:-1.0}")
+    _wglp="${WORKER_GLP_VECTOR:-$GLP_VECTOR}"
+    if (( ! DRY )); then
+      _wglp_sum=$(worker 1 "test -f $(printf '%q' "$_wglp") && sha256sum $(printf '%q' "$_wglp") | cut -d' ' -f1") || die "WORKER_GLP_VECTOR $_wglp missing on $(worker_host 1)"
+      [[ "$_wglp_sum" == "$GLP_SHA256" ]] || die "WORKER_GLP_VECTOR sha256 mismatch on $(worker_host 1) (got $_wglp_sum)"
+    fi
+    GLP_VOL_R1="-v $_wglp:/glp/$_glp_base:ro"
+    GLP_ENV_R1=("TF_DSV41_GLP=/glp/$_glp_base" "TF_DSV41_GLP_ALPHA=${GLP_ALPHA:-1.0}")
+    [[ -z "${GLP_FUSED_POST:-}" ]] || GLP_EXTRA_ENV+=("TF_DSV41_GLP_FUSED_POST=$GLP_FUSED_POST")
+    [[ -z "${GLP_SITE_ROWS:-}" ]] || GLP_EXTRA_ENV+=("TF_DSV41_GLP_SITE_ROWS=$GLP_SITE_ROWS")
+    ;;
+  *) die "GLP must be 0 or 1 (got: $GLP)" ;;
+esac
 SERVE+=("$@")
 
 B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'

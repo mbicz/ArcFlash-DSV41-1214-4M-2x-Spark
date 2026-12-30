@@ -471,9 +471,10 @@ DS_HEAD2="${DS_HEAD2:-${TF_DSV41_DS_HEAD2:-1}}"
 DS_HEAD2_MAX_ROWS="${DS_HEAD2_MAX_ROWS:-${TF_DSV41_DS_HEAD2_MAX_ROWS:-16}}"
 # Full-vocabulary semi-autoregressive Markov draft candidate scoring on GPU (0287, default 0).
 DRAFT_FULL_MARKOV="${DRAFT_FULL_MARKOV:-${TF_DSV41_DRAFT_FULL_MARKOV:-0}}"
-# Orthogonal fused TP=2 GLP spec-3 steering on unmodified stock weights (0288, default empty/off).
-# Set GLP_VECTOR + GLP_SHA256 (64-hex, verified fail-closed on both ranks) + optional GLP_ALPHA (default 1.0)
+# Orthogonal fused TP=2 GLP spec-3 steering on unmodified stock weights (0288, default GLP=0).
+# Set GLP=1 with GLP_VECTOR + GLP_SHA256 (64-hex, verified fail-closed on both ranks) + optional GLP_ALPHA (default 1.0)
 # and WORKER_GLP_VECTOR; composable with every PROFILE (quality, turbo, rb-quality, strict, sprint).
+GLP="${GLP:-0}"
 GLP_VECTOR="${GLP_VECTOR:-}"
 GLP_SHA256="${GLP_SHA256:-}"
 GLP_ALPHA="${GLP_ALPHA:-1.0}"

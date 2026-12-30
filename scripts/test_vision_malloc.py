@@ -205,9 +205,22 @@ class VisionMalloc(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_glp_opt_in_and_fail_closed(self):
+        # GLP=0 (default): ignores GLP_VECTOR and never mounts or passes --glp
         p, calls = self.launch(VISION="0", GLP_VECTOR="/nonexistent/glp.gguf")
+        self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+        for cmd in calls:
+            self.assertNotIn("--glp", cmd)
+
+        # GLP=1 without valid file fails closed before docker run
+        p, calls = self.launch(VISION="0", GLP="1", GLP_VECTOR="/nonexistent/glp.gguf")
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("does not exist", p.stderr)
+        self.assertEqual(calls, [])
+
+        # Invalid GLP value fails closed
+        p, calls = self.launch(VISION="0", GLP="2")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("GLP must be 0 or 1", p.stderr)
         self.assertEqual(calls, [])
 
 

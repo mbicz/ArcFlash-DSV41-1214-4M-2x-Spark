@@ -1,3 +1,30 @@
+# `mbicz/ArcFlash-DSV41-1214-4M-2x-Spark` (`ArcFlash v1.6.1` + `PACK12` + `PAGE_SORT` + `DRAFT_FULL_MARKOV` + Orthogonal `GLP=1`)
+
+> [!IMPORTANT]
+> **What this fork is:** Tracks upstream **[`wojo/ArcFlash-DSV41-1214-4M-2x-Spark`](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark)** (`v1.6.1`, `36bad31b`, `0001..0284`) and stacks **five opt-in, audited patches** tested on 2× ASUS GX10 (GB10 `sm_121`, R595 `595.112.07`, `7.0.0-1028-nvidia-64k`) with full cross-boot ABBA receipts in **[`mbicz/dgx`](https://github.com/mbicz/dgx)**:
+>
+> | Patch / Feature | Switch (default OFF) | Measured Impact (Unpruned `6/6` Experts) | Upstream Status |
+> |---|---|---|---|
+> | **Plain-BF16 `quality` Engram auto-enable** | `PROFILE=quality` | Bit-exact `ENGRAM_X8=1` + `ENGRAM_X8_TP=1` + `ENGRAM_OWN_PF=1` | Open [PR #1](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/pull/1) |
+> | **`0285` Lossless 12-bit `PACK12` + `router_round` L2PF guard** | `PACK12=both ROUTER_ROUND=0` | **`+4.8%` `steady_c2`, `+8.1%` `tool_stream`**, `12/12` bit-exact ([`MiaAI-Lab#367`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/367)) | Forward-ported on `v1.6.1` |
+> | **`0286` In-process GB10 2 MiB VMM physical page-kind sorting** | `PAGE_SORT=1` | **`+3.9%–5.2%` bit-exact decode**, `924 pure / 0 mixed`, `0` stalls `>100 ms` (MIT headers from [`knapcio/ds41-fast`](https://github.com/knapcio/ds41-fast)) | Open [PR #2](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/pull/2) |
+> | **`0287` GPU full-vocab semi-autoregressive DSpark Markov + `DS_HEAD2`** | `DRAFT_FULL_MARKOV=1` | **`+13.5%` C1 prose (`+13 pp` acc), `+5.5%` C1 thinking agent (`6/6`), `+13.7%` C4**, zero training, `+1.04 MiB` VRAM, 0 spills (`sm_121`) | Open [PR #3](https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/pull/3) |
+> | **`0288` Orthogonal fused TP=2 GLP spec-3 steering on stock weights** | `GLP=1` + `GLP_VECTOR` + `GLP_SHA256` | Runtime activation steering on unmodified EXL3 weights (no abliteration); fail-closed SHA-256 on both ranks; composable with every `PROFILE=` | Fork-only (not upstreamed yet) |
+>
+> **Quick start on this fork:**
+> ```bash
+> # Unpruned 6/6 quality stack with all lossless decode upgrades (unsteered, GLP=0 default):
+> PROFILE=quality PACK12=both ROUTER_ROUND=0 PAGE_SORT=1 DRAFT_FULL_MARKOV=1 ./start.sh
+>
+> # Same stack with runtime fused TP=2 GLP steering on unmodified stock weights:
+> PROFILE=quality PACK12=both ROUTER_ROUND=0 PAGE_SORT=1 DRAFT_FULL_MARKOV=1 \
+>   GLP=1 GLP_VECTOR=/path/to/glp.gguf GLP_SHA256=<64-hex> GLP_ALPHA=1.0 ./start.sh
+> ```
+>
+> Full benchmark methodology, carryover-reset ABBAs, and receipts live in [`mbicz/dgx`](https://github.com/mbicz/dgx/blob/main/CHANGELOG.md). All upstream ArcFlash documentation and credits are preserved verbatim below.
+
+---
+
 # `ArcFlash-DSV41-1214-4M-2x-Spark` (`v1.6.1`)
 
 [![Follow @rwojo on X](https://img.shields.io/badge/Follow_%40rwojo_on_X-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/rwojo) [![GitHub @wojo](https://img.shields.io/badge/GitHub-%40wojo-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/wojo)
