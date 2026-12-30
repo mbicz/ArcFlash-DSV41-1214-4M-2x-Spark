@@ -204,6 +204,12 @@ class VisionMalloc(unittest.TestCase):
         self.assertIn("DRAFT_FULL_MARKOV must be 0 or 1", p.stderr)
         self.assertEqual(calls, [])
 
+    def test_glp_opt_in_and_fail_closed(self):
+        p, calls = self.launch(VISION="0", GLP_VECTOR="/nonexistent/glp.gguf")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("does not exist", p.stderr)
+        self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

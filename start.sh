@@ -383,6 +383,28 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ -z "$TOP_K" ]] || SERVE+=(--top-k "$TOP_K")
 [[ -z "$MIN_P" ]] || SERVE+=(--min-p "$MIN_P")
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
+GLP_MOUNT=()
+GLP_VOL_R1=""
+GLP_ENV_R1=()
+GLP_EXTRA_ENV=()
+if [[ -n "${GLP_VECTOR:-}" ]]; then
+  [[ -f "$GLP_VECTOR" ]] || die "GLP_VECTOR $GLP_VECTOR does not exist"
+  [[ "${GLP_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || die "GLP_VECTOR needs GLP_SHA256 (expected 64-hex sha256)"
+  _glp_sum=$(sha256sum "$GLP_VECTOR" | cut -d' ' -f1)
+  [[ "$_glp_sum" == "$GLP_SHA256" ]] || die "GLP_VECTOR sha256 mismatch on rank 0 (got $_glp_sum)"
+  _glp_base=$(basename "$GLP_VECTOR")
+  GLP_MOUNT=(-v "$GLP_VECTOR:/glp/$_glp_base:ro")
+  SERVE+=(--glp "/glp/$_glp_base" --glp-alpha "${GLP_ALPHA:-1.0}")
+  _wglp="${WORKER_GLP_VECTOR:-$GLP_VECTOR}"
+  if (( ! DRY )); then
+    _wglp_sum=$(worker 1 "test -f $(printf '%q' "$_wglp") && sha256sum $(printf '%q' "$_wglp") | cut -d' ' -f1") || die "WORKER_GLP_VECTOR $_wglp missing on $(worker_host 1)"
+    [[ "$_wglp_sum" == "$GLP_SHA256" ]] || die "WORKER_GLP_VECTOR sha256 mismatch on $(worker_host 1) (got $_wglp_sum)"
+  fi
+  GLP_VOL_R1="-v $_wglp:/glp/$_glp_base:ro"
+  GLP_ENV_R1=("TF_DSV41_GLP=/glp/$_glp_base" "TF_DSV41_GLP_ALPHA=${GLP_ALPHA:-1.0}")
+fi
+[[ -z "${GLP_FUSED_POST:-}" ]] || GLP_EXTRA_ENV+=("TF_DSV41_GLP_FUSED_POST=$GLP_FUSED_POST")
+[[ -z "${GLP_SITE_ROWS:-}" ]] || GLP_EXTRA_ENV+=("TF_DSV41_GLP_SITE_ROWS=$GLP_SITE_ROWS")
 SERVE+=("$@")
 
 B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
@@ -841,8 +863,8 @@ remote="mkdir -p $WORKER_PREPARED_DIR${SESSION_MKDIR_R1} $WORKER_RUNTIME_CACHE_D
     ${SESSION_VOL_R1} \
     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
     -v $WORKER_RUNTIME_CACHE_DIR/file-digests:/root/.cache/tensorfold/file-digests \
-    ${ATTIC_VOL_R1} \
-    $(envs "${ENGINE_ENV[@]}" "${ATTIC_ENV_R1[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
+    ${ATTIC_VOL_R1} ${GLP_VOL_R1} \
+    $(envs "${ENGINE_ENV[@]}" "${ATTIC_ENV_R1[@]}" "${GLP_ENV_R1[@]}" "${GLP_EXTRA_ENV[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
     $(rank_nccl_env 1) \
     $IMAGE $cmd1"
 
@@ -863,6 +885,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$RUNTIME_CACHE_DIR/file-digests:/root/.cache/tensorfold/file-digests")
 [[ "$SESSION_DISK" != 1 ]] || here+=(-v "$SESSIONS_DIR:/sessions")
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
+here+=("${GLP_MOUNT[@]}")
 ATTIC_ENV_R0=()
 if (( ATTIC_ACTIVE[0] == 1 )); then
   here+=(-v "$ATTIC_SOCK_DIR:/run/spark-attic" -v "$SPARK_ATTIC_KEY_FILE:/etc/spark-attic/key:ro")
@@ -874,7 +897,7 @@ if (( ATTIC_ACTIVE[0] == 1 )); then
     "TF_CUDA_CARVEOUT_MIB=${ATTIC_MIB[0]}"
   )
 fi
-for x in "${ENGINE_ENV[@]}" "${ATTIC_ENV_R0[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
+for x in "${ENGINE_ENV[@]}" "${ATTIC_ENV_R0[@]}" "${GLP_EXTRA_ENV[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
 rank_nccl_args 0
 here+=("${NCCL_ARGS[@]}" "$IMAGE" "${SERVE[@]}")
 
